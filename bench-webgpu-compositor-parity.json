@@ -1,0 +1,1218 @@
+{
+  "when": "2026-12-12T15:52:53.034Z",
+  "headed": false,
+  "env": {
+    "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+    "webgpu": true,
+    "adapter": {
+      "vendor": "google",
+      "architecture": "swiftshader",
+      "fallback": true
+    }
+  },
+  "frames": [
+    0,
+    9,
+    19
+  ],
+  "tolerance": {
+    "MAX_ABS": 3,
+    "MAX_MEAN": 0.5
+  },
+  "fixtures": {
+    "normal3d": {
+      "modes": {
+        "cpu": {
+          "ok": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 4.2,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": null
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": null
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": null
+            }
+          }
+        },
+        "webgl2": {
+          "ok": true,
+          "worstAbs": 1,
+          "worstMean": 0.0361,
+          "medianMs": 12.9,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.02,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.02,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0301,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0307,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.036,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0361,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            }
+          }
+        },
+        "webgpu": {
+          "ok": false,
+          "worstAbs": 255,
+          "worstMean": 118.4437,
+          "medianMs": 205.1,
+          "webgpu": {
+            "frames": 7,
+            "directSurfaceFrames": 1,
+            "elementUploads": 0,
+            "canvasUploads": 40,
+            "failures": {
+              "device-lost": 7,
+              "frame-fallback": 3
+            }
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 229,
+                "mean": 30.9697,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 118.4437,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 88.25,
+                "sizeMatch": true
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 115.4999,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 115.4971,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 115.53,
+                "sizeMatch": true
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 112.5184,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 112.5166,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 112.5544,
+                "sizeMatch": true
+              }
+            }
+          }
+        },
+        "direct": {
+          "ok": false,
+          "worstAbs": 255,
+          "worstMean": 118.4437,
+          "medianMs": 216.5,
+          "webgpu": {
+            "frames": 6,
+            "directSurfaceFrames": 0,
+            "elementUploads": 24,
+            "canvasUploads": 0,
+            "failures": {
+              "device-lost": 6
+            }
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.02,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 118.4437,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 115.4999,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 115.4971,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 115.53,
+                "sizeMatch": true
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 112.5184,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 112.5166,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 112.5544,
+                "sizeMatch": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "blend15": {
+      "modes": {
+        "cpu": {
+          "ok": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 22.2,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": null
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": null
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": null
+            }
+          }
+        },
+        "webgl2": {
+          "ok": false,
+          "worstAbs": 254,
+          "worstMean": 0.0792,
+          "medianMs": 89.7,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 254,
+                "mean": 0.0781,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 64,
+                "mean": 0.0782,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 254,
+                "mean": 0.0792,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 64,
+                "mean": 0.0791,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 254,
+                "mean": 0.0753,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 64,
+                "mean": 0.0755,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            }
+          }
+        },
+        "webgpu": {
+          "ok": false,
+          "worstAbs": 255,
+          "worstMean": 114.453,
+          "medianMs": 582.6,
+          "webgpu": {
+            "frames": 6,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 119,
+            "failures": {
+              "device-lost": 6,
+              "frame-fallback": 1
+            }
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 114.453,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 114.4518,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 114.436,
+                "sizeMatch": true
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 114.1694,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 114.1608,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 114.1534,
+                "sizeMatch": true
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 113.8664,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 113.8592,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 113.849,
+                "sizeMatch": true
+              }
+            }
+          }
+        },
+        "direct": {
+          "ok": false,
+          "worstAbs": 255,
+          "worstMean": 114.4518,
+          "medianMs": 640.8,
+          "webgpu": {
+            "frames": 6,
+            "directSurfaceFrames": 0,
+            "elementUploads": 119,
+            "canvasUploads": 0,
+            "failures": {
+              "device-lost": 6,
+              "frame-fallback": 1
+            }
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 254,
+                "mean": 0.0781,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 114.4518,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 114.1694,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 114.1608,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 114.1534,
+                "sizeMatch": true
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 113.8664,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 113.8592,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 113.849,
+                "sizeMatch": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "mosaic": {
+      "modes": {
+        "cpu": {
+          "ok": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 8.8,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": null
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": null
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": null
+            }
+          }
+        },
+        "webgl2": {
+          "ok": true,
+          "worstAbs": 1,
+          "worstMean": 0.0069,
+          "medianMs": 37.2,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0069,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0069,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0033,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0033,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0019,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0019,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            }
+          }
+        },
+        "webgpu": {
+          "ok": false,
+          "worstAbs": 255,
+          "worstMean": 111.8957,
+          "medianMs": 226.3,
+          "webgpu": {
+            "frames": 7,
+            "directSurfaceFrames": 1,
+            "elementUploads": 0,
+            "canvasUploads": 40,
+            "failures": {
+              "device-lost": 7,
+              "frame-fallback": 3
+            }
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 111.8957,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0069,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 110.1218,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 110.1218,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 108.9452,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 1,
+                "mean": 0.0019,
+                "sizeMatch": true
+              }
+            }
+          }
+        },
+        "direct": {
+          "ok": false,
+          "worstAbs": 255,
+          "worstMean": 111.8957,
+          "medianMs": 239.1,
+          "webgpu": {
+            "frames": 7,
+            "directSurfaceFrames": 1,
+            "elementUploads": 40,
+            "canvasUploads": 0,
+            "failures": {
+              "device-lost": 7,
+              "frame-fallback": 3
+            }
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0069,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 111.8957,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 111.8887,
+                "sizeMatch": true
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 110.1218,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 110.1218,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 110.1184,
+                "sizeMatch": true
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 108.9452,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 108.9452,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 108.9432,
+                "sizeMatch": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "transparent": {
+      "modes": {
+        "cpu": {
+          "ok": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 3.3,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": null
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": null
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": null
+            }
+          }
+        },
+        "webgl2": {
+          "ok": false,
+          "worstAbs": 255,
+          "worstMean": 12.0417,
+          "medianMs": 22.9,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0395,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0395,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 12.0417,
+                "sizeMatch": true
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0581,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0581,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 9.4304,
+                "sizeMatch": true
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 2,
+                "mean": 0.0707,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 2,
+                "mean": 0.0703,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 7.7869,
+                "sizeMatch": true
+              }
+            }
+          }
+        },
+        "webgpu": {
+          "ok": false,
+          "worstAbs": 255,
+          "worstMean": 45.8377,
+          "medianMs": 172.5,
+          "webgpu": {
+            "frames": 7,
+            "directSurfaceFrames": 1,
+            "elementUploads": 0,
+            "canvasUploads": 30,
+            "failures": {
+              "device-lost": 7,
+              "frame-fallback": 3
+            }
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 45.8377,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0395,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 39.6351,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 39.8468,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 36.0973,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 7.8576,
+                "sizeMatch": true
+              }
+            }
+          }
+        },
+        "direct": {
+          "ok": false,
+          "worstAbs": 255,
+          "worstMean": 46.0465,
+          "medianMs": 194.2,
+          "webgpu": {
+            "frames": 6,
+            "directSurfaceFrames": 0,
+            "elementUploads": 21,
+            "canvasUploads": 0,
+            "failures": {
+              "device-lost": 6,
+              "frame-fallback": 1
+            }
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0395,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 46.0465,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 12.0417,
+                "sizeMatch": true
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 39.6351,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 39.8468,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 30.2047,
+                "sizeMatch": true
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 255,
+                "mean": 35.8928,
+                "sizeMatch": true
+              },
+              "scaledVsCpu": {
+                "maxAbs": 255,
+                "mean": 36.0973,
+                "sizeMatch": true
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 255,
+                "mean": 28.1046,
+                "sizeMatch": true
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "pageErrors": [
+    "Failed to load resource: the server responded with a status of 404 ()"
+  ]
+}
