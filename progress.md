@@ -15,8 +15,10 @@
   - **軽いシーンは native の方が遅い**: compFrame 1 枚 7〜10ms → 16〜20ms、png-seq 30f 210〜370ms → 520〜590ms。native は `paint`（≒vsync・約 16ms）を 1 回待つ固定レイテンシがあり、foreignObject の decode より長い。
   - **重い実プロジェクトは native の方が速い**: comp32（split alpha 動画、10f png-seq）20.4s → 17.0s、comp33（packed alpha 動画）png-seq 19.4s → 17.1s、webm 30f 62.8s → 53.1s。平均画素差 0.04〜0.05（maxAbs ≤63 は video 部分の JPEG 差）。
 - **無回帰**: `npm test` 1486 passed（4 Errors は main でも同じく出る既存の indexedDB 系）。verify-fast-export-parity / verify-export-adjustment / verify-bundle-export / bench-gpu-raster-compositor-parity / bench-gpu-raster-blend-parity すべて PASS（native 有効のまま）。`npm run build:player` 済み（差分なし＝player は exportComposite を含まない）。
-- **未実施 / 既知**: Electron は API が無いので fallback のみ確認（単体テスト）。headful 実 Chrome での計測は未実施（vsync 周期が速度差に直結）。Render Swarm は凍結方針どおり対象外。
-- **Next steps**: (1) 軽いシーンの paint 待ちを隠す（clone 後は live DOM を次フレームへ進められるので、exporter で capture N と render N+1 を重ねる）か、軽いフレームでは foreignObject を選ぶ判定を入れるかを決める。(2) #78 Phase 2（WebGPU compositor・`drawElementImageToTexture` による直接 texture 入力）。
+- **通常（画面あり）Chrome でも確認**: Xvfb 上の Chrome 158（UA に Headless なし・`BENCH_HEADED=1`）で synthetic 8 fixture すべて PASS（native 100%・fallback 0・parity は headless と同値）。comp32 png-seq 10f は 20.8s → 17.1s、平均画素差 0.05。軽いシーンの低速化も同じ傾向（png-seq 30f 207〜385ms → 516〜597ms）。
+- **既知の制約（ユーザー決定 2026-12-12・方針 (c)）**: 軽量シーンは native の paint 待ち（約 1 描画更新）で foreignObject より遅い。**現時点ではフレーム処理の並列化（capture N と render N+1 の重ね合わせ）や capture 方式の自動選択は実装しない。** #78 Phase 2・3 完了後にパイプライン全体を再計測し、必要なら最適化する。
+- **未実施 / 既知**: Electron は API が無いので fallback のみ確認（単体テスト）。Render Swarm は凍結方針どおり対象外（触っていない）。
+- **Next steps**: #78 Phase 2（WebGPU compositor・`drawElementImageToTexture` による直接 texture 入力）。Phase 3 完了後に全体再計測。
 
 ### 2026-08-12（Claude Opus 5）— swarm 調査の到達点（ワーカー機が使用不可になり中断）
 

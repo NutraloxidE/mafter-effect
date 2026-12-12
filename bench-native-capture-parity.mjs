@@ -36,8 +36,11 @@ const TOLERANCE = {
   video: { maxMean: 3.0, why: "foreignObject inlines video as JPEG(q=0.92); native copies RGBA" },
 };
 
+// BENCH_HEADED=1 で通常（画面あり）Chrome。headless では描画更新の周期が実機と異なりうる。
+const HEADED = process.env.BENCH_HEADED === "1";
 const browser = await chromium.launch({
   executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || chromium.executablePath(),
+  headless: !HEADED,
 });
 const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, ignoreHTTPSErrors: true });
 const pageErrors = [];
@@ -210,7 +213,7 @@ function diff(a, b) {
 const median = (xs) => { const s = [...xs].sort((x, y) => x - y); return +s[Math.floor(s.length / 2)].toFixed(2); };
 
 const DUMP = process.env.BENCH_DUMP_DIR;
-const report = { when: new Date().toISOString(), frames: FRAMES, repeat: REPEAT, fixtures: {}, pageErrors: [] };
+const report = { when: new Date().toISOString(), headed: HEADED, userAgent: await page.evaluate(() => navigator.userAgent), frames: FRAMES, repeat: REPEAT, fixtures: {}, pageErrors: [] };
 let fail = 0;
 for (const [name, compId] of Object.entries(fixtures)) {
   if (!TOLERANCE[name]) continue;
