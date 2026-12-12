@@ -273,6 +273,11 @@ const gpuEffectPasses = new Map<string, GpuEffectPass>();
 - **canonical path の必須条件にしない**: Electron 35（Chromium 134）等の非対応環境は従来 foreignObject で成立する。kill switch `globalThis.__mafterNativeCapture = false`。
 - **計測**: `bench-native-capture-parity.mjs`（synthetic fixture 8 種の A/B・hit/fallback・capture ms）。結果と知見は spec §27.4.1「capture 方式」と `progress.md` 2026-12-12 を参照。
 - **対象外（Phase 3 で再評価）**: nested composite、`trackMatteCapture`、`rasterizeFilteredImage`、DomRenderer の live raster / adjustment capture。
+- **残課題メモ（2026-12-12・#78 Phase 2 で検討）**: Phase 1 は capture ごとに「DOM 複製 + canvas/video の内容コピー + 使い捨て drawable canvas の生成・接続」を行う（per-layer の切り出しで live DOM を破壊的に操作しないため・前フレーム snapshot の誤用を構造的に防ぐため）。将来の削減候補:
+  1. capture 用 canvas の永続化（安全・効果は小さい見込み）。
+  2. export renderer の DOM を最初から drawable canvas 内に置き、root 一括 capture は複製なしで live DOM を撮る（Shadow DOM・media state をそのまま保持。exporter / compFrameCapture の session 構築変更が必要）。Phase 2 の `GPUQueue.drawElementImageToTexture` も描画済み drawable 要素を要求するため、Phase 2 の設計で一緒に検討する。
+  3. per-layer の複製廃止（nested drawable の除外や付け外しによる切り分け）は毎フレーム live DOM 状態を変えるため、§27.4 のちらつき対策を再検証する必要があり難度が高い。
+  - 現状の 1 回あたり約 8〜10ms のうち「複製・接続」「paint 待ち」「描画」の内訳は未計測。削減に着手する前に内訳を計測する（軽量シーンの低速化の主因は paint 待ちと推定しているが根拠は未取得）。
 
 ### Phase 7 —（保留）Worker / OffscreenCanvas
 

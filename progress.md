@@ -18,6 +18,7 @@
 - **通常（画面あり）Chrome でも確認**: Xvfb 上の Chrome 158（UA に Headless なし・`BENCH_HEADED=1`）で synthetic 8 fixture すべて PASS（native 100%・fallback 0・parity は headless と同値）。comp32 png-seq 10f は 20.8s → 17.1s、平均画素差 0.05。軽いシーンの低速化も同じ傾向（png-seq 30f 207〜385ms → 516〜597ms）。
 - **既知の制約（ユーザー決定 2026-12-12・方針 (c)）**: 軽量シーンは native の paint 待ち（約 1 描画更新）で foreignObject より遅い。**現時点ではフレーム処理の並列化（capture N と render N+1 の重ね合わせ）や capture 方式の自動選択は実装しない。** #78 Phase 2・3 完了後にパイプライン全体を再計測し、必要なら最適化する。
 - **未実施 / 既知**: Electron は API が無いので fallback のみ確認（単体テスト）。Render Swarm は凍結方針どおり対象外（触っていない）。
+- **残課題メモ（DOM 複製の削減）**: capture ごとの DOM 複製・使い捨て canvas は将来の削減候補（canvas 永続化 / export DOM を drawable canvas 内に常駐させ root は複製なし / per-layer の複製廃止）。内訳（複製・paint 待ち・描画）は未計測。詳細と判断は `doc/cloudplan/gpu-raster-pipeline-design.md` Phase 6 の残課題メモ。Phase 2 の直接 texture 入力の設計で一緒に検討する。
 - **Next steps**: #78 Phase 2（WebGPU compositor・`drawElementImageToTexture` による直接 texture 入力）。Phase 3 完了後に全体再計測。
 
 ### 2026-08-12（Claude Opus 5）— swarm 調査の到達点（ワーカー機が使用不可になり中断）
