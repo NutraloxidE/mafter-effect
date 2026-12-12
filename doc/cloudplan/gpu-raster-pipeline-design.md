@@ -266,10 +266,18 @@ const gpuEffectPasses = new Map<string, GpuEffectPass>();
 - **受け入れ**: preview 中に `readPixels` が発生しない（instrumentation で 0 回）。export fps が Phase 0 比で改善。abort / resource cleanup（`AbortSignal` 経路）で GPU resource がリークしない。
 - **rollback**: flag off で従来 `createImageBitmap`/`putImageData` 経路。
 
-### Phase 6 —（optional・保留）Experimental Direct DOM Capture
+### Phase 6 —（active・2026-12-12 #78 Phase 1）Direct DOM Capture（HTML-in-Canvas）
 
-- capability detection のうえ HTML-in-Canvas 系で DOM child を直接 texture 化する adapter を `DomCaptureBackend` の背後に追加。foreignObject との parity/速度比較。**canonical path の必須条件にしない。** 非対応は自動で foreignObject fallback。
-- **判定タイミング**: Phase 2〜5 の計測で「capture 自体が支配的」と確定し、かつ対応ブラウザ比率が十分なときのみ着手。
+- **状態**: 保留 → **active**（Issue #78「HTML-in-Canvas → WebGPU compositor → WGSL effects」の Phase 1）。Chrome 157 stable で `drawElementImage` 系 API が出たため着手。
+- **実装**: [`nativeElementCapture.ts`](../../src/runtime/nativeElementCapture.ts)。`compositeExportFrame` の root 一括 capture と per-layer capture（nested composite を含まないレイヤ）だけを対象に、機能検出 + 実機 probe のうえ native capture → 失敗/非対応は foreignObject へ明示 fallback。戻り値は `HTMLCanvasElement` のまま（`RasterCompositor` 契約不変）。**直接 WebGL/WebGPU texture 入力（`texElementSubImage2D` / `GPUQueue.drawElementImageToTexture`）は #78 Phase 2 で扱う。**
+- **canonical path の必須条件にしない**: Electron 35（Chromium 134）等の非対応環境は従来 foreignObject で成立する。kill switch `globalThis.__mafterNativeCapture = false`。
+- **計測**: `bench-native-capture-parity.mjs`（synthetic fixture 8 種の A/B・hit/fallback・capture ms）。結果と知見は spec §27.4.1「capture 方式」と `progress.md` 2026-12-12 を参照。
+- **対象外（Phase 3 で再評価）**: nested composite、`trackMatteCapture`、`rasterizeFilteredImage`、DomRenderer の live raster / adjustment capture。
+- **残課題メモ（2026-12-12・#78 Phase 2 で検討）**: Phase 1 は capture ごとに「DOM 複製 + canvas/video の内容コピー + 使い捨て drawable canvas の生成・接続」を行う（per-layer の切り出しで live DOM を破壊的に操作しないため・前フレーム snapshot の誤用を構造的に防ぐため）。将来の削減候補:
+  1. capture 用 canvas の永続化（安全・効果は小さい見込み）。
+  2. export renderer の DOM を最初から drawable canvas 内に置き、root 一括 capture は複製なしで live DOM を撮る（Shadow DOM・media state をそのまま保持。exporter / compFrameCapture の session 構築変更が必要）。Phase 2 の `GPUQueue.drawElementImageToTexture` も描画済み drawable 要素を要求するため、Phase 2 の設計で一緒に検討する。
+  3. per-layer の複製廃止（nested drawable の除外や付け外しによる切り分け）は毎フレーム live DOM 状態を変えるため、§27.4 のちらつき対策を再検証する必要があり難度が高い。
+  - 現状の 1 回あたり約 8〜10ms のうち「複製・接続」「paint 待ち」「描画」の内訳は未計測。削減に着手する前に内訳を計測する（軽量シーンの低速化の主因は paint 待ちと推定しているが根拠は未取得）。
 
 ### Phase 7 —（保留）Worker / OffscreenCanvas
 
@@ -361,4 +369,4 @@ const gpuEffectPasses = new Map<string, GpuEffectPass>();
 - Phase 1 は挙動を一切変えずに、以降の GPU backend を差し込める seam を作るだけ ＝ リスク最小・rollback 容易・parity test で保護。
 - Phase 2 以降（実 GPU 化）は Phase 0 の数値で投資対効果を確認してから、ユーザー確認のうえ着手する。
 
-**保留**: Phase 6（HTML-in-Canvas）・Phase 7（Worker）・§7 案B/C。WebGL2 が primary、WebGPU は現時点で対象外（必須化しない）。
+**保留**: Phase 7（Worker）・§7 案B/C。（Phase 6 HTML-in-Canvas は 2026-12-12 に active 化・#78 Phase 1）WebGL2 が primary、WebGPU は現時点で対象外（必須化しない）。

@@ -153,6 +153,7 @@ Live preview との違い:
 - `exportVideoStep=true` により、video 同期は `pause()` + frame-center target への決定論的 seek になる。
 - `flushVideoFrames()` は seek / decode / present を待ってから capture し、その後 split / packed alpha canvas を再合成する。
 - `compositeExportFrame()` は、条件に応じて root capture か z-order compositor を使う。adjustment layer、CSS blend、nested composite、3D 文脈が絡む場合は compositor 経路に入る。
+- `compositeExportFrame` の root 一括 / per-layer capture は、HTML-in-Canvas 対応ブラウザでは `nativeElementCapture.captureElementNative()`（clone を drawable canvas に接続 → `paint` → `drawElementImage`）を先に試し、失敗・非対応時だけ下記 foreignObject 経路へ戻る（#78 Phase 1・spec §27.4.1）。
 - `rasterCapture.inlineExportMedia()` は、SVG `foreignObject` rasterize の前に live canvas を PNG data に、live `<video>` を現在フレームの静止画に置き換える。split / packed alpha の video 要素は直接 inline せず、合成済み canvas を inline する。
 - 音声は `OfflineAudioContext` で `audio` / video 内蔵音声を mix する。映像の `flushVideoFrames()` とは独立した音声 capture 経路で、audio の trim / gain / fade を frame 境界に合わせて mux する。
 - mp4 は opaque。webm は `config.alpha` が true のとき VP9 `alpha: "keep"` で最終フレームの alpha を保持できる。PNG sequence は `config.alpha` が true のとき各 PNG が alpha を保持する。
@@ -222,6 +223,7 @@ Alpha mode ごとの詳細:
 | browser export | `src/runtime/exporter.ts` |
 | export / capture compositor | `src/runtime/exportComposite.ts` |
 | SVG foreignObject capture と media inline | `src/runtime/rasterCapture.ts` |
+| HTML-in-Canvas native capture（root / per-layer・fallback 計測） | `src/runtime/nativeElementCapture.ts` |
 | comp-frame capture / RAM / precomp raster input | `src/runtime/compFrameCapture.ts` |
 | HTML bundle player | `src/player/BundlePlayer.ts` |
 | bundle audio playback | `src/player/BundleAudioClock.ts`, `src/player/bundleFootageAudio.ts` |

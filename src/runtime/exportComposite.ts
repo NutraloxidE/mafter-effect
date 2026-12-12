@@ -33,6 +33,12 @@ import { videoDrawRect, type DirectVideoCaptureSource } from "./directVideoCaptu
 import type { DirectSolidCaptureDescriptor } from "./directSolidCapture";
 import { rgbaCss } from "./textRender";
 import type { DirectImageCaptureSource } from "./directImageCapture";
+import {
+  captureElementNative,
+  hasNativeCaptureApi,
+  isNativeCaptureEnabled,
+  type CaptureMethod,
+} from "./nativeElementCapture";
 
 const XHTML = "http://www.w3.org/1999/xhtml";
 
@@ -114,12 +120,55 @@ export interface ExportCompositeOptions {
   directSolidCaptures?: boolean;
   /** 読込済み単純2D imageをforeignObjectを介さず直接captureする。 */
   directImageCaptures?: boolean;
+  /**
+   * #78 Phase 1: root 一括 / per-layer capture に HTML-in-Canvas（drawElementImage）を使う。
+   * 既定 true（対応ブラウザでのみ実際に使われ、失敗時は foreignObject へ fallback）。
+   */
+  nativeCapture?: boolean;
 }
 
+// key は capture method を含む（native と foreignObject の結果を取り違えない）。
 const staticLayerCaptureCache = new WeakMap<HTMLElement, {
   key: string;
   capture: Promise<HTMLCanvasElement>;
 }>();
+
+/** native capture を試すべきか（API 有無だけの同期判定。実機 probe は captureElementNative 内）。 */
+function wantsNativeCapture(options: ExportCompositeOptions): boolean {
+  return options.nativeCapture !== false && isNativeCaptureEnabled() && hasNativeCaptureApi();
+}
+
+function scaleCanvas(src: HTMLCanvasElement, w: number, h: number): HTMLCanvasElement {
+  if (src.width === w && src.height === h) return src;
+  const scaled = makeCanvas(w, h);
+  scaled.getContext("2d")!.drawImage(src, 0, 0, w, h);
+  return scaled;
+}
+
+/**
+ * per-layer capture（nested composite を含まないレイヤだけ）を native で試し、失敗なら従来の
+ * captureLayerNode（foreignObject）へ戻す。返り値の method はキャッシュ判定に使う。
+ */
+async function captureLayerPreferNative(
+  layerDiv: HTMLElement,
+  perspective: string,
+  perspectiveOrigin: string,
+  nw: number,
+  nh: number,
+  native: boolean,
+): Promise<{ canvas: HTMLCanvasElement; method: CaptureMethod }> {
+  // nested composite は Phase 1 では移行しない（live DOM 置換による flicker を再導入しない）。
+  if (native && outermostComposites(layerDiv).length === 0) {
+    const r = await captureElementNative(layerDiv, {
+      nw, nh, bg: "transparent", perspective, perspectiveOrigin, kind: "layer",
+    });
+    if (r.ok) return { canvas: r.canvas, method: "native" };
+  }
+  return {
+    canvas: await captureLayerNode(layerDiv, perspective, perspectiveOrigin, nw, nh),
+    method: "foreignObject",
+  };
+}
 
 function makeCanvas(w: number, h: number): HTMLCanvasElement {
   const c = document.createElement("canvas");
@@ -348,13 +397,15 @@ async function captureLayerNodeWithCache(
   directVideoEnabled: boolean,
   directSolidEnabled: boolean,
   directImageEnabled: boolean,
+  nativeEnabled: boolean,
 ): Promise<HTMLCanvasElement> {
   if (directVideoEnabled && layer.directVideoCapture) {
     const direct = captureDirectVideoLayer(layer.directVideoCapture, nw, nh);
     if (direct) return direct;
   }
+  const preferred: CaptureMethod = nativeEnabled ? "native" : "foreignObject";
   const cacheKey = cacheEnabled && layer.captureCacheKey
-    ? `${nw}x${nh}|${perspective}|${perspectiveOrigin}|${layer.captureCacheKey}`
+    ? `${preferred}|${nw}x${nh}|${perspective}|${perspectiveOrigin}|${layer.captureCacheKey}`
     : null;
   if (cacheKey) {
     const cached = staticLayerCaptureCache.get(layer.div);
@@ -375,13 +426,19 @@ async function captureLayerNodeWithCache(
     }
   }
   if (!cacheKey) {
-    return captureLayerNode(layer.div, perspective, perspectiveOrigin, nw, nh);
+    return (await captureLayerPreferNative(layer.div, perspective, perspectiveOrigin, nw, nh, nativeEnabled)).canvas;
   }
 
-  const capture = captureLayerNode(layer.div, perspective, perspectiveOrigin, nw, nh);
+  const attempt = captureLayerPreferNative(layer.div, perspective, perspectiveOrigin, nw, nh, nativeEnabled);
+  const capture = attempt.then((r) => r.canvas);
   staticLayerCaptureCache.set(layer.div, { key: cacheKey, capture });
   try {
-    return await capture;
+    const r = await attempt;
+    // native 優先 key に foreignObject の fallback 結果を残さない（次フレームで native を再試行する）。
+    if (r.method !== preferred && staticLayerCaptureCache.get(layer.div)?.capture === capture) {
+      staticLayerCaptureCache.delete(layer.div);
+    }
+    return r.canvas;
   } catch (error) {
     if (staticLayerCaptureCache.get(layer.div)?.capture === capture) {
       staticLayerCaptureCache.delete(layer.div);
@@ -429,6 +486,10 @@ export async function compositeExportFrame(
     && !useDirectSolid
     && !useDirectImage
   ) {
+    if (wantsNativeCapture(options)) {
+      const r = await captureElementNative(root, { nw, nh, bg, kind: "root" });
+      if (r.ok) return scaleCanvas(r.canvas, w, h);
+    }
     return captureElementToCanvas(root, nw, nh, bg, w, h);
   }
 
@@ -446,27 +507,40 @@ export async function compositeExportFrame(
     && canUseWebGl2Compositor()
     && layers.every((l) => !l.isAdjustment || (l.exportChain != null && isGpuAdjustmentChain(l.exportChain)));
 
+  const nativeEnabled = wantsNativeCapture(options);
+  const captureLayer = (layer: ExportLayer) => captureLayerNodeWithCache(
+    layer,
+    perspective,
+    perspectiveOrigin,
+    nw,
+    nh,
+    options.cacheStaticLayerCaptures === true,
+    useDirectVideo,
+    useDirectSolid,
+    useDirectImage,
+    nativeEnabled,
+  );
+  // native 時は全レイヤの capture を同じ task で開始する。clone の接続が 1 回の rendering update に
+  // 揃うため、paint 待ちがレイヤ数に比例しない。合成順は下の z 昇順ループで従来どおり。
+  const preCaptured = nativeEnabled
+    ? layers.map((layer) => (layer.isAdjustment ? null : captureLayer(layer)))
+    : null;
+  // 失敗した capture の unhandled rejection を防ぐ（エラーは下の await で従来どおり伝播）。
+  preCaptured?.forEach((p) => p?.catch(() => undefined));
+  const layerCanvas = (layer: ExportLayer, index: number): Promise<HTMLCanvasElement> =>
+    preCaptured?.[index] ?? captureLayer(layer);
+
   let master: HTMLCanvasElement;
   if (gpuEligible) {
     const ops: GpuOp[] = [];
-    for (const layer of layers) {
+    for (const [index, layer] of layers.entries()) {
       if (layer.isAdjustment) {
         if (layer.exportChain) ops.push({ kind: "adjust", chain: layer.exportChain });
         continue;
       }
       ops.push({
         kind: "draw",
-        canvas: await captureLayerNodeWithCache(
-          layer,
-          perspective,
-          perspectiveOrigin,
-          nw,
-          nh,
-          options.cacheStaticLayerCaptures === true,
-          useDirectVideo,
-          useDirectSolid,
-          useDirectImage,
-        ),
+        canvas: await layerCanvas(layer, index),
         blendMode: layer.blendMode,
       });
     }
@@ -479,31 +553,18 @@ export async function compositeExportFrame(
     );
   } else {
     const compositor = new Canvas2DCompositor(nw, nh, bg);
-    for (const layer of layers) {
+    for (const [index, layer] of layers.entries()) {
       if (layer.isAdjustment) {
         if (layer.exportChain) await compositor.applyAdjustment(layer.exportChain, nw, nh);
         continue;
       }
-      const sub = await captureLayerNodeWithCache(
-        layer,
-        perspective,
-        perspectiveOrigin,
-        nw,
-        nh,
-        options.cacheStaticLayerCaptures === true,
-        useDirectVideo,
-        useDirectSolid,
-        useDirectImage,
-      );
+      const sub = await layerCanvas(layer, index);
       compositor.drawLayer(sub, layer.blendMode);
     }
     master = compositor.finish();
   }
 
-  if (w === nw && h === nh) return master;
-  const scaled = makeCanvas(w, h);
-  scaled.getContext("2d")!.drawImage(master, 0, 0, w, h);
-  return scaled;
+  return scaleCanvas(master, w, h);
 }
 
 /** z 順の GPU 合成オペレーション（capture 済みレイヤ描画 or 調整 chain 適用）。 */
