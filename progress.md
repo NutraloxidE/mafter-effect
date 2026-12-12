@@ -1,6 +1,23 @@
 
 # Progress
 
+### 2026-12-12（Claude Code）— #78 Phase 1: HTML-in-Canvas native capture（root 一括 / per-layer）
+
+- **実装**: [nativeElementCapture.ts](src/runtime/nativeElementCapture.ts) を新設し、[exportComposite.ts](src/runtime/exportComposite.ts) の root 一括 capture と per-layer capture（nested composite を含まないレイヤ）に配線。優先順は direct video/solid/image → native → foreignObject。戻り値は `HTMLCanvasElement` のまま。spec §27.4.1「capture 方式」、`doc/cloudplan/gpu-raster-pipeline-design.md` Phase 6 を active に更新。§5 / INV / project.json は不変。
+- **方式**: 対象をその時点で clone（canvas bitmap・video 現フレームは直接コピー、shadow root は再構築）→ perspective wrapper → wrapper の shadow root → 使い捨て `<canvas content="drawable">` に接続 → `requestPaint`/`paint` → `drawElementImage`。live DOM 非破壊。per-layer は同一 task で全レイヤを開始して 1 rendering update にまとめる。fallback 理由と hit 数は `getNativeCaptureStats()`。kill switch `globalThis.__mafterNativeCapture = false`。
+- **実機で分かった API の罠（Chromium 158）**:
+  - canvas が **viewport の完全に外**（export container の `left:-(nw+20)px` と同じ置き方）だと、`paint` は来るのに snapshot が**例外なしで空**になる。→ capture canvas は viewport 原点に `opacity:0` で置く。`visibility:hidden` は "No cached paint record" で throw。
+  - `ElementImage` は撮った canvas 以外に描けない（"captured from a different canvas"）。
+  - snapshot には backdrop-filter / perspective / preserve-3d が反映される（foreignObject は backdrop-filter を落とす）。
+  - developer.chrome.com はこのクラウド環境のネットワーク許可外で読めなかった。API 形は WICG explainer と実機で確認。
+- **計測（同一環境・headless Chromium 158・`bench-native-capture-parity.mjs` / 実プロジェクト zip）**:
+  - synthetic 8 fixture（static / transparent / blend / 3D / filter+調整 / HTML comp / nested / video）: native 使用率 100%（fallback 0）、A 側（kill switch）hit 0＝負のコントロール成立。parity は 7 fixture で maxAbs 0、video で mean 0.25（foreignObject 側の JPEG 化差）。
+  - **軽いシーンは native の方が遅い**: compFrame 1 枚 7〜10ms → 16〜20ms、png-seq 30f 210〜370ms → 520〜590ms。native は `paint`（≒vsync・約 16ms）を 1 回待つ固定レイテンシがあり、foreignObject の decode より長い。
+  - **重い実プロジェクトは native の方が速い**: comp32（split alpha 動画、10f png-seq）20.4s → 17.0s、comp33（packed alpha 動画）png-seq 19.4s → 17.1s、webm 30f 62.8s → 53.1s。平均画素差 0.04〜0.05（maxAbs ≤63 は video 部分の JPEG 差）。
+- **無回帰**: `npm test` 1486 passed（4 Errors は main でも同じく出る既存の indexedDB 系）。verify-fast-export-parity / verify-export-adjustment / verify-bundle-export / bench-gpu-raster-compositor-parity / bench-gpu-raster-blend-parity すべて PASS（native 有効のまま）。`npm run build:player` 済み（差分なし＝player は exportComposite を含まない）。
+- **未実施 / 既知**: Electron は API が無いので fallback のみ確認（単体テスト）。headful 実 Chrome での計測は未実施（vsync 周期が速度差に直結）。Render Swarm は凍結方針どおり対象外。
+- **Next steps**: (1) 軽いシーンの paint 待ちを隠す（clone 後は live DOM を次フレームへ進められるので、exporter で capture N と render N+1 を重ねる）か、軽いフレームでは foreignObject を選ぶ判定を入れるかを決める。(2) #78 Phase 2（WebGPU compositor・`drawElementImageToTexture` による直接 texture 入力）。
+
 ### 2026-08-12（Claude Opus 5）— swarm 調査の到達点（ワーカー機が使用不可になり中断）
 
 - **前回の「真因」は外れ**: transfer / `MemoryFs` の detach 修正（PR #71）を入れても症状は一切変わらなかった。あのバグ自体は実在するので修正は維持するが、**この症状の原因ではない**。

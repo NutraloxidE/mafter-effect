@@ -1,0 +1,692 @@
+{
+  "when": "2026-12-12T14:12:36.807Z",
+  "frames": [
+    0,
+    7,
+    15
+  ],
+  "repeat": 3,
+  "fixtures": {
+    "static": {
+      "ok": true,
+      "tolerance": {
+        "maxMean": 1,
+        "why": "same rasterizer; text AA only"
+      },
+      "perFrame": {
+        "0": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 29
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 29
+          }
+        },
+        "7": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 31
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 31
+          }
+        },
+        "15": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 31
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 31
+          }
+        }
+      },
+      "compFrame": {
+        "foreignObjectMedianMs": 7.7,
+        "nativeMedianMs": 15,
+        "nativeStats": {
+          "hits": 9,
+          "fallbacks": {},
+          "captureMsTotal": 66.9000000001397,
+          "rootHits": 9,
+          "layerHits": 0
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        },
+        "nativeCaptureMsAvg": 7.43
+      },
+      "exportPngSeq30": {
+        "foreignObjectMs": 227.4,
+        "nativeMs": 530.1,
+        "nativeStats": {
+          "hits": 30,
+          "fallbacks": {},
+          "captureMsTotal": 387.59999999962747,
+          "rootHits": 30,
+          "layerHits": 0
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        }
+      }
+    },
+    "transparent": {
+      "ok": true,
+      "tolerance": {
+        "maxMean": 1,
+        "why": "same rasterizer; straight alpha edges only"
+      },
+      "perFrame": {
+        "0": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 58704,
+            "colors": 3
+          },
+          "native": {
+            "opaque": 58704,
+            "colors": 3
+          }
+        },
+        "7": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 58704,
+            "colors": 3
+          },
+          "native": {
+            "opaque": 58704,
+            "colors": 3
+          }
+        },
+        "15": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 58704,
+            "colors": 3
+          },
+          "native": {
+            "opaque": 58704,
+            "colors": 3
+          }
+        }
+      },
+      "compFrame": {
+        "foreignObjectMedianMs": 7.3,
+        "nativeMedianMs": 16.1,
+        "nativeStats": {
+          "hits": 9,
+          "fallbacks": {},
+          "captureMsTotal": 86.5,
+          "rootHits": 9,
+          "layerHits": 0
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        },
+        "nativeCaptureMsAvg": 9.61
+      },
+      "exportPngSeq30": {
+        "foreignObjectMs": 246.1,
+        "nativeMs": 565,
+        "nativeStats": {
+          "hits": 30,
+          "fallbacks": {},
+          "captureMsTotal": 406.2999999993481,
+          "rootHits": 30,
+          "layerHits": 0
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        }
+      }
+    },
+    "blend": {
+      "ok": true,
+      "tolerance": {
+        "maxMean": 1,
+        "why": "per-layer capture then identical Canvas2D blend"
+      },
+      "perFrame": {
+        "0": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 5
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 5
+          }
+        },
+        "7": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 6
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 6
+          }
+        },
+        "15": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 5
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 5
+          }
+        }
+      },
+      "compFrame": {
+        "foreignObjectMedianMs": 9.6,
+        "nativeMedianMs": 17,
+        "nativeStats": {
+          "hits": 27,
+          "fallbacks": {},
+          "captureMsTotal": 231.79999999934807,
+          "rootHits": 0,
+          "layerHits": 27
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        },
+        "nativeCaptureMsAvg": 8.59
+      },
+      "exportPngSeq30": {
+        "foreignObjectMs": 312,
+        "nativeMs": 554.6,
+        "nativeStats": {
+          "hits": 90,
+          "fallbacks": {},
+          "captureMsTotal": 1096.8999999994412,
+          "rootHits": 0,
+          "layerHits": 90
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        }
+      }
+    },
+    "threeD": {
+      "ok": true,
+      "tolerance": {
+        "maxMean": 1.5,
+        "why": "perspective projection resampling differs at edges"
+      },
+      "perFrame": {
+        "0": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 3
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 3
+          }
+        },
+        "7": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 36
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 36
+          }
+        },
+        "15": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 31
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 31
+          }
+        }
+      },
+      "compFrame": {
+        "foreignObjectMedianMs": 8.9,
+        "nativeMedianMs": 17.3,
+        "nativeStats": {
+          "hits": 27,
+          "fallbacks": {},
+          "captureMsTotal": 224,
+          "rootHits": 0,
+          "layerHits": 27
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        },
+        "nativeCaptureMsAvg": 8.3
+      },
+      "exportPngSeq30": {
+        "foreignObjectMs": 355.3,
+        "nativeMs": 571.1,
+        "nativeStats": {
+          "hits": 90,
+          "fallbacks": {},
+          "captureMsTotal": 1152.0000000009313,
+          "rootHits": 0,
+          "layerHits": 90
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        }
+      }
+    },
+    "filter": {
+      "ok": true,
+      "tolerance": {
+        "maxMean": 2,
+        "why": "blur radius sampling differs slightly between paint paths"
+      },
+      "perFrame": {
+        "0": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 73
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 73
+          }
+        },
+        "7": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 131
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 131
+          }
+        },
+        "15": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 163
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 163
+          }
+        }
+      },
+      "compFrame": {
+        "foreignObjectMedianMs": 19.9,
+        "nativeMedianMs": 31.4,
+        "nativeStats": {
+          "hits": 18,
+          "fallbacks": {},
+          "captureMsTotal": 164.79999999981374,
+          "rootHits": 0,
+          "layerHits": 18
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        },
+        "nativeCaptureMsAvg": 9.16
+      },
+      "exportPngSeq30": {
+        "foreignObjectMs": 715.2,
+        "nativeMs": 1113.4,
+        "nativeStats": {
+          "hits": 60,
+          "fallbacks": {},
+          "captureMsTotal": 755.8999999994412,
+          "rootHits": 0,
+          "layerHits": 60
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        }
+      }
+    },
+    "html": {
+      "ok": true,
+      "tolerance": {
+        "maxMean": 2,
+        "why": "HTML comp shadow DOM; text AA"
+      },
+      "perFrame": {
+        "0": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 14
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 14
+          }
+        },
+        "7": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 14
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 14
+          }
+        },
+        "15": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 19
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 19
+          }
+        }
+      },
+      "compFrame": {
+        "foreignObjectMedianMs": 6.2,
+        "nativeMedianMs": 15.5,
+        "nativeStats": {
+          "hits": 9,
+          "fallbacks": {},
+          "captureMsTotal": 75.69999999995343,
+          "rootHits": 9,
+          "layerHits": 0
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        },
+        "nativeCaptureMsAvg": 8.41
+      },
+      "exportPngSeq30": {
+        "foreignObjectMs": 196,
+        "nativeMs": 520.1,
+        "nativeStats": {
+          "hits": 30,
+          "fallbacks": {},
+          "captureMsTotal": 401.3000000005122,
+          "rootHits": 30,
+          "layerHits": 0
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        }
+      }
+    },
+    "nested": {
+      "ok": true,
+      "tolerance": {
+        "maxMean": 1,
+        "why": "nested composite stays legacy; other layers native"
+      },
+      "perFrame": {
+        "0": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 4
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 4
+          }
+        },
+        "7": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 4
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 4
+          }
+        },
+        "15": {
+          "maxAbs": 0,
+          "mean": 0,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 4
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 4
+          }
+        }
+      },
+      "compFrame": {
+        "foreignObjectMedianMs": 21.1,
+        "nativeMedianMs": 23,
+        "nativeStats": {
+          "hits": 18,
+          "fallbacks": {},
+          "captureMsTotal": 204.69999999995343,
+          "rootHits": 0,
+          "layerHits": 18
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        },
+        "nativeCaptureMsAvg": 11.37
+      },
+      "exportPngSeq30": {
+        "foreignObjectMs": 864.4,
+        "nativeMs": 1094.9,
+        "nativeStats": {
+          "hits": 60,
+          "fallbacks": {},
+          "captureMsTotal": 941.2000000001863,
+          "rootHits": 0,
+          "layerHits": 60
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        }
+      }
+    },
+    "video": {
+      "ok": true,
+      "tolerance": {
+        "maxMean": 3,
+        "why": "foreignObject inlines video as JPEG(q=0.92); native copies RGBA"
+      },
+      "perFrame": {
+        "0": {
+          "maxAbs": 1,
+          "mean": 0.0006,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 3
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 3
+          }
+        },
+        "7": {
+          "maxAbs": 1,
+          "mean": 0.25,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 2
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 2
+          }
+        },
+        "15": {
+          "maxAbs": 1,
+          "mean": 0.25,
+          "sizeMatch": true,
+          "foreignObject": {
+            "opaque": 230400,
+            "colors": 2
+          },
+          "native": {
+            "opaque": 230400,
+            "colors": 2
+          }
+        }
+      },
+      "compFrame": {
+        "foreignObjectMedianMs": 324.6,
+        "nativeMedianMs": 341.9,
+        "nativeStats": {
+          "hits": 18,
+          "fallbacks": {},
+          "captureMsTotal": 140.2000000004191,
+          "rootHits": 0,
+          "layerHits": 18
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        },
+        "nativeCaptureMsAvg": 7.79
+      },
+      "exportPngSeq30": {
+        "foreignObjectMs": 7904.6,
+        "nativeMs": 6784.3,
+        "nativeStats": {
+          "hits": 60,
+          "fallbacks": {},
+          "captureMsTotal": 638.3000000007451,
+          "rootHits": 0,
+          "layerHits": 60
+        },
+        "negativeControlStats": {
+          "hits": 0,
+          "fallbacks": {},
+          "captureMsTotal": 0,
+          "rootHits": 0,
+          "layerHits": 0
+        }
+      }
+    }
+  },
+  "pageErrors": []
+}
