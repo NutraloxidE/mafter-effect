@@ -94,8 +94,10 @@ vec3 clipColor(vec3 c) {
   float l = lum(c);
   float n = min(min(c.r, c.g), c.b);
   float x = max(max(c.r, c.g), c.b);
-  if (n < 0.0) c = l + (c - l) * l / (l - n);
-  if (x > 1.0) c = l + (c - l) * (1.0 - l) / (x - l);
+  // 分母 0（全チャネル同値で l が範囲外に丸め出た場合）は 0/0=NaN → source alpha=0 でも 0*NaN で
+  // backdrop を黒く潰す（#78 実測）。その時は灰色 l のまま。
+  if (n < 0.0 && l - n > 0.0) c = l + (c - l) * l / (l - n);
+  if (x > 1.0 && x - l > 0.0) c = l + (c - l) * (1.0 - l) / (x - l);
   return c;
 }
 vec3 setLum(vec3 c, float l) { return clipColor(c + (l - lum(c))); }

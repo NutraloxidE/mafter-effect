@@ -47,6 +47,7 @@ import {
   canUseWebGpuCompositor,
   ensureWebGpuCompositor,
   isWebGpuCompositorEnabled,
+  isWebGpuDirectInputEnabled,
   recordWebGpuFailure,
 } from "./compositor/WebGpuCompositor";
 
@@ -535,7 +536,7 @@ export async function compositeExportFrame(
   );
   // #78 Phase 2: WebGPU 合成 + native capture 時は、canvas を介さず描画済み drawable 要素を
   // drawElementImageToTexture で直接 texture へ送る（wantsElementSource が真の層だけ）。
-  const directElementInput = useWebGpu && nativeEnabled && hasDrawElementImageToTexture();
+  const directElementInput = useWebGpu && nativeEnabled && isWebGpuDirectInputEnabled() && hasDrawElementImageToTexture();
   // native 時は全レイヤの capture を同じ task で開始する。clone の接続が 1 回の rendering update に
   // 揃うため、paint 待ちがレイヤ数に比例しない。合成順は下の z 昇順ループで従来どおり。
   // 直接入力時は GPU 分岐側が element source と canvas capture を同じ task でまとめて開始する。

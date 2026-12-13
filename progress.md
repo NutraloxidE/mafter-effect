@@ -1,6 +1,16 @@
 
 # Progress
 
+### 2026-12-13（Claude Code）— #78 Phase 2: WebGPU compositor の切り分け（readback 出力・NaN 修正・batch submit）
+
+- **前提（ユーザー実 GPU 計測・Issue #78 コメント）**: Intel Iris Xe / Chrome 158 headed で videoFrameVsCopy は全 0。WebGPU は blend15 で maxAbs 251〜253、direct は normal3d / transparent で 43〜48、速度は全 fixture で WebGL2 より遅い。方針: **WebGL2 既定を維持**・buffer readback を実装して既存出力と比較・readback で差が消えると仮定せずまず切り分ける・閾値は緩めない。
+- **実装**: [WebGpuCompositor.ts](src/runtime/compositor/WebGpuCompositor.ts) に出力方式 `canvas` / `readback`（初期化時 probe で選択・`__mafterWebGpuOutput` で強制）、source texture / uniform の pool（8 枠）による per-frame batch submit、時間内訳 stats（upload / settle / readback / finish）。直接入力の kill switch `__mafterWebGpuDirectInput = false`（[exportComposite.ts](src/runtime/exportComposite.ts)）。spec §27.4.1「WebGPU compositor」・design doc Phase 6b を追記。§5 / INV / project.json 不変。
+- **blend15 の大差の原因 = ClipColor の 0/0=NaN**（非分離 blend・全チャネル同値の backdrop・source alpha=0 の画素が黒潰れ）。**WebGL2 shader にも同じ式があり**、SwiftShader では WebGL2 でも再現していた。両 shader に分母 guard を入れて解消。回帰 fixture `greyNonSep` を追加し、guard を外すと maxAbs 254 / mean 7.96 で FAIL することを確認（負のコントロール）。実 GPU の WebGPU 251 が同じ原因かは実機再計測で確認する（未確認）。
+- **SwiftShader での結果（bench 6 方式）**: webgpu-readback / native-upload / direct は全 fixture で CPU と maxAbs ≤2・WebGL2 と ≤1・**direct と native-upload の差 0**（この環境では直接入力のラスタライズ差なし）。webgpu-canvas はこの環境では device 破棄で使えない（probe が readback を選ぶ）。submit は normal3d 1 回/frame、blend15（17 層）3 回/frame。SwiftShader の時間は settle（GPU エミュレーション）が支配的で実機の参考にならない。
+- **bench 改修**: [bench-webgpu-compositor-parity.mjs](bench-webgpu-compositor-parity.mjs) に canvas/readback 強制・native-upload（直接入力だけの差の切り分け）・許容差超え画素数 / bbox / チャネル別 max・blend mode ごとのセル maxAbs・vsWebgl2 / vsNativeUpload（診断）・時間内訳。透過 comp では VideoFrame 検査をしない（exporter が directGpuSurface を使うのは不透明出力のみ）。
+- **注意**: dev server 起動中に compositor を編集すると、vite の HMR で `?t=` 付きの別 module instance ができ、bench が読む stats が 0 になる（WebGPU が動いていないように見える）。bench 前に dev server を再起動する。
+- **Next steps**: ユーザーの実 GPU で bench 再計測（parity・vsNativeUpload・canvas vs readback・時間内訳）。その結果で direct の差の原因と性能の律速（error scope / upload / readback）を判断。既定化はその後。Phase 3（WGSL effects）。
+
 ### 2026-12-12（Claude Code）— #78 Phase 1: HTML-in-Canvas native capture（root 一括 / per-layer）
 
 - **実装**: [nativeElementCapture.ts](src/runtime/nativeElementCapture.ts) を新設し、[exportComposite.ts](src/runtime/exportComposite.ts) の root 一括 capture と per-layer capture（nested composite を含まないレイヤ）に配線。優先順は direct video/solid/image → native → foreignObject。戻り値は `HTMLCanvasElement` のまま。spec §27.4.1「capture 方式」、`doc/cloudplan/gpu-raster-pipeline-design.md` Phase 6 を active に更新。§5 / INV / project.json は不変。

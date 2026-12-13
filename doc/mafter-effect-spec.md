@@ -2976,6 +2976,13 @@ HTML（live）再生でディストーション 3 種（`wave` / `ripple` / `tur
   - **既知の制約（確定・2026-12-12）**: native は対象フレームの `paint`（1 描画更新）を待つため、軽量シーンでは foreignObject より遅い（重い video 系では速い）。capture 方式の自動選択や capture/render のフレーム並列化は行わず、#78 Phase 2・3 完了後の全体再計測で判断する。
   - **キャッシュ**: `staticLayerCaptureCache` の key は capture method（`native` / `foreignObject`）を含む。native 優先 key に fallback 結果は残さない。
   - **対象外（従来経路のまま）**: nested composite を含むレイヤ（`compositeContainer` 再帰含む）・`trackMatteCapture.ts`・`rasterizeFilteredImage`・DomRenderer の live raster / adjustment capture・bundle player の live DOM・preview UI。capture method は `project.json` に保存しない。INV-1/2/3・§5 型への変更は無い。
+- **WebGPU compositor（#78 Phase 2・実験・既定 OFF・2026-12-13）**: GPU 合成対象フレーム（WebGL2 compositor と同じ eligibility）で、実行時フラグ `globalThis.__mafterWebGpuCompositor = true` のときだけ [`WebGpuCompositor.ts`](../src/runtime/compositor/WebGpuCompositor.ts) を WebGL2 より先に試す。**既定は WebGL2 のまま**（実 GPU 計測で WebGPU が全 fixture で遅かったため・既定化は parity と速度の実機確認後に判断）。backend 選択は `project.json` に保存しない。
+  - **合成式**: WebGL2 blend shader の WGSL 移植（straight source・premultiplied accumulator・15 blend mode と mosaic）。normal も blend shader（mode 0）で流す。parity の基準は Canvas2D（CPU）で許容差は WebGL2 と同じ（maxAbs 3 / mean 0.5）。
+  - **非分離 blend の ClipColor**: 分母（`l - n` / `x - l`）が 0 のときは補正しない（灰色 `l` のまま）。全チャネル同値の backdrop で `lum(c)` が丸めで範囲外に出ると 0/0=NaN になり、source alpha=0 の画素でも backdrop を黒く潰していた（WebGL2 と WGSL の両方に同じ guard。2026-12-13 実測・回帰 fixture `greyNonSep`）。
+  - **出力方式**: `"canvas"`（accumulator を WebGPU canvas に提示し、同一 task 内で 2D 複製 / VideoFrame 化）と `"readback"`（straight へ変換して buffer に読み戻し 2D canvas を作る・lifetime 制約なし）。初期化時に canvas 出力を実機 probe（既知色を提示→同一 task で読む→device 生存確認）し、失敗なら readback。`globalThis.__mafterWebGpuOutput = "canvas" | "readback"` で強制可（計測用・非直列化）。
+  - **直接 HTML 入力**: native capture 有効時、Phase 1 で native canvas capture していた層は `GPUQueue.drawElementImageToTexture` で canvas を介さず source texture へ送る（失敗時は同じ snapshot を canvas へ replay）。kill switch `globalThis.__mafterWebGpuDirectInput = false`。
+  - **命令の送り方**: source texture と uniform を pool（8 枠）で持ち、1 フレームの upload と合成 pass をまとめて submit する（レイヤ数に比例して submit しない）。検証 / OOM エラーは frame 単位の error scope で検出し、エラー・device lost は同じ capture 列で WebGL2 → Canvas2D へ fallback。
+  - **計測**: `bench-webgpu-compositor-parity.mjs`（cpu / webgl2 / webgpu-canvas / webgpu-readback / native-upload / direct の 6 方式・blend mode ごとのセル局在化・時間内訳）。INV-1/2/3・§5 型への変更は無い。
 
 ### §27.5 解決（resolve）と ResolvedScene（確定・INV-1/3）
 

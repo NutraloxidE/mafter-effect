@@ -16,10 +16,17 @@
 //   - adapter / device / pipeline 生成は `ensureWebGpuCompositor()`（async）で 1 回だけ。合成は同期 API。
 //   - 検証エラーは `settle()`（async）で popErrorScope して確認してから `finish()` で提示する。
 //     合成結果は持続する accumulator texture にあるので、settle を await しても失われない。
-//   - 出力 canvas の current texture は次の rendering update で失効しうる（WebGL の
-//     preserveDrawingBuffer 相当は無い）。`finish()` は提示と 2D canvas への複製（または
-//     VideoFrame 化される canvas の返却）を**同一 task 内**で行う。directSurface で返した canvas は
-//     呼び出し側が同じ task 内（await の続きのマイクロタスク）で消費すること。
+//   - 出力方式は 2 つ（初期化時の実機 probe で選ぶ・`__mafterWebGpuOutput` で強制可）:
+//     * "canvas": accumulator を WebGPU canvas に提示。current texture は次の rendering update で失効
+//       しうる（WebGL の preserveDrawingBuffer 相当は無い）ので、`finish()` は提示と 2D canvas への複製
+//       （または VideoFrame 化される canvas の返却）を**同一 task 内**で行う。directSurface で返した
+//       canvas は呼び出し側が同じ task 内（await の続きのマイクロタスク）で消費すること。
+//     * "readback": accumulator を straight へ変換して buffer に読み戻し、`settle()` 内で 2D canvas を
+//       作る。canvas 提示の lifetime に依存しない。SwiftShader（Chromium 158）では WebGPU canvas の
+//       読み出しで device が破棄されるため、そこではこちらになる（2026-12-12 実測）。
+//   - GPU 命令は 1 フレームでまとめて submit する。copyExternalImageToTexture / drawElementImageToTexture /
+//     writeBuffer は queue 操作なので、レイヤごとに別の source texture・uniform を使い（上限 POOL_SIZE で
+//     途中 submit して再利用）、順序を保ったまま submit 回数をレイヤ数に比例させない。
 
 import type { BlendMode } from "../../core/schema";
 import type { ExportChain } from "../exportComposite";
@@ -88,8 +95,10 @@ fn clipColor(cIn: vec3f) -> vec3f {
   let l = lum(c);
   let n = min(min(c.r, c.g), c.b);
   let x = max(max(c.r, c.g), c.b);
-  if (n < 0.0) { c = l + (c - l) * l / (l - n); }
-  if (x > 1.0) { c = l + (c - l) * (1.0 - l) / (x - l); }
+  // 分母 0（全チャネル同値で l が範囲外に丸め出た場合）は 0/0=NaN になり、source alpha=0 の画素でも
+  // 0*NaN で backdrop を黒く潰す（#78 実測: 白に近い backdrop 上の非分離 blend）。その時は灰色 l のまま。
+  if (n < 0.0 && l - n > 0.0) { c = l + (c - l) * l / (l - n); }
+  if (x > 1.0 && x - l > 0.0) { c = l + (c - l) * (1.0 - l) / (x - l); }
   return c;
 }
 fn setLum(c: vec3f, l: f32) -> vec3f { return clipColor(c + (l - lum(c))); }
@@ -177,16 +186,37 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 }
 `;
 
+// readback 用: premultiplied accumulator → straight（putImageData の入力形式）。
+const UNPREMULT_WGSL = /* wgsl */ `
+${FULLSCREEN_VS}
+@group(0) @binding(0) var accum: texture_2d<f32>;
+@fragment
+fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let c = textureLoad(accum, vec2i(pos.xy), 0);
+  return select(vec4f(0.0), vec4f(c.rgb / c.a, c.a), c.a > 0.0);
+}
+`;
+
 const TEX_FORMAT: GPUTextureFormat = "rgba8unorm";
+/** 1 回の submit にまとめるレイヤ数の上限（= source texture / uniform の pool サイズ）。 */
+const POOL_SIZE = 8;
+
+export type WebGpuOutputMode = "canvas" | "readback";
 
 interface FrameTargets {
   w: number;
   h: number;
-  src: GPUTexture;
   accum: [GPUTexture, GPUTexture];
-  /** blend の bind group（index = 読む accumulator）。 */
-  blendBind: [GPUBindGroup, GPUBindGroup];
+  /** source texture pool（POOL_SIZE 枚・straight）。 */
+  src: GPUTexture[];
+  /** blend bind group: [pool index][読む accumulator index]。 */
+  blendBind: [GPUBindGroup, GPUBindGroup][];
   presentBind: [GPUBindGroup, GPUBindGroup];
+  /** readback 用（readback mode のみ）。 */
+  straight: GPUTexture | null;
+  unpremultBind: [GPUBindGroup, GPUBindGroup] | null;
+  readBuffer: GPUBuffer | null;
+  bytesPerRow: number;
 }
 
 interface MosaicTemp {
@@ -197,14 +227,16 @@ interface MosaicTemp {
 
 interface GpuState {
   device: GPUDevice;
-  canvas: HTMLCanvasElement;
-  context: GPUCanvasContext;
+  output: WebGpuOutputMode;
+  canvas: HTMLCanvasElement | null;
+  context: GPUCanvasContext | null;
   blendPipeline: GPURenderPipeline;
   mosaicDownPipeline: GPURenderPipeline;
   mosaicUpPipeline: GPURenderPipeline;
   presentPipeline: GPURenderPipeline;
-  blendParams: GPUBuffer;
-  mosaicParams: GPUBuffer;
+  unpremultPipeline: GPURenderPipeline;
+  /** uniform pool（POOL_SIZE 個・16 byte）。blend / mosaic 共用。 */
+  params: GPUBuffer[];
   targets: FrameTargets | null;
   mosaicTemp: MosaicTemp | null;
   broken: boolean;
@@ -224,16 +256,42 @@ export function isWebGpuCompositorEnabled(): boolean {
   return (globalThis as { __mafterWebGpuCompositor?: unknown }).__mafterWebGpuCompositor === true;
 }
 
+/**
+ * 直接 HTML 入力（drawElementImageToTexture）の kill switch（非直列化・切り分け用）。
+ * `globalThis.__mafterWebGpuDirectInput = false` で native capture の canvas を upload する経路にする。
+ */
+export function isWebGpuDirectInputEnabled(): boolean {
+  return (globalThis as { __mafterWebGpuDirectInput?: unknown }).__mafterWebGpuDirectInput !== false;
+}
+
+/** 出力方式の強制（bench / 切り分け用・非直列化）。未指定なら実機 probe で決める。 */
+function forcedOutputMode(): WebGpuOutputMode | null {
+  const v = (globalThis as { __mafterWebGpuOutput?: unknown }).__mafterWebGpuOutput;
+  return v === "canvas" || v === "readback" ? v : null;
+}
+
 export interface WebGpuCompositorStats {
   frames: number;
   directSurfaceFrames: number;
   elementUploads: number;
   canvasUploads: number;
+  submits: number;
+  readbackFrames: number;
+  /** 現在の出力方式（未初期化なら null）。 */
+  output: WebGpuOutputMode | null;
+  /** canvas 出力 probe が失敗して readback を選んだ回数。 */
+  canvasProbeFailures: number;
+  /** 実機の時間内訳（ms 合計・計測用）: source upload の発行 / settle（GPU 完了待ち + 読み戻し）/ 読み戻し分 / finish。 */
+  uploadMs: number;
+  settleMs: number;
+  readbackMs: number;
+  finishMs: number;
   failures: Record<string, number>;
 }
 
 const stats: WebGpuCompositorStats = {
-  frames: 0, directSurfaceFrames: 0, elementUploads: 0, canvasUploads: 0, failures: {},
+  frames: 0, directSurfaceFrames: 0, elementUploads: 0, canvasUploads: 0, submits: 0, readbackFrames: 0,
+  output: null, canvasProbeFailures: 0, uploadMs: 0, settleMs: 0, readbackMs: 0, finishMs: 0, failures: {},
 };
 
 function publishStats(): void {
@@ -255,28 +313,33 @@ export function resetWebGpuCompositorStats(): void {
   stats.directSurfaceFrames = 0;
   stats.elementUploads = 0;
   stats.canvasUploads = 0;
+  stats.submits = 0;
+  stats.readbackFrames = 0;
+  stats.uploadMs = 0;
+  stats.settleMs = 0;
+  stats.readbackMs = 0;
+  stats.finishMs = 0;
   stats.failures = {};
   publishStats();
 }
 
-async function createState(): Promise<GpuState | null> {
+async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | null> {
   const gpu = (globalThis.navigator as Navigator | undefined)?.gpu;
   if (!gpu || typeof document === "undefined") return null;
   const adapter = await gpu.requestAdapter();
   if (!adapter) return null;
   const device = await adapter.requestDevice();
-  const canvas = document.createElement("canvas");
-  const context = canvas.getContext("webgpu");
-  if (!context) {
-    device.destroy();
-    return null;
+  let canvas: HTMLCanvasElement | null = null;
+  let context: GPUCanvasContext | null = null;
+  if (output === "canvas") {
+    canvas = document.createElement("canvas");
+    context = canvas.getContext("webgpu");
+    if (!context) {
+      device.destroy();
+      return null;
+    }
+    context.configure({ device, format: TEX_FORMAT, alphaMode: "premultiplied", usage: GPUTextureUsage.RENDER_ATTACHMENT });
   }
-  context.configure({
-    device,
-    format: TEX_FORMAT,
-    alphaMode: "premultiplied",
-    usage: GPUTextureUsage.RENDER_ATTACHMENT,
-  });
 
   const pipeline = (code: string, label: string) => {
     const module = device.createShaderModule({ code, label });
@@ -289,15 +352,15 @@ async function createState(): Promise<GpuState | null> {
     });
   };
   device.pushErrorScope("validation");
-  const [blendPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline] = await Promise.all([
+  const [blendPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline] = await Promise.all([
     pipeline(BLEND_WGSL, "mafter-blend"),
     pipeline(MOSAIC_DOWN_WGSL, "mafter-mosaic-down"),
     pipeline(MOSAIC_UP_WGSL, "mafter-mosaic-up"),
     pipeline(PRESENT_WGSL, "mafter-present"),
+    pipeline(UNPREMULT_WGSL, "mafter-unpremult"),
   ]);
-  const uniform = () => device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  const blendParams = uniform();
-  const mosaicParams = uniform();
+  const params = Array.from({ length: POOL_SIZE }, () =>
+    device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
   const initError = await device.popErrorScope();
   if (initError) {
     recordWebGpuFailure("init-validation");
@@ -306,9 +369,9 @@ async function createState(): Promise<GpuState | null> {
   }
 
   const s: GpuState = {
-    device, canvas, context,
-    blendPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline,
-    blendParams, mosaicParams,
+    device, output, canvas, context,
+    blendPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline,
+    params,
     targets: null, mosaicTemp: null,
     broken: false, lastError: null,
   };
@@ -325,7 +388,54 @@ async function createState(): Promise<GpuState | null> {
 }
 
 /**
- * device / pipeline を準備する（1 回だけ・共有）。非対応・失敗・使用中は null。device lost 後は
+ * canvas 出力が実際に読めるかを確かめる: 既知色を提示 → 同一 task で 2D へ複製して画素を見る →
+ * 少し待って device が生きているか。SwiftShader では画素が 0 のまま device が破棄される。
+ */
+async function probeCanvasOutput(s: GpuState): Promise<boolean> {
+  if (!s.canvas || !s.context) return false;
+  try {
+    s.canvas.width = 4;
+    s.canvas.height = 4;
+    const encoder = s.device.createCommandEncoder();
+    const rp = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: s.context.getCurrentTexture().createView(),
+        loadOp: "clear",
+        clearValue: [1, 0, 0, 1],
+        storeOp: "store",
+      }],
+    });
+    rp.end();
+    s.device.queue.submit([encoder.finish()]);
+    const out = document.createElement("canvas");
+    out.width = 4;
+    out.height = 4;
+    const ctx = out.getContext("2d")!;
+    ctx.drawImage(s.canvas, 0, 0);
+    const px = ctx.getImageData(1, 1, 1, 1).data;
+    await s.device.queue.onSubmittedWorkDone();
+    await new Promise((r) => setTimeout(r, 50));
+    return !s.broken && px[0]! > 250 && px[1]! < 5 && px[3]! > 250;
+  } catch {
+    return false;
+  }
+}
+
+async function createState(): Promise<GpuState | null> {
+  const forced = forcedOutputMode();
+  if (forced === "readback") return createDeviceState("readback");
+  const s = await createDeviceState("canvas");
+  if (!s) return null;
+  if (forced === "canvas") return s;
+  if (await probeCanvasOutput(s)) return s;
+  stats.canvasProbeFailures += 1;
+  recordWebGpuFailure("canvas-output-probe");
+  try { s.device.destroy(); } catch { /* already lost */ }
+  return createDeviceState("readback");
+}
+
+/**
+ * device / pipeline を準備する（1 回だけ・共有）。非対応・失敗・使用中は false。device lost 後は
  * 次回呼び出しで作り直す。
  */
 export async function ensureWebGpuCompositor(): Promise<boolean> {
@@ -342,62 +452,79 @@ export async function ensureWebGpuCompositor(): Promise<boolean> {
   initPromise = null;
   if (!s) return false;
   state = s;
+  stats.output = s.output;
+  publishStats();
   return !inUse;
+}
+
+function destroyTargets(t: FrameTargets): void {
+  t.accum.forEach((x) => x.destroy());
+  t.src.forEach((x) => x.destroy());
+  t.straight?.destroy();
+  t.readBuffer?.destroy();
 }
 
 function disposeState(): void {
   if (!state) return;
   try {
-    state.targets?.src.destroy();
-    state.targets?.accum.forEach((t) => t.destroy());
+    if (state.targets) destroyTargets(state.targets);
     state.mosaicTemp?.tex.destroy();
-    state.context.unconfigure();
+    state.context?.unconfigure();
     state.device.destroy();
   } catch { /* best-effort */ }
   state = null;
+  stats.output = null;
 }
 
-/** テスト / 計測用: 共有 device を捨てる。 */
+/** テスト / 計測用: 共有 device を捨てる（出力方式の再 probe にも使う）。 */
 export function __disposeWebGpuCompositor(): void {
   disposeState();
   inUse = false;
 }
 
-function makeTexture(device: GPUDevice, w: number, h: number, label: string): GPUTexture {
+function makeTexture(device: GPUDevice, w: number, h: number, label: string, extra = 0): GPUTexture {
   return device.createTexture({
     label,
     size: [w, h],
     format: TEX_FORMAT,
     // copyExternalImageToTexture / drawElementImageToTexture の転送先には RENDER_ATTACHMENT も要る。
-    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST,
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST | extra,
   });
 }
 
 function ensureTargets(s: GpuState, w: number, h: number): FrameTargets {
   if (s.targets && s.targets.w === w && s.targets.h === h) return s.targets;
-  if (s.targets) {
-    s.targets.src.destroy();
-    s.targets.accum.forEach((t) => t.destroy());
-  }
+  if (s.targets) destroyTargets(s.targets);
   const { device } = s;
-  const src = makeTexture(device, w, h, "mafter-src");
   const accum: [GPUTexture, GPUTexture] = [
     makeTexture(device, w, h, "mafter-accum-0"),
     makeTexture(device, w, h, "mafter-accum-1"),
   ];
-  const blendBind = [0, 1].map((i) => device.createBindGroup({
+  const src = Array.from({ length: POOL_SIZE }, (_, i) => makeTexture(device, w, h, `mafter-src-${i}`));
+  const blendBind = src.map((srcTex, i) => [0, 1].map((r) => device.createBindGroup({
     layout: s.blendPipeline.getBindGroupLayout(0),
     entries: [
-      { binding: 0, resource: accum[i]!.createView() },
-      { binding: 1, resource: src.createView() },
-      { binding: 2, resource: { buffer: s.blendParams } },
+      { binding: 0, resource: accum[r]!.createView() },
+      { binding: 1, resource: srcTex.createView() },
+      { binding: 2, resource: { buffer: s.params[i]! } },
     ],
+  })) as [GPUBindGroup, GPUBindGroup]);
+  const singleBind = (pl: GPURenderPipeline) => [0, 1].map((r) => device.createBindGroup({
+    layout: pl.getBindGroupLayout(0),
+    entries: [{ binding: 0, resource: accum[r]!.createView() }],
   })) as [GPUBindGroup, GPUBindGroup];
-  const presentBind = [0, 1].map((i) => device.createBindGroup({
-    layout: s.presentPipeline.getBindGroupLayout(0),
-    entries: [{ binding: 0, resource: accum[i]!.createView() }],
-  })) as [GPUBindGroup, GPUBindGroup];
-  s.targets = { w, h, src, accum, blendBind, presentBind };
+  const readback = s.output === "readback";
+  const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
+  s.targets = {
+    w, h, accum, src, blendBind,
+    presentBind: singleBind(s.presentPipeline),
+    straight: readback ? makeTexture(device, w, h, "mafter-straight", GPUTextureUsage.COPY_SRC) : null,
+    unpremultBind: readback ? singleBind(s.unpremultPipeline) : null,
+    readBuffer: readback
+      ? device.createBuffer({ size: bytesPerRow * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
+      : null,
+    bytesPerRow,
+  };
   return s.targets;
 }
 
@@ -440,6 +567,10 @@ export class WebGpuCompositor implements RasterCompositor {
   private readIdx = 0;
   private done = false;
   private settled = false;
+  private encoder: GPUCommandEncoder;
+  /** 現在の encoder で使った pool スロット数（source texture / uniform）。 */
+  private slot = 0;
+  private readbackCanvas: HTMLCanvasElement | null = null;
 
   constructor(nw: number, nh: number, bg: string) {
     if (!state || state.broken) throw new Error("WebGpuCompositor: device not ready");
@@ -453,8 +584,8 @@ export class WebGpuCompositor implements RasterCompositor {
     device.pushErrorScope("validation");
     this.t = ensureTargets(this.s, nw, nh);
     const [r, g, b, a] = parseBg(bg);
-    const encoder = device.createCommandEncoder();
-    const rp = encoder.beginRenderPass({
+    this.encoder = device.createCommandEncoder();
+    const rp = this.encoder.beginRenderPass({
       colorAttachments: [{
         view: this.t.accum[0].createView(),
         loadOp: "clear",
@@ -463,20 +594,36 @@ export class WebGpuCompositor implements RasterCompositor {
       }],
     });
     rp.end();
-    device.queue.submit([encoder.finish()]);
+  }
+
+  /** pool が尽きたら記録済みの命令を submit して、次のスロットを返す。 */
+  private takeSlot(): number {
+    if (this.slot >= POOL_SIZE) this.submit();
+    return this.slot++;
+  }
+
+  private submit(): void {
+    this.s.device.queue.submit([this.encoder.finish()]);
+    stats.submits += 1;
+    this.encoder = this.s.device.createCommandEncoder();
+    this.slot = 0;
   }
 
   drawLayer(sub: HTMLCanvasElement, blendMode: BlendMode): void {
     if (sub.width === 0 || sub.height === 0) return;
     this.assertOpen();
-    // straight-alpha で upload（GL 版 blend パスの UNPACK_PREMULTIPLY_ALPHA=false と同じ）。
+    const i = this.takeSlot();
+    const t0 = performance.now();
+    // straight-alpha で upload（GL 版 blend パスの UNPACK_PREMULTIPLY_ALPHA=false と同じ）。capture canvas は
+    // 常に nw×nh（compositeExportFrame の契約）なので source texture 全面が上書きされる。
     this.s.device.queue.copyExternalImageToTexture(
       { source: sub },
-      { texture: this.t.src, premultipliedAlpha: false },
+      { texture: this.t.src[i]!, premultipliedAlpha: false },
       [Math.min(sub.width, this.nw), Math.min(sub.height, this.nh)],
     );
     stats.canvasUploads += 1;
-    this.blendSrc(blendMode);
+    stats.uploadMs += performance.now() - t0;
+    this.blendSlot(i, blendMode);
   }
 
   /**
@@ -485,36 +632,34 @@ export class WebGpuCompositor implements RasterCompositor {
    */
   drawElementLayer(source: NativeElementSource, blendMode: BlendMode): void {
     this.assertOpen();
+    const i = this.takeSlot();
     const queue = this.s.device.queue as GPUQueue & {
       drawElementImageToTexture(
         source: { source: Element },
         destination: { texture: GPUTexture; size: [number, number]; premultipliedAlpha?: boolean },
       ): void;
     };
+    const t0 = performance.now();
     // 既定（premultipliedAlpha 未指定）は straight（実機確認済み）。canvas 経路と同じ規約。
     queue.drawElementImageToTexture(
       { source: source.host },
-      { texture: this.t.src, size: [Math.min(source.width, this.nw), Math.min(source.height, this.nh)] },
+      { texture: this.t.src[i]!, size: [Math.min(source.width, this.nw), Math.min(source.height, this.nh)] },
     );
     source.markTextureUpload();
     stats.elementUploads += 1;
-    this.blendSrc(blendMode);
+    stats.uploadMs += performance.now() - t0;
+    this.blendSlot(i, blendMode);
   }
 
   private assertOpen(): void {
-    if (this.done) throw new Error("WebGpuCompositor: finish already called");
+    if (this.done || this.settled) throw new Error("WebGpuCompositor: already settled");
     if (this.s.broken) throw new Error("WebGpuCompositor: device lost");
   }
 
-  private blendSrc(blendMode: BlendMode): void {
-    const { device } = this.s;
-    // 小さい転送でも source texture 全面を上書きしないと前レイヤの残りが混ざる。capture canvas は常に
-    // nw×nh（compositeExportFrame の契約）なので全面転送になる。
-    device.queue.writeBuffer(this.s.blendParams, 0, new Int32Array([blendModeToGpuId(blendMode), 0, 0, 0]));
+  private blendSlot(i: number, blendMode: BlendMode): void {
+    this.s.device.queue.writeBuffer(this.s.params[i]!, 0, new Int32Array([blendModeToGpuId(blendMode), 0, 0, 0]));
     const writeIdx = 1 - this.readIdx;
-    const encoder = device.createCommandEncoder();
-    pass(encoder, this.t.accum[writeIdx]!.createView(), this.s.blendPipeline, this.t.blendBind[this.readIdx]!);
-    device.queue.submit([encoder.finish()]);
+    pass(this.encoder, this.t.accum[writeIdx]!.createView(), this.s.blendPipeline, this.t.blendBind[i]![this.readIdx]!);
     this.readIdx = writeIdx;
   }
 
@@ -536,38 +681,64 @@ export class WebGpuCompositor implements RasterCompositor {
     const { device } = this.s;
     const bw = Math.ceil(this.nw / blockSize);
     const bh = Math.ceil(this.nh / blockSize);
+    // temp texture は 1 枚なので、前の mosaic pass が submit 前なら先に流す（同じ temp を上書きしない）。
+    if (this.s.mosaicTemp && this.mosaicPending) this.submit();
     const temp = ensureMosaicTemp(this.s, bw, bh);
-    device.queue.writeBuffer(this.s.mosaicParams, 0, new Int32Array([this.nw, this.nh, blockSize, 0]));
+    const i = this.takeSlot();
+    const paramBuf = this.s.params[i]!;
+    device.queue.writeBuffer(paramBuf, 0, new Int32Array([this.nw, this.nh, blockSize, 0]));
     const writeIdx = 1 - this.readIdx;
     const downBind = device.createBindGroup({
       layout: this.s.mosaicDownPipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: this.t.accum[this.readIdx]!.createView() },
-        { binding: 1, resource: { buffer: this.s.mosaicParams } },
+        { binding: 1, resource: { buffer: paramBuf } },
       ],
     });
     const upBind = device.createBindGroup({
       layout: this.s.mosaicUpPipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: temp.tex.createView() },
-        { binding: 1, resource: { buffer: this.s.mosaicParams } },
+        { binding: 1, resource: { buffer: paramBuf } },
       ],
     });
-    const encoder = device.createCommandEncoder();
-    pass(encoder, temp.tex.createView(), this.s.mosaicDownPipeline, downBind);
-    pass(encoder, this.t.accum[writeIdx]!.createView(), this.s.mosaicUpPipeline, upBind);
-    device.queue.submit([encoder.finish()]);
+    pass(this.encoder, temp.tex.createView(), this.s.mosaicDownPipeline, downBind);
+    pass(this.encoder, this.t.accum[writeIdx]!.createView(), this.s.mosaicUpPipeline, upBind);
+    this.mosaicPending = true;
     this.readIdx = writeIdx;
   }
 
+  private mosaicPending = false;
+
   /**
-   * 検証 / OOM エラーを確認する（async）。エラーなら throw（呼び出し側が WebGL2 / Canvas2D へ fallback）。
-   * 結果は accumulator texture に持続しているので、ここで task をまたいでも失われない。
+   * 記録済みの命令を submit し、検証 / OOM エラーを確認する（async）。エラーなら throw（呼び出し側が
+   * WebGL2 / Canvas2D へ fallback）。readback mode ではここで buffer を読み戻して 2D canvas を作る。
+   * 結果は持続する accumulator texture にあるので、ここで task をまたいでも失われない。
    */
   async settle(): Promise<void> {
     if (this.settled) return;
     this.settled = true;
+    const t0 = performance.now();
+    try {
+      await this.settleInner();
+    } finally {
+      stats.settleMs += performance.now() - t0;
+    }
+  }
+
+  private async settleInner(): Promise<void> {
     const { device } = this.s;
+    const readback = this.s.output === "readback";
+    if (readback) {
+      const t = this.t;
+      pass(this.encoder, t.straight!.createView(), this.s.unpremultPipeline, t.unpremultBind![this.readIdx]!);
+      this.encoder.copyTextureToBuffer(
+        { texture: t.straight! },
+        { buffer: t.readBuffer!, bytesPerRow: t.bytesPerRow },
+        [this.nw, this.nh],
+      );
+    }
+    this.submit();
     const validation = await device.popErrorScope();
     const oom = await device.popErrorScope();
     if (validation || oom || this.s.broken) {
@@ -575,18 +746,54 @@ export class WebGpuCompositor implements RasterCompositor {
       recordWebGpuFailure(reason);
       throw new Error(`WebGpuCompositor: ${reason}: ${(validation ?? oom)?.message ?? this.s.lastError ?? ""}`);
     }
+    if (readback) {
+      const t1 = performance.now();
+      this.readbackCanvas = await this.readBack();
+      stats.readbackMs += performance.now() - t1;
+    }
+  }
+
+  private async readBack(): Promise<HTMLCanvasElement> {
+    const t = this.t;
+    const buf = t.readBuffer!;
+    await buf.mapAsync(GPUMapMode.READ);
+    try {
+      const src = new Uint8Array(buf.getMappedRange());
+      const img = new ImageData(this.nw, this.nh);
+      const rowBytes = this.nw * 4;
+      for (let y = 0; y < this.nh; y++) {
+        img.data.set(src.subarray(y * t.bytesPerRow, y * t.bytesPerRow + rowBytes), y * rowBytes);
+      }
+      const out = document.createElement("canvas");
+      out.width = this.nw;
+      out.height = this.nh;
+      out.getContext("2d")!.putImageData(img, 0, 0);
+      stats.readbackFrames += 1;
+      return out;
+    } finally {
+      buf.unmap();
+    }
   }
 
   /**
-   * accumulator を出力 canvas に提示し、同一 task 内で 2D canvas へ複製して返す。`copyToCanvas2d=false`
-   * なら WebGPU canvas 自体を返す（VideoFrame 化を呼び出し側が同じ task 内で行う前提）。
+   * canvas mode: accumulator を出力 canvas に提示し、同一 task 内で 2D canvas へ複製して返す
+   * （`copyToCanvas2d=false` なら WebGPU canvas 自体を返す・VideoFrame 化は呼び出し側が同じ task 内で）。
+   * readback mode: settle() で作った 2D canvas を返す（lifetime の制約なし）。
    */
   finish(copyToCanvas2d = true): HTMLCanvasElement {
     if (this.done) throw new Error("WebGpuCompositor: finish already called");
     this.done = true;
+    const t0 = performance.now();
     try {
       if (!this.settled) throw new Error("WebGpuCompositor: settle() must be awaited before finish()");
-      const { device, canvas, context } = this.s;
+      stats.frames += 1;
+      if (this.readbackCanvas) {
+        publishStats();
+        return this.readbackCanvas;
+      }
+      const { device } = this.s;
+      const canvas = this.s.canvas!;
+      const context = this.s.context!;
       if (canvas.width !== this.nw || canvas.height !== this.nh) {
         canvas.width = this.nw;
         canvas.height = this.nh;
@@ -594,7 +801,7 @@ export class WebGpuCompositor implements RasterCompositor {
       const encoder = device.createCommandEncoder();
       pass(encoder, context.getCurrentTexture().createView(), this.s.presentPipeline, this.t.presentBind[this.readIdx]!);
       device.queue.submit([encoder.finish()]);
-      stats.frames += 1;
+      stats.submits += 1;
       if (!copyToCanvas2d) {
         stats.directSurfaceFrames += 1;
         publishStats();
@@ -608,6 +815,7 @@ export class WebGpuCompositor implements RasterCompositor {
       out.getContext("2d")!.drawImage(canvas, 0, 0);
       return out;
     } finally {
+      stats.finishMs += performance.now() - t0;
       inUse = false;
     }
   }
