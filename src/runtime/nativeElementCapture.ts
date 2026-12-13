@@ -61,6 +61,16 @@ export interface NativeCaptureStats {
   textureUploads: number;
   /** 直接転送に失敗し、同じ snapshot を canvas へ replay した回数。 */
   sourceReplays: number;
+  /**
+   * 時間内訳（ms 合計・hit / miss を問わず prepare を通った分）。最適化の前に律速を特定するため:
+   * 複製と接続（同期）/ img decode・video 現フレームの待ち / paint 待ち / drawElementImage。
+   * per-layer は同じ task で並行に走るので、paint 待ちは「レイヤ数 × 1 回の rendering update」ではなく
+   * 重なった待ちの合計である点に注意（frame 単位の wall-clock は呼び出し側で測る）。
+   */
+  cloneMsTotal: number;
+  mediaWaitMsTotal: number;
+  paintWaitMsTotal: number;
+  drawMsTotal: number;
 }
 
 export type NativeCaptureResult =
@@ -99,6 +109,7 @@ type DrawElementImage = (element: Element, dx: number, dy: number, dw: number, d
 
 const stats: NativeCaptureStats = {
   hits: 0, fallbacks: {}, captureMsTotal: 0, rootHits: 0, layerHits: 0, textureUploads: 0, sourceReplays: 0,
+  cloneMsTotal: 0, mediaWaitMsTotal: 0, paintWaitMsTotal: 0, drawMsTotal: 0,
 };
 
 function publishStats(): void {
@@ -120,6 +131,10 @@ export function resetNativeCaptureStats(): void {
   stats.hits = 0;
   stats.fallbacks = {};
   stats.captureMsTotal = 0;
+  stats.cloneMsTotal = 0;
+  stats.mediaWaitMsTotal = 0;
+  stats.paintWaitMsTotal = 0;
+  stats.drawMsTotal = 0;
   stats.rootHits = 0;
   stats.layerHits = 0;
   stats.textureUploads = 0;
@@ -451,10 +466,14 @@ async function prepareNativeCapture(
     // drawElementImageToTexture は「rendering context を持つ canvas」の子孫しか受け付けない。
     const ctx = canvas.getContext("2d");
     if (!ctx) return "draw-failed";
+    const t1 = performance.now();
+    stats.cloneMsTotal += t1 - t0;
     if (pending.length > 0) await Promise.all(pending);
-    if (!(await waitForPaint(canvas, options.timeoutMs ?? NATIVE_CAPTURE_PAINT_TIMEOUT_MS))) {
-      return "paint-timeout";
-    }
+    const t2 = performance.now();
+    stats.mediaWaitMsTotal += t2 - t1;
+    const painted = await waitForPaint(canvas, options.timeoutMs ?? NATIVE_CAPTURE_PAINT_TIMEOUT_MS);
+    stats.paintWaitMsTotal += performance.now() - t2;
+    if (!painted) return "paint-timeout";
     ok = true;
     return { canvas, host, ctx, nw, nh, t0 };
   } finally {
@@ -467,11 +486,14 @@ function drawPrepared(p: PreparedCapture, bg: string): boolean {
     p.ctx.fillStyle = bg;
     p.ctx.fillRect(0, 0, p.nw, p.nh);
   }
+  const t0 = performance.now();
   try {
     (p.ctx as unknown as { drawElementImage: DrawElementImage }).drawElementImage(p.host, 0, 0, p.nw, p.nh);
     return true;
   } catch {
     return false;
+  } finally {
+    stats.drawMsTotal += performance.now() - t0;
   }
 }
 

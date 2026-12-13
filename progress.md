@@ -9,6 +9,8 @@
 - **SwiftShader での結果（bench 6 方式）**: webgpu-readback / native-upload / direct は全 fixture で CPU と maxAbs ≤2・WebGL2 と ≤1・**direct と native-upload の差 0**（この環境では直接入力のラスタライズ差なし）。webgpu-canvas はこの環境では device 破棄で使えない（probe が readback を選ぶ）。submit は normal3d 1 回/frame、blend15（17 層）3 回/frame。SwiftShader の時間は settle（GPU エミュレーション）が支配的で実機の参考にならない。
 - **bench 改修**: [bench-webgpu-compositor-parity.mjs](bench-webgpu-compositor-parity.mjs) に canvas/readback 強制・native-upload（直接入力だけの差の切り分け）・許容差超え画素数 / bbox / チャネル別 max・blend mode ごとのセル maxAbs・vsWebgl2 / vsNativeUpload（診断）・時間内訳。透過 comp では VideoFrame 検査をしない（exporter が directGpuSurface を使うのは不透明出力のみ）。
 - **注意**: dev server 起動中に compositor を編集すると、vite の HMR で `?t=` 付きの別 module instance ができ、bench が読む stats が 0 になる（WebGPU が動いていないように見える）。bench 前に dev server を再起動する。
+- **実 GPU 再計測（ユーザー・Iris Xe・034e238）**: NaN 修正で blend15 の 251 は解消。WebGPU 合成は canvas / readback とも全 5 シーンで parity PASS。direct と native-upload の差は全シーン 0、ただし既存方式（foreignObject 基準）との maxAbs 72 が残る。速度（median ms）WebGL2 1.1〜4.7 / WebGPU 5.5〜26.2 / direct 26.4〜38.6。ユーザー所見: 律速は転送より HTML capture と描画待ち。
+- **切り分けの追加（2026-12-13）**: native capture の時間内訳 stats（clone / media 待ち / paint 待ち / draw）と bench の `cpu-native` モード（CPU 合成 + native capture）・`vsCpuNative` を追加。72 が「native capture と foreignObject のラスタライズ差」（Phase 1 の WebGL2 既定経路にも乗る）か「WebGPU 合成差」かを実機で判定する。SwiftShader では capture 1 回あたり clone 0.1ms / paint 待ち 6〜10ms / draw 0.4ms で、**DOM 複製はほぼ無視でき律速は paint 待ち**（実機で要確認）。
 - **Next steps**: ユーザーの実 GPU で bench 再計測（parity・vsNativeUpload・canvas vs readback・時間内訳）。その結果で direct の差の原因と性能の律速（error scope / upload / readback）を判断。既定化はその後。Phase 3（WGSL effects）。
 
 ### 2026-12-12（Claude Code）— #78 Phase 1: HTML-in-Canvas native capture（root 一括 / per-layer）

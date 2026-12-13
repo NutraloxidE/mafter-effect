@@ -2,13 +2,16 @@
 //
 // 同一 fixture・同一フレームを複数方式で撮って比較する:
 //   cpu             : Canvas2DCompositor（reference）
+//   cpu-native      : Canvas2DCompositor・レイヤ = native capture（WebGPU を含まない native capture だけの差）
 //   webgl2          : 既存 WebGL2 compositor
 //   webgpu-canvas   : WebGPU・出力 = WebGPU canvas 提示（強制）・レイヤ = foreignObject canvas
 //   webgpu-readback : WebGPU・出力 = buffer 読み戻し（強制）・レイヤ = foreignObject canvas
 //   native-upload   : WebGPU（出力は probe 選択）・レイヤ = native capture の canvas を upload
 //   direct          : WebGPU（出力は probe 選択）・レイヤ = drawElementImageToTexture で直接入力
 // 切り分け: webgpu-canvas vs webgpu-readback = 出力方式の差 / native-upload vs cpu = native capture +
-// 合成の差 / direct vs native-upload = 直接入力（texture への HTML ラスタライズ）だけの差。
+// 合成の差 / direct vs native-upload = 直接入力（texture への HTML ラスタライズ）だけの差 /
+// cpu-native vs cpu = native capture（drawElementImage）と foreignObject のラスタライズ差 /
+// native-upload・direct vs cpu-native = native 入力を揃えたときの WebGPU 合成の差（vsCpuNative・診断）。
 // 加えて directGpuSurface（WebGPU canvas をそのまま VideoFrame 化）で得た画素が 2D 複製経路と一致する
 // ことを確認する（current texture の失効前に VideoFrame 化できている＝output lifetime の検証）。
 // exporter が directGpuSurface を使うのは不透明出力だけなので、透過 comp ではこの検査をしない。
@@ -155,9 +158,9 @@ async function run(mode, compId, opaque) {
     const g = globalThis;
     const m = opts.mode;
     const isWebGpu = m.startsWith("webgpu") || m === "native-upload" || m === "direct";
-    g.__mafterGpuCompositor = m !== "cpu";
+    g.__mafterGpuCompositor = m !== "cpu" && m !== "cpu-native";
     g.__mafterWebGpuCompositor = isWebGpu;
-    g.__mafterNativeCapture = m === "native-upload" || m === "direct" ? undefined : false;
+    g.__mafterNativeCapture = m === "native-upload" || m === "direct" || m === "cpu-native" ? undefined : false;
     g.__mafterWebGpuDirectInput = m === "direct" ? undefined : false;
     g.__mafterWebGpuOutput = m === "webgpu-canvas" ? "canvas" : m === "webgpu-readback" ? "readback" : undefined;
     const wg = await import("/src/runtime/compositor/WebGpuCompositor.ts");
@@ -209,7 +212,7 @@ async function run(mode, compId, opaque) {
           ms.push(performance.now() - t0);
           if (r > 0) continue;
           frames[f] = read(canvas);
-          if (opts.mode !== "cpu" && opts.opaque) {
+          if (opts.mode !== "cpu" && opts.mode !== "cpu-native" && opts.opaque) {
             // exporter と同じく await の続き（同一 task）で VideoFrame 化する。
             const direct = await compositeExportFrame(ctx.renderer, ctx.nw, ctx.nh, ctx.nw, ctx.nh, bg, {
               enableGpuCompositor: true, directGpuSurface: true,
@@ -280,7 +283,7 @@ function blendCells(a, b, w, frame, scale = 1) {
   return out;
 }
 const median = (xs) => { const s = [...xs].sort((x, y) => x - y); return +s[Math.floor(s.length / 2)].toFixed(2); };
-const ALL_MODES = ["cpu", "webgl2", "webgpu-canvas", "webgpu-readback", "native-upload", "direct"];
+const ALL_MODES = ["cpu", "cpu-native", "webgl2", "webgpu-canvas", "webgpu-readback", "native-upload", "direct"];
 const MODES = process.env.BENCH_MODES ? ["cpu", ...process.env.BENCH_MODES.split(",").filter((m) => m !== "cpu")] : ALL_MODES;
 const W = 640;
 const OPAQUE = { normal3d: true, blend15: true, mosaic: true, transparent: false, greyNonSep: true };
@@ -298,13 +301,15 @@ for (const [name, compId] of Object.entries(fixtures)) {
       const d = diff(res.cpu.frames[f], res[m].frames[f], W);
       const ds = diff(res.cpu.scaled[f], res[m].scaled[f], W / 2);
       // directGpuSurface（VideoFrame）は同じ方式の 2D 複製と比べる（lifetime の検証なので同方式比較）。
-      const dv = m === "cpu" || !OPAQUE[name] ? null : diff(res[m].frames[f], res[m].surface[f], W);
+      const dv = m === "cpu" || m === "cpu-native" || !OPAQUE[name] ? null : diff(res[m].frames[f], res[m].surface[f], W);
       // 診断用（ゲートしない）: 同じ式の WebGL2 との差・直接入力だけの差。
-      const vsWebgl2 = m !== "cpu" && m !== "webgl2" && res.webgl2 ? diff(res.webgl2.frames[f], res[m].frames[f], W) : null;
+      const vsWebgl2 = m !== "cpu" && m !== "cpu-native" && m !== "webgl2" && res.webgl2 ? diff(res.webgl2.frames[f], res[m].frames[f], W) : null;
       const vsNativeUpload = m === "direct" && res["native-upload"]
         ? diff(res["native-upload"].frames[f], res[m].frames[f], W) : null;
+      const vsCpuNative = (m === "native-upload" || m === "direct") && res["cpu-native"]
+        ? diff(res["cpu-native"].frames[f], res[m].frames[f], W) : null;
       const cells = name === "blend15" && m !== "cpu" ? blendCells(res.cpu.frames[f], res[m].frames[f], W, f) : undefined;
-      perFrame[f] = { vsCpu: d, scaledVsCpu: ds, videoFrameVsCopy: dv, vsWebgl2, vsNativeUpload, cells };
+      perFrame[f] = { vsCpu: d, scaledVsCpu: ds, videoFrameVsCopy: dv, vsWebgl2, vsNativeUpload, vsCpuNative, cells };
       worstAbs = Math.max(worstAbs, d.maxAbs, ds.maxAbs, dv?.maxAbs ?? 0);
       worstMean = Math.max(worstMean, d.mean, ds.mean, dv?.mean ?? 0);
     }
@@ -312,6 +317,7 @@ for (const [name, compId] of Object.entries(fixtures)) {
     const noFail = Object.keys(st.failures).length === 0;
     let control = true;
     if (m === "cpu" || m === "webgl2") control = st.frames === 0;
+    if (m === "cpu-native") control = st.frames === 0 && res[m].native.hits > 0;
     if (m === "webgl2") control = control && res[m].glFrames > 0;
     if (m === "webgpu-canvas") control = st.frames > 0 && st.readbackFrames === 0 && st.elementUploads === 0 && noFail;
     if (m === "webgpu-readback") control = st.frames > 0 && st.readbackFrames > 0 && st.elementUploads === 0 && noFail;
@@ -325,12 +331,18 @@ for (const [name, compId] of Object.entries(fixtures)) {
       : [];
     const w2 = FRAMES.map((f) => perFrame[f].vsWebgl2?.maxAbs).filter((x) => x != null);
     const nu = FRAMES.map((f) => perFrame[f].vsNativeUpload?.maxAbs).filter((x) => x != null);
+    const cn = FRAMES.map((f) => perFrame[f].vsCpuNative?.maxAbs).filter((x) => x != null);
+    const nat = res[m].native;
+    const natBreak = nat.hits || nat.cloneMsTotal
+      ? ` nativeMs/capture(clone/media/paint/draw)=${[nat.cloneMsTotal, nat.mediaWaitMsTotal, nat.paintWaitMsTotal, nat.drawMsTotal]
+        .map((x) => (x / Math.max(1, nat.hits)).toFixed(1)).join("/")}` : "";
     console.log(
       `${name.padEnd(12)} ${m.padEnd(15)} maxAbs=${String(worstAbs).padStart(3)} mean=${worstMean.toFixed(3)} `
       + `ms=${String(median(res[m].ms)).padStart(7)} out=${st.output ?? "-"} gpuFrames=${st.frames} submits=${st.submits} `
       + `elemUp=${st.elementUploads} canvasUp=${st.canvasUploads} fail=${JSON.stringify(st.failures)}`
       + (st.frames ? ` perFrameMs(up/settle/rb/fin)=${[st.uploadMs, st.settleMs, st.readbackMs, st.finishMs].map((x) => (x / st.frames).toFixed(1)).join("/")}` : "")
       + (w2.length ? ` vsGL=${Math.max(...w2)}` : "") + (nu.length ? ` vsNativeUpload=${Math.max(...nu)}` : "")
+      + (cn.length ? ` vsCpuNative=${Math.max(...cn)}` : "") + natBreak
       + (badCells.length ? ` badCells=${badCells.join(",")}` : "")
       + ` ${ok ? "OK" : control ? "FAIL" : "FAIL(control)"}`,
     );
