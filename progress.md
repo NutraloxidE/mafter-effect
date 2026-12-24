@@ -1,6 +1,14 @@
 
 # Progress
 
+### 2026-12-24（Claude Code）— MV 方式の取り込み 2: image / solid の変形を GPU で行う
+
+- **実装**: [gpuQuad.ts](src/runtime/compositor/gpuQuad.ts)。normal blend の単純 2D image / solid を、全画面 canvas ではなく「素材 1 回転送 + 座標」で描く。WebGL2（既定）/ WebGPU 両対応。対象外は従来経路（spec §27.4.1）。取り込み 1 は PR #80 でマージ・本番反映済み。
+- **計測（SwiftShader・`bench-gpu-quads.mjs`）**: 1080p・動く画像 8 枚の合成中央値は WebGL2 221.8 → 47.4ms、WebGPU 714 → 71.2ms。webm 8 フレームの書き出しは 1801 → 394ms。アプリの実 GPU では未計測。合成だけの単体試作は、ユーザーの GTX 980 Ti で WebGL2 11.5 → 0.5ms、WebGPU 16.9 → 3ms（3 フレーム先行で 0.35ms）。
+- **画素差（Canvas2D 比）**: 内側は最大 2。ただし小数 px 移動の画像だけ最大 10（CPU 描画の Canvas2D が補間の重みを 1/16 に丸めるため）。回転した縁は最大 28。同じ Chromium の Canvas2D でも、CPU 描画と GPU 描画で回転した縁は最大 64 違う。**ユーザー決定（2026-12-24）: 回転した縁の差は許容して GPU で描く。** 戻すときは `__mafterGpuQuads = "unrotated"`。
+- **分かった Chrome の規則**: `drawImage` は回転していなければ縁を滑らかにせず整数 px に丸める。`<img>` は縦横とも 0.5 倍以下で縮小済みの復号画像が使われる（canvas が素材なら使われない）。
+- **Next steps**: WebGPU の毎フレームの完了待ちの削減（検証には `--use-webgpu-adapter=swiftshader --use-vulkan=swiftshader --disable-vulkan-surface` ほか = bench の `WEBGPU_ARGS=2` を使うと、クラウドでも WebGPU canvas 出力が動く）。
+
 ### 2026-12-24（Claude Code）— MV 方式の取り込み 1: レイヤ texture の保持と normal の 1 pass 化
 
 - **背景**: ユーザー依頼「MV リポジトリ（mv-kawaii-future-bassmusic）の WebGPU のやり方を参考にさらに最適化」。MV は素材を最初に 1 回だけ転送し、毎フレームは uniform だけを送る。こちらは変化のないレイヤも毎フレーム全画面 canvas で再転送していた（WebGL2 / WebGPU とも）。

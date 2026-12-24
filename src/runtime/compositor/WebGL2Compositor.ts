@@ -24,6 +24,7 @@ import type { BlendMode } from "../../core/schema";
 import type { ExportChain } from "../exportComposite";
 import type { RasterCompositor } from "./RasterCompositor";
 import { RetainedSourceCache, recordSourceUse } from "./retainedSourceCache";
+import { QUAD_FRAGMENT_GLSL, QUAD_VERTEX_GLSL, recordGpuQuadDraw, type GpuQuad } from "./gpuQuad";
 
 const VERTEX_SRC = `#version 300 es
 in vec2 aPos;
@@ -249,6 +250,16 @@ interface BlendState {
   mosaic: MosaicState | null;
 }
 
+/** 素材 + 座標で描く pass（gpuQuad.ts）。初めて使うときに作る。 */
+interface QuadPass {
+  program: WebGLProgram;
+  /** attribute を使わない描画用の空の VAO。 */
+  vao: WebGLVertexArrayObject;
+  white: WebGLTexture;
+  uQ: WebGLUniformLocation | null;
+  uTex: WebGLUniformLocation | null;
+}
+
 interface GlState {
   canvas: HTMLCanvasElement;
   gl: WebGL2RenderingContext;
@@ -260,6 +271,8 @@ interface GlState {
   uTex: WebGLLocation | null;
   blend: BlendState | null;
   retained: RetainedSourceCache<WebGLTexture>;
+  quadPass: QuadPass | null;
+  maxTextureSize: number;
   broken: boolean;
 }
 
@@ -340,6 +353,8 @@ function ensureState(): GlState | null {
       uTex: gl.getUniformLocation(program, "uTex"),
       blend: null,
       retained: new RetainedSourceCache<WebGLTexture>((t) => gl.deleteTexture(t)),
+      quadPass: null,
+      maxTextureSize: gl.getParameter(gl.MAX_TEXTURE_SIZE) as number,
       broken: false,
     };
     canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); s.broken = true; });
@@ -429,11 +444,33 @@ function ensureMosaicState(s: GlState, b: BlendState, bw: number, bh: number): M
   return m;
 }
 
+function ensureQuadPass(s: GlState): QuadPass {
+  if (s.quadPass) return s.quadPass;
+  const { gl } = s;
+  const program = linkProgram(gl, QUAD_VERTEX_GLSL, QUAD_FRAGMENT_GLSL);
+  const vao = gl.createVertexArray();
+  if (!vao) throw new Error("createVertexArray failed");
+  const white = makeAccumTexture(gl, 1, 1);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+  s.quadPass = {
+    program, vao, white,
+    uQ: gl.getUniformLocation(program, "q"),
+    uTex: gl.getUniformLocation(program, "uTex"),
+  };
+  return s.quadPass;
+}
+
 function disposeState(): void {
   if (!state) return;
   try {
     const { gl } = state;
     state.retained.clear();
+    if (state.quadPass) {
+      gl.deleteProgram(state.quadPass.program);
+      gl.deleteVertexArray(state.quadPass.vao);
+      gl.deleteTexture(state.quadPass.white);
+    }
     gl.deleteBuffer(state.quad);
     gl.deleteTexture(state.tex);
     gl.deleteProgram(state.program);
@@ -565,6 +602,42 @@ export class WebGl2Compositor implements RasterCompositor {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     this.blendReadIdx = writeIdx;
+  }
+
+  /**
+   * image / solid を素材 + 座標から normal 合成する。`mixed` は blend 経路（accumulator）を使うフレームか。
+   * 素材が大きすぎる・保持の予算を超えるときは何も描かず false（呼び出し側が canvas で描く）。
+   */
+  drawQuad(quad: GpuQuad, mixed: boolean): boolean {
+    const { gl, retained, maxTextureSize } = this.s;
+    const { image } = quad;
+    if (image && Math.max(image.width, image.height) > maxTextureSize) return false;
+    const pass = ensureQuadPass(this.s);
+    gl.activeTexture(gl.TEXTURE0);
+    const tex = image
+      ? retained.acquire(image.element, image.src, image.width * image.height * 4, () => {
+        const t = makeAccumTexture(gl, 1, 1);
+        // 素材は上原点のまま持つ（shader が texel を直接読む）。
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image.element);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        return t;
+      }, true)
+      : pass.white;
+    if (!tex) return false;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, mixed ? this.ensureBlendInit().fbo[this.blendReadIdx]! : null);
+    gl.viewport(0, 0, this.nw, this.nh);
+    gl.useProgram(pass.program);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(pass.uTex, 0);
+    gl.uniform4fv(pass.uQ, quad.uniforms);
+    gl.enable(gl.BLEND);
+    gl.bindVertexArray(pass.vao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindVertexArray(null);
+    recordGpuQuadDraw();
+    return true;
   }
 
   /** レイヤの texture を現在の unit に bind する。保持済みなら転送しない（なければ `scratch` へ転送）。 */
