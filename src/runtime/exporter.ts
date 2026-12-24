@@ -25,7 +25,9 @@ import { resolveFootageAudioPath } from "./footagePlayback";
 import { resolveExportVideoEncode } from "./exportVideoEncode";
 import { waitForEncoderQueueAtMost } from "./encoderBackpressure";
 import { releaseWebGl2RetainedSources } from "./compositor/WebGL2Compositor";
-import { releaseWebGpuRetainedSources } from "./compositor/WebGpuCompositor";
+import {
+  releaseWebGpuRetainedSources, runWithDeferredWebGpu, throwIfWebGpuDeferredFailed,
+} from "./compositor/WebGpuCompositor";
 import { isGpuDirectSurfaceEnabled } from "./compositor/gpuCompositorFlag";
 import { isStaticLayerCaptureCacheEnabled } from "./staticLayerCaptureCache";
 import { isDirectVideoCaptureEnabled } from "./directVideoCapture";
@@ -301,10 +303,10 @@ export async function exportComposition(
         audioTask = { hasAudioSources: audioMix !== null, promise: Promise.resolve(audioMix) };
       }
       try {
-        const blob = await runVideo(
+        const blob = await runWithDeferredWebGpu(() => runVideo(
           tlComp, renderer, evaluator, config,
           startFrame, totalFrames, nw, nh, w, h, extraRenderers, audioTask, onProgress, signal,
-        );
+        ));
         return { blob, format: config.format };
       } catch (e) {
         checkAbort(signal);
@@ -763,6 +765,7 @@ async function runWorkerVideo(
   try {
     for (let fi = 0; fi < totalFrames; fi++) {
       checkAbort(signal);
+      throwIfWebGpuDeferredFailed();
       const frame = startFrame + fi;
       renderer.renderFrame(resolve(comp, frame, { expressions: evaluator }), frame);
       onProgress({ phase: "render", frame: fi, totalFrames, message: `Rendering frame ${fi + 1}/${totalFrames}` });
@@ -846,6 +849,7 @@ async function encodeVideoFrames(
 
   for (let fi = 0; fi < totalFrames; fi++) {
     checkAbort(signal);
+    throwIfWebGpuDeferredFailed();
     if (stats.error) throw stats.error;
     if (encoder.state === "closed") {
       throw new Error("VideoEncoder closed unexpectedly");

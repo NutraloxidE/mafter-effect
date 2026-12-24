@@ -16,6 +16,8 @@
 //   - adapter / device / pipeline 生成は `ensureWebGpuCompositor()`（async）で 1 回だけ。合成は同期 API。
 //   - 検証エラーは `settle()`（async）で popErrorScope して確認してから `finish()` で提示する。
 //     合成結果は持続する accumulator texture にあるので、settle を await しても失われない。
+//   - 映像書き出し（`runWithDeferredWebGpu`）の canvas 出力だけは確認を後回しにして先行し、エラーが
+//     あれば書き出し全体をやり直す。
 //   - 出力方式は 2 つ（初期化時の実機 probe で選ぶ・`__mafterWebGpuOutput` で強制可）:
 //     * "canvas": accumulator を WebGPU canvas に提示。current texture は次の rendering update で失効
 //       しうる（WebGL の preserveDrawingBuffer 相当は無い）ので、`finish()` は提示と 2D canvas への複製
@@ -322,6 +324,8 @@ export interface WebGpuCompositorStats {
   canvasUploads: number;
   submits: number;
   readbackFrames: number;
+  /** 完了を待たずに次へ進んだフレーム数。 */
+  deferredFrames: number;
   /** 現在の出力方式（未初期化なら null）。 */
   output: WebGpuOutputMode | null;
   /** canvas 出力 probe が失敗して readback を選んだ回数。 */
@@ -335,7 +339,7 @@ export interface WebGpuCompositorStats {
 }
 
 const stats: WebGpuCompositorStats = {
-  frames: 0, directSurfaceFrames: 0, elementUploads: 0, canvasUploads: 0, submits: 0, readbackFrames: 0,
+  frames: 0, directSurfaceFrames: 0, elementUploads: 0, canvasUploads: 0, submits: 0, readbackFrames: 0, deferredFrames: 0,
   output: null, canvasProbeFailures: 0, uploadMs: 0, settleMs: 0, readbackMs: 0, finishMs: 0, failures: {},
 };
 
@@ -360,6 +364,7 @@ export function resetWebGpuCompositorStats(): void {
   stats.canvasUploads = 0;
   stats.submits = 0;
   stats.readbackFrames = 0;
+  stats.deferredFrames = 0;
   stats.uploadMs = 0;
   stats.settleMs = 0;
   stats.readbackMs = 0;
@@ -658,6 +663,57 @@ function pass(
   rp.setBindGroup(0, bind);
   rp.draw(3);
   rp.end();
+}
+
+/** 完了を待たずに進んだフレームで後からエラーが分かったときに投げる。書き出しは最初からやり直す。 */
+export class WebGpuDeferredError extends Error {}
+
+interface DeferredRun {
+  /** 発行順。各 Promise は reject せず、エラー文（正常なら null）で解決する。 */
+  pending: Promise<string | null>[];
+  error: string | null;
+}
+
+let deferredRun: DeferredRun | null = null;
+
+/** 先行して発行するフレーム数（非直列化・切り分け用）。1 = 毎フレーム完了を待つ従来動作。 */
+function framesInFlight(): number {
+  const v = (globalThis as { __mafterWebGpuFramesInFlight?: unknown }).__mafterWebGpuFramesInFlight;
+  return typeof v === "number" && v >= 1 ? Math.floor(v) : 3;
+}
+
+/** 完了を待たずに進んだフレームのエラーが判明していれば投げる（フレームの区切りで呼ぶ）。 */
+export function throwIfWebGpuDeferredFailed(): void {
+  if (deferredRun?.error) throw new WebGpuDeferredError(deferredRun.error);
+}
+
+async function awaitOldestDeferred(run: DeferredRun): Promise<void> {
+  const error = await run.pending.shift();
+  if (error && !run.error) {
+    run.error = error;
+    recordWebGpuFailure("deferred");
+  }
+}
+
+/**
+ * 映像書き出し 1 本を、WebGPU の毎フレームの完了待ちなしで実行する。エラーは遅れて分かるため、
+ * 1 つでもあれば結果を捨て、毎フレーム確認する従来動作（フレーム単位の fallback つき）でやり直す。
+ */
+export async function runWithDeferredWebGpu<T>(run: () => Promise<T>): Promise<T> {
+  if (!isWebGpuCompositorEnabled() || deferredRun || framesInFlight() <= 1) return run();
+  const current: DeferredRun = { pending: [], error: null };
+  deferredRun = current;
+  try {
+    const result = await run();
+    while (current.pending.length > 0) await awaitOldestDeferred(current);
+    throwIfWebGpuDeferredFailed();
+    return result;
+  } catch (e) {
+    if (!(e instanceof WebGpuDeferredError)) throw e;
+  } finally {
+    deferredRun = null;
+  }
+  return run();
 }
 
 /** WebGPU compositor が今使えるか（ensureWebGpuCompositor 済み・未使用・device 健全）。 */
@@ -967,6 +1023,10 @@ export class WebGpuCompositor implements RasterCompositor {
       );
     }
     this.submit();
+    if (deferredRun && !readback) {
+      await this.deferSettle(deferredRun);
+      return;
+    }
     const validation = await device.popErrorScope();
     const oom = await device.popErrorScope();
     if (validation || oom || this.s.broken) {
@@ -979,6 +1039,21 @@ export class WebGpuCompositor implements RasterCompositor {
       this.readbackCanvas = await this.readBack();
       stats.readbackMs += performance.now() - t1;
     }
+  }
+
+  /** エラー確認を後回しにし、先行フレームが上限に達したときだけ最も古いものの完了を待つ。 */
+  private async deferSettle(run: DeferredRun): Promise<void> {
+    const { s } = this;
+    run.pending.push(Promise.all([
+      s.device.popErrorScope(),
+      s.device.popErrorScope(),
+      s.device.queue.onSubmittedWorkDone(),
+    ]).then(
+      ([validation, oom]) => (validation ?? oom)?.message ?? (s.broken ? s.lastError ?? "device lost" : null),
+      (e: unknown) => String(e),
+    ));
+    stats.deferredFrames += 1;
+    while (run.pending.length >= framesInFlight()) await awaitOldestDeferred(run);
   }
 
   private async readBack(): Promise<HTMLCanvasElement> {

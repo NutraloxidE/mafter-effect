@@ -19,6 +19,8 @@ const OUT = join(dirname(fileURLToPath(import.meta.url)), "bench-gpu-quads.json"
 const MAX_ABS = 3;
 const MAX_INNER_IMAGE = 16;
 const MAX_ROTATED_EDGE = 64;
+// GPU で描く Canvas2D は縁の濃さが 8 段階なので、回転していない小数 px の縁（特に角）も連続値とずれる。
+const MAX_GPU_RASTER_EDGE = 64;
 const MAX_MEAN = 0.5;
 const ARGS = process.env.WEBGPU_ARGS === "1"
   ? ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
@@ -117,6 +119,13 @@ const cases = await page.evaluate(async () => {
   return { list: out, speed };
 });
 
+const gpuRaster = await page.evaluate(() => {
+  const c = document.createElement("canvas"); c.width = c.height = 256;
+  const x = c.getContext("2d"); x.setTransform(1, 0, 0, 1, 100.25, 100.25); x.fillRect(0, 0, 40, 40);
+  return x.getImageData(100, 100, 1, 1).data[3] !== 144; // CPU 描画の角は 0.75 × 0.75
+});
+console.log("Canvas2D raster:", gpuRaster ? "gpu" : "cpu");
+
 const run = (compId, frames, modes, compare) => page.evaluate(async ({ compId, frames, modes, compare }) => {
   const wg = await import("/src/runtime/compositor/WebGpuCompositor.ts");
   const { compositeExportFrame } = await import("/src/runtime/exportComposite.ts");
@@ -197,7 +206,7 @@ const run = (compId, frames, modes, compare) => page.evaluate(async ({ compId, f
 }, { compId, frames, modes, compare });
 
 const MODES = ["cpu", "webgl2-off", "webgl2-on", "webgpu-off", "webgpu-on"];
-const report = { when: new Date().toISOString(), args: ARGS, tolerance: { MAX_ABS, MAX_INNER_IMAGE, MAX_ROTATED_EDGE, MAX_MEAN }, cases: {} };
+const report = { when: new Date().toISOString(), args: ARGS, canvasRaster: gpuRaster ? "gpu" : "cpu", tolerance: { MAX_GPU_RASTER_EDGE, MAX_ABS, MAX_INNER_IMAGE, MAX_ROTATED_EDGE, MAX_MEAN }, cases: {} };
 let fail = 0;
 const check = (ok, label) => { if (!ok) { fail++; console.error(`  FAIL ${label}`); } };
 for (const { name, id, quads } of cases.list) {
@@ -210,7 +219,7 @@ for (const { name, id, quads } of cases.list) {
     check(r[`${b}-on`].gpuFrames === 3, `${name}/${b}: 別 backend へ落ちた`);
     const rotated = /spin|angle|thin|-up|down|flip|opacity|exif|mixed/.test(name) && quads > 0;
     check(r[`${b}-on`].inner <= (/image|mixed/.test(name) ? MAX_INNER_IMAGE : MAX_ABS), `${name}/${b}: 内側の差`);
-    check(r[`${b}-on`].edge <= (rotated ? MAX_ROTATED_EDGE : /image/.test(name) ? MAX_INNER_IMAGE : MAX_ABS), `${name}/${b}: 縁の差`);
+    check(r[`${b}-on`].edge <= (rotated ? MAX_ROTATED_EDGE : gpuRaster ? MAX_GPU_RASTER_EDGE : /image/.test(name) ? MAX_INNER_IMAGE : MAX_ABS), `${name}/${b}: 縁の差`);
     check(r[`${b}-on`].mean <= MAX_MEAN, `${name}/${b}: 許容差超え`);
   }
 }

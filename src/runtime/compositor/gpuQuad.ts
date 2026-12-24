@@ -64,6 +64,30 @@ export function isRetainableImageSrc(src: string): boolean {
   return RASTER_SRC.test(src);
 }
 
+let snapsImageEdges: boolean | null = null;
+
+/**
+ * 回転していない画像の縁を、このブラウザの Canvas2D が整数 px に丸めるか。Chrome は canvas を CPU で描くときは
+ * 丸め、GPU で描くときは丸めずに滑らかにする。どちらになるかは環境次第なので、実際に描いて 1 回だけ調べる。
+ */
+function canvasSnapsImageEdges(): boolean {
+  if (snapsImageEdges !== null) return snapsImageEdges;
+  if (typeof document === "undefined") return true;
+  const source = document.createElement("canvas");
+  source.width = source.height = 8;
+  const sctx = source.getContext("2d");
+  // 小さい canvas は常に CPU で描かれるため、書き出しと同じ扱いになる大きさにする。
+  const probe = document.createElement("canvas");
+  probe.width = probe.height = 256;
+  const ctx = probe.getContext("2d");
+  if (!sctx || !ctx) return true;
+  sctx.fillRect(0, 0, 8, 8);
+  ctx.setTransform(1, 0, 0, 1, 100.5, 100.5);
+  ctx.drawImage(source, 0, 0);
+  const alpha = ctx.getImageData(100, 104, 1, 1).data[3]!;
+  return (snapsImageEdges = alpha === 0 || alpha === 255);
+}
+
 /** 縮退（面積 0・非有限）は null。呼び出し側は従来の canvas 経路を使う。 */
 export function quadUniforms(
   m: Mat4,
@@ -85,7 +109,7 @@ export function quadUniforms(
   const ys = [oy, oy + ay, oy + by, oy + ay + by];
   const axisAligned = (Math.abs(ay) < 1e-9 && Math.abs(bx) < 1e-9) || (Math.abs(ax) < 1e-9 && Math.abs(by) < 1e-9);
   // Chrome は 1px 未満に縮んだ画像だけ、回転していなくても縁を滑らかにする。
-  const snap = isImage && axisAligned && Math.hypot(ax, ay) >= 1 && Math.hypot(bx, by) >= 1;
+  const snap = isImage && axisAligned && Math.hypot(ax, ay) >= 1 && Math.hypot(bx, by) >= 1 && canvasSnapsImageEdges();
   if (!axisAligned && quadMode() === "unrotated") return null;
   // 縦横とも半分以下に縮む <img> は、Chrome が縮小済みの復号画像から描く。素材の直接参照では再現できない。
   if (isImage && Math.max(Math.hypot(ax, ay) / crop.w, Math.hypot(bx, by) / crop.h) <= 0.5) return null;
