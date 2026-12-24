@@ -26,6 +26,7 @@ import { Canvas2DCompositor } from "./compositor/Canvas2DCompositor";
 import { WebGl2Compositor, canUseWebGl2Compositor } from "./compositor/WebGL2Compositor";
 import { isGpuCompositorEnabled } from "./compositor/gpuCompositorFlag";
 import { isGpuEffectSupported } from "./compositor/gpuEffectRegistry";
+import { imageQuad, isGpuQuadsEnabled, solidQuad, type GpuQuad } from "./compositor/gpuQuad";
 import { globalPluginRegistry } from "./pluginRegistry";
 import type { ResolvedEffect } from "./resolved";
 import type { BlendMode } from "../core/schema";
@@ -369,6 +370,37 @@ function captureDirectSolidLayer(
   return canvas;
 }
 
+function directImageBox(image: HTMLImageElement): { width: number; height: number } {
+  const styleWidth = Number.parseFloat(image.style.width);
+  const styleHeight = Number.parseFloat(image.style.height);
+  return {
+    width: image.clientWidth || (Number.isFinite(styleWidth) ? styleWidth : image.naturalWidth),
+    height: image.clientHeight || (Number.isFinite(styleHeight) ? styleHeight : image.naturalHeight),
+  };
+}
+
+/** 素材 + 座標で GPU に渡せるレイヤなら op を返す（normal の単純 2D image / solid のみ）。 */
+function quadOp(
+  layer: ExportLayer,
+  nw: number,
+  nh: number,
+  useDirectSolid: boolean,
+  useDirectImage: boolean,
+): Extract<GpuOp, { kind: "draw" }> | null {
+  if (layer.isAdjustment || layer.blendMode !== "normal" || !isGpuQuadsEnabled()) return null;
+  const { directSolidCapture: solid, directImageCapture: image } = layer;
+  if (useDirectSolid && solid) {
+    const quad = solidQuad(solid, nw, nh);
+    return quad && { kind: "draw", quad, replay: () => captureDirectSolidLayer(solid, nw, nh), blendMode: "normal" };
+  }
+  if (useDirectImage && image) {
+    const box = directImageBox(image.image);
+    const quad = imageQuad(image, box.width, box.height, nw, nh);
+    return quad && { kind: "draw", quad, replay: () => captureDirectImageLayer(image, nw, nh), blendMode: "normal" };
+  }
+  return null;
+}
+
 function captureDirectImageLayer(
   source: DirectImageCaptureSource,
   nw: number,
@@ -376,11 +408,8 @@ function captureDirectImageLayer(
 ): HTMLCanvasElement | null {
   const { image, worldTransform: m } = source;
   if (!image.complete || image.naturalWidth <= 0 || image.naturalHeight <= 0) return null;
-  const styleWidth = Number.parseFloat(image.style.width);
-  const styleHeight = Number.parseFloat(image.style.height);
-  const boxWidth = image.clientWidth || (Number.isFinite(styleWidth) ? styleWidth : image.naturalWidth);
-  const boxHeight = image.clientHeight || (Number.isFinite(styleHeight) ? styleHeight : image.naturalHeight);
-  const rect = videoDrawRect(image.naturalWidth, image.naturalHeight, boxWidth, boxHeight, source.fit);
+  const box = directImageBox(image);
+  const rect = videoDrawRect(image.naturalWidth, image.naturalHeight, box.width, box.height, source.fit);
   if (!rect) return null;
 
   const canvas = makeCanvas(nw, nh);
@@ -537,11 +566,14 @@ export async function compositeExportFrame(
   // #78 Phase 2: WebGPU 合成 + native capture 時は、canvas を介さず描画済み drawable 要素を
   // drawElementImageToTexture で直接 texture へ送る（wantsElementSource が真の層だけ）。
   const directElementInput = useWebGpu && nativeEnabled && isWebGpuDirectInputEnabled() && hasDrawElementImageToTexture();
+  const quadOps = gpuEligible
+    ? layers.map((layer) => quadOp(layer, nw, nh, useDirectSolid, useDirectImage))
+    : null;
   // native 時は全レイヤの capture を同じ task で開始する。clone の接続が 1 回の rendering update に
   // 揃うため、paint 待ちがレイヤ数に比例しない。合成順は下の z 昇順ループで従来どおり。
   // 直接入力時は GPU 分岐側が element source と canvas capture を同じ task でまとめて開始する。
   const preCaptured = nativeEnabled && !directElementInput
-    ? layers.map((layer) => (layer.isAdjustment ? null : captureLayer(layer)))
+    ? layers.map((layer, index) => (layer.isAdjustment || quadOps?.[index] ? null : captureLayer(layer)))
     : null;
   // 失敗した capture の unhandled rejection を防ぐ（エラーは下の await で従来どおり伝播）。
   preCaptured?.forEach((p) => p?.catch(() => undefined));
@@ -562,13 +594,18 @@ export async function compositeExportFrame(
       : null;
     // 直接入力しない層の canvas capture も同じ task で開始する（1 rendering update に揃える）。
     const canvasCaptures = layers.map((layer, index) => (
-      layer.isAdjustment || elementSources?.[index] ? null : layerCanvas(layer, index)));
+      layer.isAdjustment || quadOps?.[index] || elementSources?.[index] ? null : layerCanvas(layer, index)));
     canvasCaptures.forEach((p) => p?.catch(() => undefined));
     const ops: GpuOp[] = [];
     try {
       for (const [index, layer] of layers.entries()) {
         if (layer.isAdjustment) {
           if (layer.exportChain) ops.push({ kind: "adjust", chain: layer.exportChain });
+          continue;
+        }
+        const quad = quadOps?.[index];
+        if (quad) {
+          ops.push(quad);
           continue;
         }
         const pending = elementSources?.[index];
@@ -618,7 +655,15 @@ export async function compositeExportFrame(
  * #78 Phase 2 の描画済み drawable 要素（WebGPU へ直接転送・fallback 時は同じ snapshot を canvas へ replay）。
  */
 type GpuOp =
-  | { kind: "draw"; canvas?: HTMLCanvasElement; element?: NativeElementSource; blendMode: BlendMode }
+  | {
+    kind: "draw";
+    canvas?: HTMLCanvasElement;
+    element?: NativeElementSource;
+    /** 素材 + 座標（gpuQuad.ts）。使えない backend では `replay` で canvas に描く。 */
+    quad?: GpuQuad;
+    replay?: () => HTMLCanvasElement | null;
+    blendMode: BlendMode;
+  }
   | { kind: "adjust"; chain: ExportChain };
 
 /** 直接入力（element source）にしてよい層か。captureLayerNodeWithCache の優先順位を崩さない。 */
@@ -639,7 +684,7 @@ function wantsElementSource(
 /** GPU op の canvas（element source なら同じ snapshot を replay して canvas 化・1 回だけ）。 */
 function opCanvas(o: Extract<GpuOp, { kind: "draw" }>): HTMLCanvasElement {
   if (o.canvas) return o.canvas;
-  const c = o.element?.toCanvas() ?? null;
+  const c = o.replay?.() ?? o.element?.toCanvas() ?? null;
   if (!c) throw new Error("compositeGpuOps: element source could not be replayed");
   o.canvas = c;
   return c;
@@ -676,8 +721,10 @@ async function compositeGpuOps(
       for (const o of ops) {
         if (o.kind === "adjust") {
           await gpu.applyAdjustment(o.chain, nw, nh);
-        } else if (o.canvas) {
-          gpu.drawLayer(o.canvas, o.blendMode);
+        } else if (o.quad && gpu.drawQuad(o.quad)) {
+          continue;
+        } else if (o.canvas || o.quad) {
+          gpu.drawLayer(opCanvas(o), o.blendMode);
         } else if (o.element) {
           try {
             gpu.drawElementLayer(o.element, o.blendMode);
@@ -702,11 +749,14 @@ async function compositeGpuOps(
     if (!canUseWebGl2Compositor()) throw new Error("WebGL2 compositor unavailable");
     const gl = new WebGl2Compositor(nw, nh, bg);
     if (allNormalDraw) {
-      for (const o of ops) if (o.kind === "draw") gl.drawLayer(opCanvas(o), "normal");
+      for (const o of ops) {
+        if (o.kind !== "draw" || (o.quad && gl.drawQuad(o.quad, false))) continue;
+        gl.drawLayer(opCanvas(o), "normal");
+      }
     } else {
       for (const o of ops) {
-        if (o.kind === "draw") gl.drawLayerBlend(opCanvas(o), o.blendMode);
-        else await gl.applyAdjustment(o.chain, nw, nh);
+        if (o.kind === "adjust") await gl.applyAdjustment(o.chain, nw, nh);
+        else if (!o.quad || !gl.drawQuad(o.quad, true)) gl.drawLayerBlend(opCanvas(o), o.blendMode);
       }
     }
     return gl.finish(!directSurface);
