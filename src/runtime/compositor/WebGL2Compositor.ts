@@ -23,6 +23,7 @@
 import type { BlendMode } from "../../core/schema";
 import type { ExportChain } from "../exportComposite";
 import type { RasterCompositor } from "./RasterCompositor";
+import { RetainedSourceCache, recordSourceUse } from "./retainedSourceCache";
 
 const VERTEX_SRC = `#version 300 es
 in vec2 aPos;
@@ -94,8 +95,10 @@ vec3 clipColor(vec3 c) {
   float l = lum(c);
   float n = min(min(c.r, c.g), c.b);
   float x = max(max(c.r, c.g), c.b);
-  if (n < 0.0) c = l + (c - l) * l / (l - n);
-  if (x > 1.0) c = l + (c - l) * (1.0 - l) / (x - l);
+  // 分母 0（全チャネル同値で l が範囲外に丸め出た場合）は 0/0=NaN → source alpha=0 でも 0*NaN で
+  // backdrop を黒く潰す（#78 実測）。その時は灰色 l のまま。
+  if (n < 0.0 && l - n > 0.0) c = l + (c - l) * l / (l - n);
+  if (x > 1.0 && x - l > 0.0) c = l + (c - l) * (1.0 - l) / (x - l);
   return c;
 }
 vec3 setLum(vec3 c, float l) { return clipColor(c + (l - lum(c))); }
@@ -256,6 +259,7 @@ interface GlState {
   aUv: number;
   uTex: WebGLLocation | null;
   blend: BlendState | null;
+  retained: RetainedSourceCache<WebGLTexture>;
   broken: boolean;
 }
 
@@ -335,6 +339,7 @@ function ensureState(): GlState | null {
       aUv: gl.getAttribLocation(program, "aUv"),
       uTex: gl.getUniformLocation(program, "uTex"),
       blend: null,
+      retained: new RetainedSourceCache<WebGLTexture>((t) => gl.deleteTexture(t)),
       broken: false,
     };
     canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); s.broken = true; });
@@ -428,6 +433,7 @@ function disposeState(): void {
   if (!state) return;
   try {
     const { gl } = state;
+    state.retained.clear();
     gl.deleteBuffer(state.quad);
     gl.deleteTexture(state.tex);
     gl.deleteProgram(state.program);
@@ -448,6 +454,11 @@ function disposeState(): void {
     gl.getExtension("WEBGL_lose_context")?.loseContext();
   } catch { /* noop */ }
   state = null;
+}
+
+/** 書き出し終了時に、保持しているレイヤ texture を解放する（context と program は残す）。 */
+export function releaseWebGl2RetainedSources(): void {
+  if (!inUse) state?.retained.clear();
 }
 
 /** WebGL2 backend が今このフレームで使えるか（context 準備 + 未使用）。 */
@@ -478,6 +489,7 @@ export class WebGl2Compositor implements RasterCompositor {
     this.s = s;
     this.nw = nw;
     this.nh = nh;
+    s.retained.beginFrame();
     const { gl, canvas } = s;
     canvas.width = nw;
     canvas.height = nh;
@@ -504,9 +516,7 @@ export class WebGl2Compositor implements RasterCompositor {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.useProgram(program);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sub);
+    this.bindSource(sub, tex, true);
     gl.uniform1i(uTex, 0);
     this.bindQuad(aPos, aUv);
     gl.enable(gl.BLEND);
@@ -514,8 +524,9 @@ export class WebGl2Compositor implements RasterCompositor {
   }
 
   /**
-   * blend パス（Phase 3a）。ping-pong FBO で W3C 合成式を shader 実行。normal も mode=0 として本パスで
-   * 扱えるので、非 normal blend を1つでも含むフレームは全レイヤを本メソッドで流す。
+   * blend パス（Phase 3a）。ping-pong FBO で W3C 合成式を shader 実行。非 normal blend を1つでも含む
+   * フレームは全レイヤを本メソッドで流す。normal は背面を読む必要が無いので、現在の accumulator へ
+   * 固定機能の source-over で直接重ねる（ping-pong しない）。
    */
   drawLayerBlend(sub: HTMLCanvasElement, blendMode: BlendMode): void {
     if (this.done) throw new Error("WebGl2Compositor: finish already called");
@@ -524,12 +535,22 @@ export class WebGl2Compositor implements RasterCompositor {
     if (sub.width === 0 || sub.height === 0) return;
 
     const readIdx = this.blendReadIdx;
+    if (blendMode === "normal") {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, b.fbo[readIdx]!);
+      gl.viewport(0, 0, this.nw, this.nh);
+      gl.useProgram(this.s.program);
+      gl.activeTexture(gl.TEXTURE0);
+      this.bindSource(sub, this.s.tex, true);
+      gl.uniform1i(this.s.uTex, 0);
+      this.bindQuad(this.s.aPos, this.s.aUv);
+      gl.enable(gl.BLEND);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      return;
+    }
     const writeIdx = 1 - readIdx;
     // source を straight-alpha で upload。
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, b.srcTex);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sub);
+    this.bindSource(sub, b.srcTex, false);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, b.fbo[writeIdx]!);
     gl.viewport(0, 0, this.nw, this.nh);
@@ -544,6 +565,24 @@ export class WebGl2Compositor implements RasterCompositor {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     this.blendReadIdx = writeIdx;
+  }
+
+  /** レイヤの texture を現在の unit に bind する。保持済みなら転送しない（なければ `scratch` へ転送）。 */
+  private bindSource(sub: HTMLCanvasElement, scratch: WebGLTexture, premultiply: boolean): void {
+    const { gl, retained } = this.s;
+    const upload = () => {
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiply);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sub);
+    };
+    const kept = retained.acquire(sub, premultiply ? "premultiplied" : "straight", sub.width * sub.height * 4, () => {
+      const t = makeAccumTexture(gl, 1, 1);
+      upload();
+      return t;
+    });
+    gl.bindTexture(gl.TEXTURE_2D, kept ?? scratch);
+    if (kept) return;
+    upload();
+    recordSourceUse("uploads");
   }
 
   private bindQuad(aPos: number, aUv: number): void {

@@ -279,6 +279,17 @@ const gpuEffectPasses = new Map<string, GpuEffectPass>();
   3. per-layer の複製廃止（nested drawable の除外や付け外しによる切り分け）は毎フレーム live DOM 状態を変えるため、§27.4 のちらつき対策を再検証する必要があり難度が高い。
   - 現状の 1 回あたり約 8〜10ms のうち「複製・接続」「paint 待ち」「描画」の内訳は未計測。削減に着手する前に内訳を計測する（軽量シーンの低速化の主因は paint 待ちと推定しているが根拠は未取得）。
 
+### Phase 6b —（実験・既定 OFF・2026-12-13 #78 Phase 2）WebGPU compositor + 直接 HTML 入力
+
+- **実装**: [`WebGpuCompositor.ts`](../../src/runtime/compositor/WebGpuCompositor.ts)。`compositeGpuOps` が flag（`__mafterWebGpuCompositor`）ON のとき WebGPU → WebGL2 → Canvas2D の順で試す。仕様は spec §27.4.1「WebGPU compositor」。
+- **実 GPU 計測（ユーザー・Intel Iris Xe・Chrome 158 headed・57ec42c）**: videoFrameVsCopy は全方式 0（canvas 出力の lifetime は実機で問題なし）。一方 blend15 は WebGPU で maxAbs 251〜253、direct は normal3d / transparent でも 43〜48、速度は全 fixture で WebGL2 より遅い（blend15 42ms vs 4.7ms）。→ 既定は WebGL2 のまま。
+- **切り分け（2026-12-13・SwiftShader）**:
+  - blend15 の大差は **ClipColor の 0/0=NaN**（非分離 blend・全チャネル同値の backdrop・source alpha=0 の画素で黒潰れ）。WebGL2 shader にも同じ式があり、SwiftShader では WebGL2 も同じ 2 画素で崩れていた（実 GPU の WebGL2 で出なかったのは NaN/丸めの実装差と推定）。guard を両 shader に入れて解消。負のコントロール: guard を外すと `greyNonSep` fixture が maxAbs 254 / mean 7.96 で FAIL。
+  - SwiftShader では WebGPU canvas のどの読み出し（drawImage / VideoFrame / createImageBitmap）でも device が破棄される → readback 出力を追加し、canvas 出力は probe 失敗時に自動で readback へ。readback は WebGL2 と maxAbs ≤1。
+  - direct と native-upload（同じ native snapshot を canvas 経由で upload）の差は SwiftShader で 0。実 GPU の direct 43〜48 が「texture への HTML ラスタライズ差」か「合成差（上の NaN 等）」かは、実機で `vsNativeUpload` を見て判断する（未確認）。
+  - 速度: per-layer submit をやめ pool（8 枠）でまとめた（normal3d 1 submit/frame、blend15 17 層で 3）。SwiftShader の時間は GPU エミュレーション（settle 内）が支配的で実機の参考にならないため、bench に時間内訳（upload / settle / readback / finish）を出して実機で再計測する。
+- **未了**: 実 GPU での再計測（parity・vsNativeUpload・時間内訳・canvas と readback の比較）。既定化はその結果で判断。
+
 ### Phase 7 —（保留）Worker / OffscreenCanvas
 
 - Phase 2〜6 の実測後のみ判断。DOM capture は main thread 固定、compositor/encode 準備の worker 移設が transfer コストを上回るときだけ。
@@ -369,4 +380,4 @@ const gpuEffectPasses = new Map<string, GpuEffectPass>();
 - Phase 1 は挙動を一切変えずに、以降の GPU backend を差し込める seam を作るだけ ＝ リスク最小・rollback 容易・parity test で保護。
 - Phase 2 以降（実 GPU 化）は Phase 0 の数値で投資対効果を確認してから、ユーザー確認のうえ着手する。
 
-**保留**: Phase 7（Worker）・§7 案B/C。（Phase 6 HTML-in-Canvas は 2026-12-12 に active 化・#78 Phase 1）WebGL2 が primary、WebGPU は現時点で対象外（必須化しない）。
+**保留**: Phase 7（Worker）・§7 案B/C。（Phase 6 HTML-in-Canvas は 2026-12-12 に active 化・#78 Phase 1）WebGL2 が primary。WebGPU は #78 Phase 2 で**実験 backend（既定 OFF・必須化しない）**として追加（下の Phase 6b）。

@@ -57,6 +57,20 @@ export interface NativeCaptureStats {
   /** root 一括 / per-layer の hit 内訳。 */
   rootHits: number;
   layerHits: number;
+  /** #78 Phase 2: drawElementImageToTexture で GPU へ直接転送した回数。 */
+  textureUploads: number;
+  /** 直接転送に失敗し、同じ snapshot を canvas へ replay した回数。 */
+  sourceReplays: number;
+  /**
+   * 時間内訳（ms 合計・hit / miss を問わず prepare を通った分）。最適化の前に律速を特定するため:
+   * 複製と接続（同期）/ img decode・video 現フレームの待ち / paint 待ち / drawElementImage。
+   * per-layer は同じ task で並行に走るので、paint 待ちは「レイヤ数 × 1 回の rendering update」ではなく
+   * 重なった待ちの合計である点に注意（frame 単位の wall-clock は呼び出し側で測る）。
+   */
+  cloneMsTotal: number;
+  mediaWaitMsTotal: number;
+  paintWaitMsTotal: number;
+  drawMsTotal: number;
 }
 
 export type NativeCaptureResult =
@@ -93,7 +107,10 @@ interface DrawElementContext {
 type DrawableCanvas = HTMLCanvasElement & { requestPaint(): void; onpaint: ((ev: Event) => void) | null };
 type DrawElementImage = (element: Element, dx: number, dy: number, dw: number, dh: number) => void;
 
-const stats: NativeCaptureStats = { hits: 0, fallbacks: {}, captureMsTotal: 0, rootHits: 0, layerHits: 0 };
+const stats: NativeCaptureStats = {
+  hits: 0, fallbacks: {}, captureMsTotal: 0, rootHits: 0, layerHits: 0, textureUploads: 0, sourceReplays: 0,
+  cloneMsTotal: 0, mediaWaitMsTotal: 0, paintWaitMsTotal: 0, drawMsTotal: 0,
+};
 
 function publishStats(): void {
   (globalThis as { __mafterNativeCaptureStats?: NativeCaptureStats }).__mafterNativeCaptureStats = stats;
@@ -114,8 +131,14 @@ export function resetNativeCaptureStats(): void {
   stats.hits = 0;
   stats.fallbacks = {};
   stats.captureMsTotal = 0;
+  stats.cloneMsTotal = 0;
+  stats.mediaWaitMsTotal = 0;
+  stats.paintWaitMsTotal = 0;
+  stats.drawMsTotal = 0;
   stats.rootHits = 0;
   stats.layerHits = 0;
+  stats.textureUploads = 0;
+  stats.sourceReplays = 0;
   publishStats();
 }
 
@@ -365,21 +388,44 @@ function cloneForCapture(node: Node, pending: Promise<unknown>[]): Node | null {
   return clone;
 }
 
+interface PreparedCapture {
+  canvas: DrawableCanvas;
+  host: HTMLElement;
+  ctx: CanvasRenderingContext2D;
+  nw: number;
+  nh: number;
+  t0: number;
+}
+
+function detachCapture(canvas: HTMLCanvasElement, host: HTMLElement): void {
+  host.remove();
+  canvas.remove();
+  // 接続を外した後も content="drawable" が残ると再接続時に意味を持つので外しておく。
+  canvas.removeAttribute("content");
+  canvas.removeAttribute("class");
+  canvas.removeAttribute("style");
+  canvas.removeAttribute("aria-hidden");
+}
+
+function recordHit(kind: NativeCaptureOptions["kind"], t0: number): void {
+  stats.hits += 1;
+  if (kind === "root") stats.rootHits += 1;
+  else stats.layerHits += 1;
+  stats.captureMsTotal += performance.now() - t0;
+  publishStats();
+}
+
 /**
- * `source` を native capture して nw×nh の canvas を返す（返す canvas は DOM から外し済み）。
- * root 一括 capture では source = DomRenderer root、per-layer では source = layer div。
- *
- * 同期: 呼び出し側が renderFrame → flushRasterEffects / flushVideoFrames 済みであること。
- * ここで clone（= その時点の DOM・media 状態の固定）→ 接続 → requestPaint → paint → draw。
- * 同じ task 内で複数呼べば 1 回の rendering update で全 snapshot が揃う（per-layer の一括化）。
+ * clone → 接続 → paint 待ちまで。成功時は host が描画済み drawable として canvas に接続された
+ * ままで返る（呼び出し側が draw / texture 転送してから detachCapture する）。
  */
-export async function captureElementNative(
+async function prepareNativeCapture(
   source: HTMLElement,
   options: NativeCaptureOptions,
-): Promise<NativeCaptureResult> {
+): Promise<PreparedCapture | NativeCaptureFallbackReason> {
   const notReady = await readiness();
-  if (notReady) return recordFallback(notReady);
-  if (hasCrossOriginContent(source)) return recordFallback("cross-origin-content");
+  if (notReady) return notReady;
+  if (hasCrossOriginContent(source)) return "cross-origin-content";
 
   const t0 = performance.now();
   const nw = Math.max(1, Math.round(options.nw));
@@ -390,9 +436,9 @@ export async function captureElementNative(
   try {
     cloned = cloneForCapture(source, pending);
   } catch {
-    return recordFallback("clone-failed");
+    return "clone-failed";
   }
-  if (!cloned) return recordFallback("clone-failed");
+  if (!cloned) return "clone-failed";
 
   const canvas = createCaptureCanvas(nw, nh);
   const host = document.createElement("div");
@@ -415,37 +461,131 @@ export async function captureElementNative(
   canvas.appendChild(host);
   document.body.appendChild(canvas);
 
+  let ok = false;
   try {
-    if (pending.length > 0) await Promise.all(pending);
-    if (!(await waitForPaint(canvas, options.timeoutMs ?? NATIVE_CAPTURE_PAINT_TIMEOUT_MS))) {
-      return recordFallback("paint-timeout");
-    }
+    // drawElementImageToTexture は「rendering context を持つ canvas」の子孫しか受け付けない。
     const ctx = canvas.getContext("2d");
-    if (!ctx) return recordFallback("draw-failed");
-    if (options.bg !== "transparent") {
-      ctx.fillStyle = options.bg;
-      ctx.fillRect(0, 0, nw, nh);
-    }
-    try {
-      (ctx as unknown as { drawElementImage: DrawElementImage }).drawElementImage(host, 0, 0, nw, nh);
-    } catch {
-      return recordFallback("draw-failed");
-    }
+    if (!ctx) return "draw-failed";
+    const t1 = performance.now();
+    stats.cloneMsTotal += t1 - t0;
+    if (pending.length > 0) await Promise.all(pending);
+    const t2 = performance.now();
+    stats.mediaWaitMsTotal += t2 - t1;
+    const painted = await waitForPaint(canvas, options.timeoutMs ?? NATIVE_CAPTURE_PAINT_TIMEOUT_MS);
+    stats.paintWaitMsTotal += performance.now() - t2;
+    if (!painted) return "paint-timeout";
+    ok = true;
+    return { canvas, host, ctx, nw, nh, t0 };
+  } finally {
+    if (!ok) detachCapture(canvas, host);
+  }
+}
+
+function drawPrepared(p: PreparedCapture, bg: string): boolean {
+  if (bg !== "transparent") {
+    p.ctx.fillStyle = bg;
+    p.ctx.fillRect(0, 0, p.nw, p.nh);
+  }
+  const t0 = performance.now();
+  try {
+    (p.ctx as unknown as { drawElementImage: DrawElementImage }).drawElementImage(p.host, 0, 0, p.nw, p.nh);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    stats.drawMsTotal += performance.now() - t0;
+  }
+}
+
+/**
+ * `source` を native capture して nw×nh の canvas を返す（返す canvas は DOM から外し済み）。
+ * root 一括 capture では source = DomRenderer root、per-layer では source = layer div。
+ *
+ * 同期: 呼び出し側が renderFrame → flushRasterEffects / flushVideoFrames 済みであること。
+ * ここで clone（= その時点の DOM・media 状態の固定）→ 接続 → requestPaint → paint → draw。
+ * 同じ task 内で複数呼べば 1 回の rendering update で全 snapshot が揃う（per-layer の一括化）。
+ */
+export async function captureElementNative(
+  source: HTMLElement,
+  options: NativeCaptureOptions,
+): Promise<NativeCaptureResult> {
+  const p = await prepareNativeCapture(source, options);
+  if (typeof p === "string") return recordFallback(p);
+  let drawn: boolean;
+  try {
+    drawn = drawPrepared(p, options.bg);
   } finally {
     // canvas bitmap は DOM から外しても残る。clone はここで捨てる。
-    host.remove();
-    canvas.remove();
+    detachCapture(p.canvas, p.host);
   }
-  // 接続を外した後も content="drawable" が残ると再接続時に意味を持つので外しておく。
-  canvas.removeAttribute("content");
-  canvas.removeAttribute("class");
-  canvas.removeAttribute("style");
-  canvas.removeAttribute("aria-hidden");
+  if (!drawn) return recordFallback("draw-failed");
+  recordHit(options.kind, p.t0);
+  return { ok: true, canvas: p.canvas };
+}
 
-  stats.hits += 1;
-  if (options.kind === "root") stats.rootHits += 1;
-  else stats.layerHits += 1;
-  stats.captureMsTotal += performance.now() - t0;
-  publishStats();
-  return { ok: true, canvas };
+/**
+ * #78 Phase 2 — GPU へ直接転送するための「描画済み drawable 要素」。`host` は paint 済みで
+ * capture canvas に接続されている（`GPUQueue.drawElementImageToTexture` の source）。
+ * 所有権は呼び出し側: 使い終わったら必ず `release()`。GPU 転送に失敗したら `toCanvas()` で同じ
+ * snapshot を 2D canvas へ replay できる（再 capture 不要）。
+ */
+export interface NativeElementSource {
+  readonly host: HTMLElement;
+  readonly width: number;
+  readonly height: number;
+  /** 同じ snapshot を canvas へ描く（fallback 用・release 前のみ）。失敗時 null。 */
+  toCanvas(): HTMLCanvasElement | null;
+  /** GPU 転送に使ったことを計測に記録する。 */
+  markTextureUpload(): void;
+  /** DOM から外す（冪等）。 */
+  release(): void;
+}
+
+export type NativeSourceResult =
+  | { ok: true; source: NativeElementSource }
+  | { ok: false; reason: NativeCaptureFallbackReason };
+
+/** HTML-in-Canvas の WebGPU 直接入力 API があるか（機能検出のみ）。 */
+export function hasDrawElementImageToTexture(): boolean {
+  const q = (globalThis as { GPUQueue?: { prototype?: { drawElementImageToTexture?: unknown } } }).GPUQueue;
+  return typeof q?.prototype?.drawElementImageToTexture === "function";
+}
+
+export async function captureElementNativeSource(
+  source: HTMLElement,
+  options: NativeCaptureOptions,
+): Promise<NativeSourceResult> {
+  const p = await prepareNativeCapture(source, options);
+  if (typeof p === "string") return recordFallback(p) as NativeSourceResult;
+  let released = false;
+  let counted = false;
+  const count = () => {
+    if (counted) return;
+    counted = true;
+    recordHit(options.kind, p.t0);
+  };
+  const handle: NativeElementSource = {
+    host: p.host,
+    width: p.nw,
+    height: p.nh,
+    toCanvas: () => {
+      if (released) return null;
+      if (!drawPrepared(p, options.bg)) return null;
+      count();
+      stats.sourceReplays += 1;
+      publishStats();
+      return p.canvas;
+    },
+    markTextureUpload: () => {
+      count();
+      stats.textureUploads += 1;
+      publishStats();
+    },
+    release: () => {
+      if (released) return;
+      released = true;
+      detachCapture(p.canvas, p.host);
+    },
+  };
+  return { ok: true, source: handle };
 }

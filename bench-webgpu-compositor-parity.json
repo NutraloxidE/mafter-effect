@@ -1,0 +1,3958 @@
+{
+  "when": "2026-12-13T05:04:21.902Z",
+  "headed": false,
+  "env": {
+    "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+    "webgpu": true,
+    "adapter": {
+      "vendor": "google",
+      "architecture": "swiftshader",
+      "fallback": true
+    }
+  },
+  "frames": [
+    0,
+    9,
+    19
+  ],
+  "tolerance": {
+    "MAX_ABS": 3,
+    "MAX_MEAN": 0.5
+  },
+  "fixtures": {
+    "normal3d": {
+      "modes": {
+        "cpu": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 7.7,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "submits": 0,
+            "readbackFrames": 0,
+            "output": null,
+            "canvasProbeFailures": 0,
+            "uploadMs": 0,
+            "settleMs": 0,
+            "readbackMs": 0,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 0,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 0,
+            "drawMsTotal": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            }
+          }
+        },
+        "cpu-native": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 12.6,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "submits": 0,
+            "readbackFrames": 0,
+            "output": null,
+            "canvasProbeFailures": 0,
+            "uploadMs": 0,
+            "settleMs": 0,
+            "readbackMs": 0,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 48,
+            "fallbacks": {},
+            "captureMsTotal": 415.1999999999971,
+            "rootHits": 0,
+            "layerHits": 48,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 4,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 380.19999999998254,
+            "drawMsTotal": 29.200000000026193
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            }
+          }
+        },
+        "native-upload": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 1,
+          "worstMean": 0.0373,
+          "medianMs": 97.4,
+          "webgpu": {
+            "frames": 15,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 60,
+            "submits": 15,
+            "readbackFrames": 15,
+            "output": "readback",
+            "canvasProbeFailures": 1,
+            "uploadMs": 21.399999999950523,
+            "settleMs": 1335.2000000000407,
+            "readbackMs": 1104.7000000000116,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 60,
+            "fallbacks": {},
+            "captureMsTotal": 394.2000000000553,
+            "rootHits": 0,
+            "layerHits": 60,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 5.500000000029104,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 361.6000000000058,
+            "drawMsTotal": 24.399999999965075
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.036,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0361,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.036,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0369,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0373,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0369,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0363,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0363,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0363,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            }
+          }
+        },
+        "direct": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 1,
+          "worstMean": 0.0373,
+          "medianMs": 95.6,
+          "webgpu": {
+            "frames": 15,
+            "directSurfaceFrames": 0,
+            "elementUploads": 60,
+            "canvasUploads": 0,
+            "submits": 15,
+            "readbackFrames": 15,
+            "output": "readback",
+            "canvasProbeFailures": 2,
+            "uploadMs": 32.00000000013097,
+            "settleMs": 1238.800000000003,
+            "readbackMs": 1070.4000000000087,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 60,
+            "fallbacks": {},
+            "captureMsTotal": 500.1000000000058,
+            "rootHits": 0,
+            "layerHits": 60,
+            "textureUploads": 60,
+            "sourceReplays": 0,
+            "cloneMsTotal": 6.399999999994179,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 385.79999999993015,
+            "drawMsTotal": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.036,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0361,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.036,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0369,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0373,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0369,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0363,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0363,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0363,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "blend15": {
+      "modes": {
+        "cpu": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 22.6,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "submits": 0,
+            "readbackFrames": 0,
+            "output": null,
+            "canvasProbeFailures": 2,
+            "uploadMs": 0,
+            "settleMs": 0,
+            "readbackMs": 0,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 0,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 0,
+            "drawMsTotal": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            }
+          }
+        },
+        "cpu-native": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 16.3,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "submits": 0,
+            "readbackFrames": 0,
+            "output": null,
+            "canvasProbeFailures": 2,
+            "uploadMs": 0,
+            "settleMs": 0,
+            "readbackMs": 0,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 204,
+            "fallbacks": {},
+            "captureMsTotal": 1929.1999999998952,
+            "rootHits": 0,
+            "layerHits": 204,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 11.700000000040745,
+            "mediaWaitMsTotal": 0.10000000000582077,
+            "paintWaitMsTotal": 1806.299999999872,
+            "drawMsTotal": 106.79999999998836
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null,
+              "cells": {
+                "multiply": {
+                  "maxAbs": 0
+                },
+                "screen": {
+                  "maxAbs": 0
+                },
+                "overlay": {
+                  "maxAbs": 0
+                },
+                "darken": {
+                  "maxAbs": 0
+                },
+                "lighten": {
+                  "maxAbs": 0
+                },
+                "color-dodge": {
+                  "maxAbs": 0
+                },
+                "color-burn": {
+                  "maxAbs": 0
+                },
+                "hard-light": {
+                  "maxAbs": 0
+                },
+                "soft-light": {
+                  "maxAbs": 0
+                },
+                "difference": {
+                  "maxAbs": 0
+                },
+                "exclusion": {
+                  "maxAbs": 0
+                },
+                "hue": {
+                  "maxAbs": 0
+                },
+                "saturation": {
+                  "maxAbs": 0
+                },
+                "color": {
+                  "maxAbs": 0
+                },
+                "luminosity": {
+                  "maxAbs": 0
+                }
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null,
+              "cells": {
+                "multiply": {
+                  "maxAbs": 0
+                },
+                "screen": {
+                  "maxAbs": 0
+                },
+                "overlay": {
+                  "maxAbs": 0
+                },
+                "darken": {
+                  "maxAbs": 0
+                },
+                "lighten": {
+                  "maxAbs": 0
+                },
+                "color-dodge": {
+                  "maxAbs": 0
+                },
+                "color-burn": {
+                  "maxAbs": 0
+                },
+                "hard-light": {
+                  "maxAbs": 0
+                },
+                "soft-light": {
+                  "maxAbs": 0
+                },
+                "difference": {
+                  "maxAbs": 0
+                },
+                "exclusion": {
+                  "maxAbs": 0
+                },
+                "hue": {
+                  "maxAbs": 0
+                },
+                "saturation": {
+                  "maxAbs": 0
+                },
+                "color": {
+                  "maxAbs": 0
+                },
+                "luminosity": {
+                  "maxAbs": 0
+                }
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null,
+              "cells": {
+                "multiply": {
+                  "maxAbs": 0
+                },
+                "screen": {
+                  "maxAbs": 0
+                },
+                "overlay": {
+                  "maxAbs": 0
+                },
+                "darken": {
+                  "maxAbs": 0
+                },
+                "lighten": {
+                  "maxAbs": 0
+                },
+                "color-dodge": {
+                  "maxAbs": 0
+                },
+                "color-burn": {
+                  "maxAbs": 0
+                },
+                "hard-light": {
+                  "maxAbs": 0
+                },
+                "soft-light": {
+                  "maxAbs": 0
+                },
+                "difference": {
+                  "maxAbs": 0
+                },
+                "exclusion": {
+                  "maxAbs": 0
+                },
+                "hue": {
+                  "maxAbs": 0
+                },
+                "saturation": {
+                  "maxAbs": 0
+                },
+                "color": {
+                  "maxAbs": 0
+                },
+                "luminosity": {
+                  "maxAbs": 0
+                }
+              }
+            }
+          }
+        },
+        "native-upload": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 2,
+          "worstMean": 0.0775,
+          "medianMs": 338.5,
+          "webgpu": {
+            "frames": 15,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 255,
+            "submits": 45,
+            "readbackFrames": 15,
+            "output": "readback",
+            "canvasProbeFailures": 3,
+            "uploadMs": 134.79999999993015,
+            "settleMs": 4823.999999999971,
+            "readbackMs": 4531.799999999988,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 255,
+            "fallbacks": {},
+            "captureMsTotal": 2727.499999999942,
+            "rootHits": 0,
+            "layerHits": 255,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 12.900000000023283,
+            "mediaWaitMsTotal": 0.19999999995343387,
+            "paintWaitMsTotal": 2600.8000000000466,
+            "drawMsTotal": 108.89999999984866
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0765,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0765,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0765,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "cells": {
+                "multiply": {
+                  "maxAbs": 1
+                },
+                "screen": {
+                  "maxAbs": 1
+                },
+                "overlay": {
+                  "maxAbs": 1
+                },
+                "darken": {
+                  "maxAbs": 1
+                },
+                "lighten": {
+                  "maxAbs": 0
+                },
+                "color-dodge": {
+                  "maxAbs": 1
+                },
+                "color-burn": {
+                  "maxAbs": 1
+                },
+                "hard-light": {
+                  "maxAbs": 1
+                },
+                "soft-light": {
+                  "maxAbs": 1
+                },
+                "difference": {
+                  "maxAbs": 1
+                },
+                "exclusion": {
+                  "maxAbs": 1
+                },
+                "hue": {
+                  "maxAbs": 1
+                },
+                "saturation": {
+                  "maxAbs": 1
+                },
+                "color": {
+                  "maxAbs": 0
+                },
+                "luminosity": {
+                  "maxAbs": 1
+                }
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 2,
+                "mean": 0.0774,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  2,
+                  2,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0775,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 2,
+                "mean": 0.0774,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  2,
+                  2,
+                  0
+                ]
+              },
+              "cells": {
+                "multiply": {
+                  "maxAbs": 1
+                },
+                "screen": {
+                  "maxAbs": 1
+                },
+                "overlay": {
+                  "maxAbs": 1
+                },
+                "darken": {
+                  "maxAbs": 1
+                },
+                "lighten": {
+                  "maxAbs": 1
+                },
+                "color-dodge": {
+                  "maxAbs": 1
+                },
+                "color-burn": {
+                  "maxAbs": 1
+                },
+                "hard-light": {
+                  "maxAbs": 1
+                },
+                "soft-light": {
+                  "maxAbs": 1
+                },
+                "difference": {
+                  "maxAbs": 1
+                },
+                "exclusion": {
+                  "maxAbs": 2
+                },
+                "hue": {
+                  "maxAbs": 2
+                },
+                "saturation": {
+                  "maxAbs": 1
+                },
+                "color": {
+                  "maxAbs": 1
+                },
+                "luminosity": {
+                  "maxAbs": 2
+                }
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 2,
+                "mean": 0.0736,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  2,
+                  2,
+                  2,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 2,
+                "mean": 0.0738,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  2,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 2,
+                "mean": 0.0736,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  2,
+                  2,
+                  2,
+                  0
+                ]
+              },
+              "cells": {
+                "multiply": {
+                  "maxAbs": 1
+                },
+                "screen": {
+                  "maxAbs": 1
+                },
+                "overlay": {
+                  "maxAbs": 1
+                },
+                "darken": {
+                  "maxAbs": 1
+                },
+                "lighten": {
+                  "maxAbs": 1
+                },
+                "color-dodge": {
+                  "maxAbs": 1
+                },
+                "color-burn": {
+                  "maxAbs": 1
+                },
+                "hard-light": {
+                  "maxAbs": 1
+                },
+                "soft-light": {
+                  "maxAbs": 1
+                },
+                "difference": {
+                  "maxAbs": 2
+                },
+                "exclusion": {
+                  "maxAbs": 2
+                },
+                "hue": {
+                  "maxAbs": 2
+                },
+                "saturation": {
+                  "maxAbs": 1
+                },
+                "color": {
+                  "maxAbs": 1
+                },
+                "luminosity": {
+                  "maxAbs": 2
+                }
+              }
+            }
+          }
+        },
+        "direct": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 2,
+          "worstMean": 0.0775,
+          "medianMs": 333.2,
+          "webgpu": {
+            "frames": 15,
+            "directSurfaceFrames": 0,
+            "elementUploads": 255,
+            "canvasUploads": 0,
+            "submits": 45,
+            "readbackFrames": 15,
+            "output": "readback",
+            "canvasProbeFailures": 4,
+            "uploadMs": 122.10000000000582,
+            "settleMs": 4737.599999999977,
+            "readbackMs": 4531.900000000023,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 255,
+            "fallbacks": {},
+            "captureMsTotal": 3060.799999999843,
+            "rootHits": 0,
+            "layerHits": 255,
+            "textureUploads": 255,
+            "sourceReplays": 0,
+            "cloneMsTotal": 12.29999999993015,
+            "mediaWaitMsTotal": 0.10000000000582077,
+            "paintWaitMsTotal": 1803.4000000005472,
+            "drawMsTotal": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0765,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0765,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0765,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "cells": {
+                "multiply": {
+                  "maxAbs": 1
+                },
+                "screen": {
+                  "maxAbs": 1
+                },
+                "overlay": {
+                  "maxAbs": 1
+                },
+                "darken": {
+                  "maxAbs": 1
+                },
+                "lighten": {
+                  "maxAbs": 0
+                },
+                "color-dodge": {
+                  "maxAbs": 1
+                },
+                "color-burn": {
+                  "maxAbs": 1
+                },
+                "hard-light": {
+                  "maxAbs": 1
+                },
+                "soft-light": {
+                  "maxAbs": 1
+                },
+                "difference": {
+                  "maxAbs": 1
+                },
+                "exclusion": {
+                  "maxAbs": 1
+                },
+                "hue": {
+                  "maxAbs": 1
+                },
+                "saturation": {
+                  "maxAbs": 1
+                },
+                "color": {
+                  "maxAbs": 0
+                },
+                "luminosity": {
+                  "maxAbs": 1
+                }
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 2,
+                "mean": 0.0774,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  2,
+                  2,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0775,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 2,
+                "mean": 0.0774,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  2,
+                  2,
+                  0
+                ]
+              },
+              "cells": {
+                "multiply": {
+                  "maxAbs": 1
+                },
+                "screen": {
+                  "maxAbs": 1
+                },
+                "overlay": {
+                  "maxAbs": 1
+                },
+                "darken": {
+                  "maxAbs": 1
+                },
+                "lighten": {
+                  "maxAbs": 1
+                },
+                "color-dodge": {
+                  "maxAbs": 1
+                },
+                "color-burn": {
+                  "maxAbs": 1
+                },
+                "hard-light": {
+                  "maxAbs": 1
+                },
+                "soft-light": {
+                  "maxAbs": 1
+                },
+                "difference": {
+                  "maxAbs": 1
+                },
+                "exclusion": {
+                  "maxAbs": 2
+                },
+                "hue": {
+                  "maxAbs": 2
+                },
+                "saturation": {
+                  "maxAbs": 1
+                },
+                "color": {
+                  "maxAbs": 1
+                },
+                "luminosity": {
+                  "maxAbs": 2
+                }
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 2,
+                "mean": 0.0736,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  2,
+                  2,
+                  2,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 2,
+                "mean": 0.0738,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  2,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 2,
+                "mean": 0.0736,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  2,
+                  2,
+                  2,
+                  0
+                ]
+              },
+              "cells": {
+                "multiply": {
+                  "maxAbs": 1
+                },
+                "screen": {
+                  "maxAbs": 1
+                },
+                "overlay": {
+                  "maxAbs": 1
+                },
+                "darken": {
+                  "maxAbs": 1
+                },
+                "lighten": {
+                  "maxAbs": 1
+                },
+                "color-dodge": {
+                  "maxAbs": 1
+                },
+                "color-burn": {
+                  "maxAbs": 1
+                },
+                "hard-light": {
+                  "maxAbs": 1
+                },
+                "soft-light": {
+                  "maxAbs": 1
+                },
+                "difference": {
+                  "maxAbs": 2
+                },
+                "exclusion": {
+                  "maxAbs": 2
+                },
+                "hue": {
+                  "maxAbs": 2
+                },
+                "saturation": {
+                  "maxAbs": 1
+                },
+                "color": {
+                  "maxAbs": 1
+                },
+                "luminosity": {
+                  "maxAbs": 2
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "mosaic": {
+      "modes": {
+        "cpu": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 8.6,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "submits": 0,
+            "readbackFrames": 0,
+            "output": null,
+            "canvasProbeFailures": 4,
+            "uploadMs": 0,
+            "settleMs": 0,
+            "readbackMs": 0,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 0,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 0,
+            "drawMsTotal": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            }
+          }
+        },
+        "cpu-native": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 11.4,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "submits": 0,
+            "readbackFrames": 0,
+            "output": null,
+            "canvasProbeFailures": 4,
+            "uploadMs": 0,
+            "settleMs": 0,
+            "readbackMs": 0,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 48,
+            "fallbacks": {},
+            "captureMsTotal": 253.0999999999476,
+            "rootHits": 0,
+            "layerHits": 48,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 3.8000000000174623,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 218.10000000003492,
+            "drawMsTotal": 29.899999999906868
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            }
+          }
+        },
+        "native-upload": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 1,
+          "worstMean": 0.0069,
+          "medianMs": 110.7,
+          "webgpu": {
+            "frames": 15,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 60,
+            "submits": 15,
+            "readbackFrames": 15,
+            "output": "readback",
+            "canvasProbeFailures": 5,
+            "uploadMs": 27.599999999976717,
+            "settleMs": 1404.6999999999825,
+            "readbackMs": 1201.3000000000175,
+            "finishMs": 0.10000000000582077,
+            "failures": {}
+          },
+          "native": {
+            "hits": 60,
+            "fallbacks": {},
+            "captureMsTotal": 519.0999999998312,
+            "rootHits": 0,
+            "layerHits": 60,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 5.7999999999883585,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 482.29999999984284,
+            "drawMsTotal": 28.899999999906868
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0069,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0069,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0069,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0033,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0033,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0033,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0019,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0019,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0019,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              }
+            }
+          }
+        },
+        "direct": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 1,
+          "worstMean": 0.0069,
+          "medianMs": 98.1,
+          "webgpu": {
+            "frames": 15,
+            "directSurfaceFrames": 0,
+            "elementUploads": 60,
+            "canvasUploads": 0,
+            "submits": 15,
+            "readbackFrames": 15,
+            "output": "readback",
+            "canvasProbeFailures": 6,
+            "uploadMs": 35.999999999883585,
+            "settleMs": 1328.0000000001164,
+            "readbackMs": 1156.0000000001164,
+            "finishMs": 0.19999999995343387,
+            "failures": {}
+          },
+          "native": {
+            "hits": 60,
+            "fallbacks": {},
+            "captureMsTotal": 451.79999999993015,
+            "rootHits": 0,
+            "layerHits": 60,
+            "textureUploads": 60,
+            "sourceReplays": 0,
+            "cloneMsTotal": 6.6999999998370185,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 324.00000000023283,
+            "drawMsTotal": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0069,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0069,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0069,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0033,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0033,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0033,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0019,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0019,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0019,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "transparent": {
+      "modes": {
+        "cpu": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 4.1,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "submits": 0,
+            "readbackFrames": 0,
+            "output": null,
+            "canvasProbeFailures": 6,
+            "uploadMs": 0,
+            "settleMs": 0,
+            "readbackMs": 0,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 0,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 0,
+            "drawMsTotal": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            }
+          }
+        },
+        "cpu-native": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 14.6,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "submits": 0,
+            "readbackFrames": 0,
+            "output": null,
+            "canvasProbeFailures": 6,
+            "uploadMs": 0,
+            "settleMs": 0,
+            "readbackMs": 0,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 36,
+            "fallbacks": {},
+            "captureMsTotal": 319.70000000018626,
+            "rootHits": 0,
+            "layerHits": 36,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 2.5000000001164153,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 299.1000000000349,
+            "drawMsTotal": 16.800000000046566
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            }
+          }
+        },
+        "native-upload": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 2,
+          "worstMean": 0.0707,
+          "medianMs": 80.7,
+          "webgpu": {
+            "frames": 12,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 36,
+            "submits": 12,
+            "readbackFrames": 12,
+            "output": "readback",
+            "canvasProbeFailures": 7,
+            "uploadMs": 16.000000000116415,
+            "settleMs": 845.2000000001281,
+            "readbackMs": 711.5000000000582,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 36,
+            "fallbacks": {},
+            "captureMsTotal": 297.20000000012806,
+            "rootHits": 0,
+            "layerHits": 36,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 4.099999999976717,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 272.0000000001164,
+            "drawMsTotal": 19.40000000008149
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0395,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  1
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0395,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  1
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0395,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  1
+                ]
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0581,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  0,
+                  1
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0581,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  1
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0581,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  0,
+                  1
+                ]
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 2,
+                "mean": 0.0707,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  2,
+                  2,
+                  2,
+                  1
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 2,
+                "mean": 0.0703,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  2,
+                  0,
+                  1
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 2,
+                "mean": 0.0707,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  2,
+                  2,
+                  2,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        "direct": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 2,
+          "worstMean": 0.0707,
+          "medianMs": 81.5,
+          "webgpu": {
+            "frames": 12,
+            "directSurfaceFrames": 0,
+            "elementUploads": 36,
+            "canvasUploads": 0,
+            "submits": 12,
+            "readbackFrames": 12,
+            "output": "readback",
+            "canvasProbeFailures": 8,
+            "uploadMs": 25.500000000174623,
+            "settleMs": 836.2000000000116,
+            "readbackMs": 751.9000000000233,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 36,
+            "fallbacks": {},
+            "captureMsTotal": 353.8000000001048,
+            "rootHits": 0,
+            "layerHits": 36,
+            "textureUploads": 36,
+            "sourceReplays": 0,
+            "cloneMsTotal": 4.5,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 282.699999999837,
+            "drawMsTotal": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0395,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  1
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0395,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  1
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0395,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  1
+                ]
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0581,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  0,
+                  1
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0581,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  1,
+                  0,
+                  1
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0581,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  0,
+                  1
+                ]
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 2,
+                "mean": 0.0707,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  2,
+                  2,
+                  2,
+                  1
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 2,
+                "mean": 0.0703,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  2,
+                  0,
+                  1
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 2,
+                "mean": 0.0707,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  2,
+                  2,
+                  2,
+                  1
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "greyNonSep": {
+      "modes": {
+        "cpu": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 17,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "submits": 0,
+            "readbackFrames": 0,
+            "output": null,
+            "canvasProbeFailures": 8,
+            "uploadMs": 0,
+            "settleMs": 0,
+            "readbackMs": 0,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 0,
+            "fallbacks": {},
+            "captureMsTotal": 0,
+            "rootHits": 0,
+            "layerHits": 0,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 0,
+            "mediaWaitMsTotal": 0,
+            "paintWaitMsTotal": 0,
+            "drawMsTotal": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            }
+          }
+        },
+        "cpu-native": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 0,
+          "worstMean": 0,
+          "medianMs": 13.2,
+          "webgpu": {
+            "frames": 0,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 0,
+            "submits": 0,
+            "readbackFrames": 0,
+            "output": null,
+            "canvasProbeFailures": 8,
+            "uploadMs": 0,
+            "settleMs": 0,
+            "readbackMs": 0,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 192,
+            "fallbacks": {},
+            "captureMsTotal": 1512.2999999991152,
+            "rootHits": 0,
+            "layerHits": 192,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 8.599999999976717,
+            "mediaWaitMsTotal": 0.09999999997671694,
+            "paintWaitMsTotal": 1414.3999999993248,
+            "drawMsTotal": 85.79999999981374
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": null,
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": null
+            }
+          }
+        },
+        "native-upload": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 1,
+          "worstMean": 0.0008,
+          "medianMs": 336.6,
+          "webgpu": {
+            "frames": 15,
+            "directSurfaceFrames": 0,
+            "elementUploads": 0,
+            "canvasUploads": 240,
+            "submits": 30,
+            "readbackFrames": 15,
+            "output": "readback",
+            "canvasProbeFailures": 9,
+            "uploadMs": 76.1999999997206,
+            "settleMs": 4668.600000000093,
+            "readbackMs": 4375.000000000058,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 240,
+            "fallbacks": {},
+            "captureMsTotal": 2980.70000000007,
+            "rootHits": 0,
+            "layerHits": 240,
+            "textureUploads": 0,
+            "sourceReplays": 0,
+            "cloneMsTotal": 10.999999999941792,
+            "mediaWaitMsTotal": 0.2000000000698492,
+            "paintWaitMsTotal": 2858.5000000001164,
+            "drawMsTotal": 106.70000000018626
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0008,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0004,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0008,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0008,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0004,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0008,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0008,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0004,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": null,
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0008,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            }
+          }
+        },
+        "direct": {
+          "ok": true,
+          "control": true,
+          "worstAbs": 1,
+          "worstMean": 0.0008,
+          "medianMs": 312,
+          "webgpu": {
+            "frames": 15,
+            "directSurfaceFrames": 0,
+            "elementUploads": 240,
+            "canvasUploads": 0,
+            "submits": 30,
+            "readbackFrames": 15,
+            "output": "readback",
+            "canvasProbeFailures": 10,
+            "uploadMs": 117.69999999995343,
+            "settleMs": 4457.000000000058,
+            "readbackMs": 4228.300000000047,
+            "finishMs": 0,
+            "failures": {}
+          },
+          "native": {
+            "hits": 240,
+            "fallbacks": {},
+            "captureMsTotal": 2371.899999999616,
+            "rootHits": 0,
+            "layerHits": 240,
+            "textureUploads": 240,
+            "sourceReplays": 0,
+            "cloneMsTotal": 15.600000000034925,
+            "mediaWaitMsTotal": 0.09999999997671694,
+            "paintWaitMsTotal": 1344.0000000001746,
+            "drawMsTotal": 0
+          },
+          "perFrame": {
+            "0": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0008,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0004,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0008,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            },
+            "9": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0008,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0004,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0008,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            },
+            "19": {
+              "vsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0008,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              },
+              "scaledVsCpu": {
+                "maxAbs": 1,
+                "mean": 0.0004,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "videoFrameVsCopy": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsWebgl2": null,
+              "vsNativeUpload": {
+                "maxAbs": 0,
+                "mean": 0,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  0,
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "vsCpuNative": {
+                "maxAbs": 1,
+                "mean": 0.0008,
+                "sizeMatch": true,
+                "overPx": 0,
+                "bbox": null,
+                "channelMax": [
+                  1,
+                  1,
+                  1,
+                  0
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "pageErrors": [
+    "Failed to load resource: the server responded with a status of 404 ()"
+  ]
+}

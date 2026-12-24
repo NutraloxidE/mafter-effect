@@ -35,10 +35,21 @@ import { rgbaCss } from "./textRender";
 import type { DirectImageCaptureSource } from "./directImageCapture";
 import {
   captureElementNative,
+  captureElementNativeSource,
+  hasDrawElementImageToTexture,
   hasNativeCaptureApi,
   isNativeCaptureEnabled,
   type CaptureMethod,
+  type NativeElementSource,
 } from "./nativeElementCapture";
+import {
+  WebGpuCompositor,
+  canUseWebGpuCompositor,
+  ensureWebGpuCompositor,
+  isWebGpuCompositorEnabled,
+  isWebGpuDirectInputEnabled,
+  recordWebGpuFailure,
+} from "./compositor/WebGpuCompositor";
 
 const XHTML = "http://www.w3.org/1999/xhtml";
 
@@ -502,10 +513,13 @@ export async function compositeExportFrame(
   //     現状 mosaic のみ）なフレームのみ GPU（Phase 4）。それ以外の adjustment は丸ごと Canvas2D（CPU bridge）。
   // GPU 対象フレームは capture を先に集めてから合成するので、GL 失敗時は同じ capture/op 列で Canvas2D へ
   // 無コスト fallback できる（再 capture 不要）。matte は capture 段で焼込済（責務外）。
-  const gpuEligible =
+  //   - #78 Phase 2: `__mafterWebGpuCompositor` ON かつ WebGPU 準備済みなら WebGL2 の代わりに WebGPU を先に
+  //     試す（同じ eligibility・同じ合成式）。失敗時は同じ capture 列で WebGL2 → Canvas2D。
+  const gpuWanted =
     (options.enableGpuCompositor === true || isGpuCompositorEnabled())
-    && canUseWebGl2Compositor()
     && layers.every((l) => !l.isAdjustment || (l.exportChain != null && isGpuAdjustmentChain(l.exportChain)));
+  const useWebGpu = gpuWanted && isWebGpuCompositorEnabled() && await ensureWebGpuCompositor();
+  const gpuEligible = gpuWanted && (useWebGpu || canUseWebGl2Compositor());
 
   const nativeEnabled = wantsNativeCapture(options);
   const captureLayer = (layer: ExportLayer) => captureLayerNodeWithCache(
@@ -520,9 +534,13 @@ export async function compositeExportFrame(
     useDirectImage,
     nativeEnabled,
   );
+  // #78 Phase 2: WebGPU 合成 + native capture 時は、canvas を介さず描画済み drawable 要素を
+  // drawElementImageToTexture で直接 texture へ送る（wantsElementSource が真の層だけ）。
+  const directElementInput = useWebGpu && nativeEnabled && isWebGpuDirectInputEnabled() && hasDrawElementImageToTexture();
   // native 時は全レイヤの capture を同じ task で開始する。clone の接続が 1 回の rendering update に
   // 揃うため、paint 待ちがレイヤ数に比例しない。合成順は下の z 昇順ループで従来どおり。
-  const preCaptured = nativeEnabled
+  // 直接入力時は GPU 分岐側が element source と canvas capture を同じ task でまとめて開始する。
+  const preCaptured = nativeEnabled && !directElementInput
     ? layers.map((layer) => (layer.isAdjustment ? null : captureLayer(layer)))
     : null;
   // 失敗した capture の unhandled rejection を防ぐ（エラーは下の await で従来どおり伝播）。
@@ -532,25 +550,53 @@ export async function compositeExportFrame(
 
   let master: HTMLCanvasElement;
   if (gpuEligible) {
+    // 直接入力の対象は「direct video/solid/image でも静的キャッシュ対象でもなく、nested composite を
+    // 含まない」層（= Phase 1 で native canvas capture していた層）。開始は同一 task でまとめる。
+    const elementSources = directElementInput
+      ? layers.map((layer) => (
+        !layer.isAdjustment && wantsElementSource(layer, options, useDirectVideo, useDirectSolid, useDirectImage)
+          ? captureElementNativeSource(layer.div, {
+            nw, nh, bg: "transparent", perspective, perspectiveOrigin, kind: "layer",
+          })
+          : null))
+      : null;
+    // 直接入力しない層の canvas capture も同じ task で開始する（1 rendering update に揃える）。
+    const canvasCaptures = layers.map((layer, index) => (
+      layer.isAdjustment || elementSources?.[index] ? null : layerCanvas(layer, index)));
+    canvasCaptures.forEach((p) => p?.catch(() => undefined));
     const ops: GpuOp[] = [];
-    for (const [index, layer] of layers.entries()) {
-      if (layer.isAdjustment) {
-        if (layer.exportChain) ops.push({ kind: "adjust", chain: layer.exportChain });
-        continue;
+    try {
+      for (const [index, layer] of layers.entries()) {
+        if (layer.isAdjustment) {
+          if (layer.exportChain) ops.push({ kind: "adjust", chain: layer.exportChain });
+          continue;
+        }
+        const pending = elementSources?.[index];
+        if (pending) {
+          const r = await pending;
+          if (r.ok) {
+            ops.push({ kind: "draw", element: r.source, blendMode: layer.blendMode });
+            continue;
+          }
+          // native が使えなかった層は従来 capture（foreignObject 含む）へ。
+          ops.push({ kind: "draw", canvas: await captureLayer(layer), blendMode: layer.blendMode });
+          continue;
+        }
+        ops.push({ kind: "draw", canvas: await canvasCaptures[index]!, blendMode: layer.blendMode });
       }
-      ops.push({
-        kind: "draw",
-        canvas: await layerCanvas(layer, index),
-        blendMode: layer.blendMode,
-      });
+      master = await compositeGpuOps(
+        ops,
+        nw,
+        nh,
+        bg,
+        options.directGpuSurface === true && w === nw && h === nh,
+        useWebGpu,
+      );
+    } finally {
+      // 直接入力 source の所有権はここ（成功・fallback・例外のいずれでも DOM から外す）。
+      for (const o of ops) if (o.kind === "draw") o.element?.release();
+      for (const p of elementSources ?? []) void p?.then((r) => { if (r.ok) r.source.release(); });
     }
-    master = await compositeGpuOps(
-      ops,
-      nw,
-      nh,
-      bg,
-      options.directGpuSurface === true && w === nw && h === nh,
-    );
   } else {
     const compositor = new Canvas2DCompositor(nw, nh, bg);
     for (const [index, layer] of layers.entries()) {
@@ -567,10 +613,37 @@ export async function compositeExportFrame(
   return scaleCanvas(master, w, h);
 }
 
-/** z 順の GPU 合成オペレーション（capture 済みレイヤ描画 or 調整 chain 適用）。 */
+/**
+ * z 順の GPU 合成オペレーション（capture 済みレイヤ描画 or 調整 chain 適用）。draw は canvas か、
+ * #78 Phase 2 の描画済み drawable 要素（WebGPU へ直接転送・fallback 時は同じ snapshot を canvas へ replay）。
+ */
 type GpuOp =
-  | { kind: "draw"; canvas: HTMLCanvasElement; blendMode: BlendMode }
+  | { kind: "draw"; canvas?: HTMLCanvasElement; element?: NativeElementSource; blendMode: BlendMode }
   | { kind: "adjust"; chain: ExportChain };
+
+/** 直接入力（element source）にしてよい層か。captureLayerNodeWithCache の優先順位を崩さない。 */
+function wantsElementSource(
+  layer: ExportLayer,
+  options: ExportCompositeOptions,
+  useDirectVideo: boolean,
+  useDirectSolid: boolean,
+  useDirectImage: boolean,
+): boolean {
+  if (useDirectVideo && layer.directVideoCapture) return false;
+  if (useDirectSolid && layer.directSolidCapture) return false;
+  if (useDirectImage && layer.directImageCapture) return false;
+  if (options.cacheStaticLayerCaptures === true && layer.captureCacheKey) return false;
+  return outermostComposites(layer.div).length === 0;
+}
+
+/** GPU op の canvas（element source なら同じ snapshot を replay して canvas 化・1 回だけ）。 */
+function opCanvas(o: Extract<GpuOp, { kind: "draw" }>): HTMLCanvasElement {
+  if (o.canvas) return o.canvas;
+  const c = o.element?.toCanvas() ?? null;
+  if (!c) throw new Error("compositeGpuOps: element source could not be replayed");
+  o.canvas = c;
+  return c;
+}
 
 /**
  * adjustment の effect chain が GPU で実行可能か。CSS/SVG filter（pre/post）を持たず、rasterChain の
@@ -594,16 +667,45 @@ async function compositeGpuOps(
   nh: number,
   bg: string,
   directSurface: boolean,
+  tryWebGpu: boolean,
 ): Promise<HTMLCanvasElement> {
+  if (tryWebGpu && canUseWebGpuCompositor()) {
+    let gpu: WebGpuCompositor | null = null;
+    try {
+      gpu = new WebGpuCompositor(nw, nh, bg);
+      for (const o of ops) {
+        if (o.kind === "adjust") {
+          await gpu.applyAdjustment(o.chain, nw, nh);
+        } else if (o.canvas) {
+          gpu.drawLayer(o.canvas, o.blendMode);
+        } else if (o.element) {
+          try {
+            gpu.drawElementLayer(o.element, o.blendMode);
+          } catch {
+            // 直接転送できない source は同じ snapshot を canvas へ replay して転送する。
+            recordWebGpuFailure("element-upload");
+            gpu.drawLayer(opCanvas(o), o.blendMode);
+          }
+        }
+      }
+      await gpu.settle();
+      // settle 後は同期で提示 → 複製 / VideoFrame 化（current texture の失効前・同一 task）。
+      return gpu.finish(!directSurface);
+    } catch {
+      recordWebGpuFailure("frame-fallback");
+      gpu?.abort();
+    }
+  }
   const hasAdjust = ops.some((o) => o.kind === "adjust");
   const allNormalDraw = !hasAdjust && ops.every((o) => o.kind === "draw" && o.blendMode === "normal");
   try {
+    if (!canUseWebGl2Compositor()) throw new Error("WebGL2 compositor unavailable");
     const gl = new WebGl2Compositor(nw, nh, bg);
     if (allNormalDraw) {
-      for (const o of ops) if (o.kind === "draw") gl.drawLayer(o.canvas, "normal");
+      for (const o of ops) if (o.kind === "draw") gl.drawLayer(opCanvas(o), "normal");
     } else {
       for (const o of ops) {
-        if (o.kind === "draw") gl.drawLayerBlend(o.canvas, o.blendMode);
+        if (o.kind === "draw") gl.drawLayerBlend(opCanvas(o), o.blendMode);
         else await gl.applyAdjustment(o.chain, nw, nh);
       }
     }
@@ -612,7 +714,7 @@ async function compositeGpuOps(
     WebGl2Compositor.releaseLock();
     const cpu = new Canvas2DCompositor(nw, nh, bg);
     for (const o of ops) {
-      if (o.kind === "draw") cpu.drawLayer(o.canvas, o.blendMode);
+      if (o.kind === "draw") cpu.drawLayer(opCanvas(o), o.blendMode);
       else await cpu.applyAdjustment(o.chain, nw, nh);
     }
     return cpu.finish();
