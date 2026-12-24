@@ -94,16 +94,18 @@ export interface Geom3DCameraContext {
  * `translate(cx,cy,P)·view` と CSS `perspective:${P}px` を数式的に再現し、CSS 3D リグと
  * 厳密に一致する投影を GL 側で行う（§6.5b の中立性: camera 無し・回転無し・depth=0 で 2D と一致、
  * を「実カメラで動いても一致し続ける」よう一般化したもの）。
- * 導出: Q = cameraPre·world·p = (Vx+cx, Vy+cy, Vz+P) とすると、CSS の perspective-origin
- * 中心透視除算は screen = center + (Q-center)·P/(P-Vz) を与える（P=focalP）。
- * これを NDC (screen→[-1,1]、Y反転込み) に変換し、Q の同次線形写像として解いた結果が下記行列。
+ * 導出: Q = cameraPre·world·p = (Vx+cx, Vy+cy, Vz+P)（P=focalP）。視点は Q.z=P にあるので
+ * 視点からの距離は d = P - Q.z で、CSS の透視除算は screen = center + (Q-center)·P/d。
+ * これを NDC (screen→[-1,1]、Y反転込み) に変換し、w=d の同次線形写像として解いた結果が下記行列。
+ * 深度は far を持たない（CSS 側に far clip が無いため）NDC z = 1 - 2·near/d。
  */
-function perspectivePixelMvp(compW: number, compH: number, focalP: number): Mat4 {
+export function perspectivePixelMvp(compW: number, compH: number, focalP: number): Mat4 {
+  const near = focalP * 0.01;
   return [
     (2 * focalP) / compW, 0, 0, 0,
     0, (-2 * focalP) / compH, 0, 0,
     0, 0, -1, -1,
-    -focalP, focalP, focalP, 2 * focalP,
+    -focalP, focalP, focalP - 2 * near, focalP,
   ];
 }
 

@@ -6,6 +6,23 @@
 - **実装**: `/?bench=gpu`（[gpuBench.ts](src/bench/gpuBench.ts)）。書き出しと同じ経路で、今までの描き方と新しい描き方の画素差・合成時間・webm / mp4 書き出し時間を測り、結果を JSON でコピーできる。引数は `layers=8 frames=60 runs=3 formats=webm,mp4`。
 - **テスト用の公開先**: Cloudflare Pages の `mafter-effect-gpu-bench`（本番とは別プロジェクト・手動デプロイ）。`npx vite build` の後 `npx wrangler pages deploy dist --project-name mafter-effect-gpu-bench --branch main`。
 - **Next steps**: GTX 980 Ti などの実機の結果を見て、取り込み 2 の縁の差と WebGPU の既定化を判断する。
+### 2026-12-24（Claude Code）— 描画の GPU 化 段階 0・1: 動画の空待ちと調整レイヤーの filter
+
+- **背景**: ユーザー依頼「MV リポジトリと同じくらい軽くする」。実作品の書き出しを分解すると、調整レイヤーの CPU 往復と動画の待ちが重かった（mini-purini `main 1`: 737ms/フレーム中 約 466ms と 216ms・SwiftShader）。
+- **段階 0**: [videoElementSync.ts](src/runtime/videoElementSync.ts)。目的フレームの提示が `seeked` より先に来るため、seeked 後の rVFC 登録では取り逃して毎回 300ms 待っていた。seek 直前に登録して記録する。H.264 に変換した comp33 で 652 → 361ms/フレーム（中央値）、PNG 12 枚のハッシュは全て一致。素材の fps が comp より低く、目的フレームが 1 comp フレーム以上前に始まる場合は従来の待ちのまま。
+- **段階 1**: [gpuFilters.ts](src/runtime/compositor/gpuFilters.ts)。`blur` / `chromaSplit` / `gradientMap` / `mosaicLite` の調整を WebGL2 pass にした（spec §27.4.1）。§5 型 / INV / project.json 不変。
+- **画素差**: `bench-gpu-filter-parity.mjs` で内側の最大 6（blur 1.5）、他は 2 以下。mini-purini `main 1` の実書き出しは最大 79 だが画素成分の 0.026% だけ（chromaSplit の画面端の列）。
+- **速度は実 GPU で未計測**: SwiftShader では広い blur が CPU 経路より遅い（pj17 `Comp 8` で約 150 → 1200ms 以上/フレーム）。そのため CPU で GL を動かす環境では自動で従来経路を使う。
+- **Next steps**: GTX 980 Ti で `__mafterGpuFilters` の false / 既定を比べる（続行の目安は 1.5 倍以上）。その後、設計の段階 2（GpuSceneRenderer）へ。INV-7 の一時的な例外と、文字の縁の差の許容はユーザー確認が必要。
+
+### 2026-12-24（Claude Code）— カメラを足すと 3D 押し出し text が半分に縮むバグの修正（PR #82）
+
+- **症状**: カメラを追加しただけで `geomEnabled` text が縦横ちょうど半分になり、画面中央へ寄る。2D 層・CSS の 3D 層・カメラ無しは正常。
+- **真因**: [geom3dDomApply.ts](src/runtime/geom3d/geom3dDomApply.ts) `perspectivePixelMvp` の除数。視点は `cameraPre` 適用後の `Q.z=P` にあるので `d = P - Q.z` で割るべきところを `d + P` で割っていた。既定カメラで 1/2 になるほか、寄り・引きの遠近も弱かった。
+- **修正**: `w = d`。深度は far 無しの `1 - 2·near/d`（near = P/100）。spec §5.5f に中立性を追記。§5 型 / INV / project.json 不変。
+- **検証**: 新規 `test/geom3d/perspectiveProjection.test.ts`（旧式では 5/6 が FAIL）。実 Chromium で既定・寄り・引き・斜め+回転・ネスト（寄り）の外接矩形が CSS 3D 層と一致、寄りの webm も一致。`verify-geom3d-mvp.mjs` に等倍ゲートを追加し、隅ではなく中央付近に置くよう変更。`npm test` 1503 passed（4 Errors は既存の indexedDB 系）。カメラ付きの HTML bundle の大きさと実 GPU は未確認。
+- **既存作品への影響**: 縮んだ状態に合わせて文字を大きくしていた作品は約 2 倍に見えるので、サイズの再調整が必要（ユーザー承認済み）。
+- **Next steps（同日の評価で見つけた未修正分）**: 3D text 16 個以上で context が溢れたレイヤが左上へ飛ぶ / Hyper Glow が暗い色で黒くにじむ / Noise Grain の既定 size=1 が無効果 / depth=0 で背面が勝って暗い / Optics Compensation が静止中も毎フレーム変位マップを再計算。
 
 ### 2026-12-24（Claude Code）— MV 方式の取り込み 3: WebGPU の毎フレームの完了待ちをなくす
 

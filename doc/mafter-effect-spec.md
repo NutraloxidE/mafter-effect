@@ -397,6 +397,8 @@ interface Geom3DTextProps {
   内積して lambert 陰影を計算する＝回転させると陰影が正しく面を横断する（真の per-object 3D 回転応答）。
   **中立性**: camera 無し・回転無し・`depth=0` のとき既存 2D 描画とスクリーン位置/サイズが一致する（実機 verify 済み、水平方向は厳密一致・
   垂直方向は 2D の CSS line-box と GL の ink-bbox の測定手法差ぶんの許容あり）。
+  カメラ有りでも `z=0` の面は CSS の 3D 層と同じ位置・大きさに投影される（視点からの距離 `d` で割る `screen = center + (Q-center)·P/d`）。
+  既定カメラ（`addCamera` 直後）は等倍なので、追加しただけで大きさが変わってはならない（2026-12-24 修正: 除数が `d+P` で半分に縮んでいた）。
   **描画方式**: per-object canvas（3D レイヤーごとに 1 canvas）。canvas は **comp 全域**を `devicePixelRatio` 解像度で覆い、
   親 div（`entry.div`）の CSS `matrix3d` 傾けは打ち消す（投影は GL の `mvp` が一手に担う。§ AABB 最適化は次フェーズ）。
   レイヤー間の合成は既存 z-order（DOM）、オブジェクト内の自己遮蔽は GL depth buffer が担う。
@@ -930,7 +932,7 @@ interface ExportConfig {
 
 - `video` は `asset(video)` を参照し、表示フレームのソース時刻 = `(frame - host.inPoint)/fps + trimStart/fps`。
 - **asset メタ**: 動画 import 時に 1 回 probe して `asset.meta`（`width`/`height`/`duration`/`mime`）に記録する（image / audio と同型の任意 meta フィールド。§5 スキーマ非変更）。`duration` はタイムラインのソース尺マッピング（§21.3）とレイヤー追加時の既定 `outPoint` に使う。
-- 描画は `<video>` を対象時刻に **seek** して DomRenderer の対象 div に合成。ブラウザの seek はフレーム精度が不安定なので **`requestVideoFrameCallback` で実フレーム到達を待ち、許容誤差を明記**（browser export は best-effort）。
+- 描画は `<video>` を対象時刻に **seek** して DomRenderer の対象 div に合成。ブラウザの seek はフレーム精度が不安定なので **`requestVideoFrameCallback` で実フレーム到達を待ち、許容誤差を明記**（browser export は best-effort）。目的フレームの提示は `seeked` より先に来ることが多いため、export は seek の**直前**に callback を登録し、提示済みなら追加で待たない。直前フレームの遅れた提示は `mediaTime` で除外する。
 - **canonical な完全一致は headless 経路（§16, M3.5）で担保**。INV-2 は「ソース時刻のマッピング＝決定論」を満たし、実デコードフレームの差はラスタ忠実度の範囲とする。
 - **video 内蔵音声（best-effort・基本再生）**: 音声トラック付き video の内蔵音声を鳴らす。`video` は `gain: AnimatedProp<number>`（0..1, 既定 1, keyframe 可）を持つ（§5.5）。`audio` と同じ `sampleGain(gainProp, frame)` を全経路で共有する（INV-2）。
   - **preview / HTML bundle player**: 再生中（`previewVideoPlayback`）のみ `<video>` をアンミュートし、ネイティブ A/V 同期に委ねる。スクラブ・停止・warm-up・export フレームステップは `muted=true`（決定論・オートプレイ制約の両立）。音量は `resolve()` 済みの `props["gain"]` を `video.volume = clamp(gain,0,1)` に毎フレーム反映する。`resolve()` は video の `gain` に §11.5.2 の自動フェード（declick）エンベロープを乗算済みで返すため、要素ベースの音量制御でもカット端のポップが軽減される（best-effort・サブフレーム精度は要素の `volume` 粒度に依存）。
@@ -2986,6 +2988,12 @@ HTML（live）再生でディストーション 3 種（`wave` / `ripple` / `tur
   - **画素の基準**: 四角形の内側と、回転していない縁は Canvas2D に合わせる。回転していない画像の縁は、Canvas2D が CPU で描く環境では整数 px に丸め、GPU で描く環境では丸めない（起動後に 1 回実測して選ぶ）。GPU で描く Canvas2D は縁の濃さが 8 段階なので、小数 px の縁は回転していなくても連続値とずれる。回転した縁の濃さは Canvas2D 自身が CPU 描画と GPU 描画で最大 64/255 違うため完全一致を求めず（ユーザー決定 2026-12-24）、`bench-gpu-quads.mjs` で内側と縁を分けて検査する。
   - **切り分け**: `globalThis.__mafterGpuQuads = false` で全て従来経路、`"unrotated"` で回転したレイヤだけ従来経路に戻る（非直列化）。描いた数は `globalThis.__mafterGpuQuadLayers`。
   - **実機計測**: `/?bench=gpu` で開くと編集画面の代わりにベンチ（[`gpuBench.ts`](../src/bench/gpuBench.ts)）が動き、今までの描き方との画素差・合成時間・webm / mp4 書き出し時間を JSON でコピーできる。素材は `MemoryFs` 上に作り、保存済みプロジェクトは読み書きしない。引数は `layers` / `frames` / `runs` / `formats`。
+- **調整レイヤーの CSS/SVG filter を GPU で掛ける（WebGL2・2026-12-24）**: GPU 合成対象フレームで、`blur` / `chromaSplit` / `gradientMap` / `mosaicLite` を accumulator への shader pass として実行する（[`gpuFilters.ts`](../src/runtime/compositor/gpuFilters.ts)）。背面の PNG 化・SVG 画像の復号・読み戻しをしない。
+  - **適用順と領域**: CPU 経路と同じ pre → raster → post の順。画面外は透明として扱う（blur の画面端が暗くなる従来の export の画を変えない）。
+  - **対象外（フレーム全体を従来の Canvas2D 経路で描く）**: 上記以外の filter effect が 1 つでもある、`mosaicLite` の block が 64 超、CPU で GL を実行する環境（SwiftShader 等。広い blur が Chrome の filter より遅い）。ネスト comp 内の調整・PNG 連番・透過書き出し・preview・bundle player も従来どおり。WebGPU backend は pass を持たず、対象フレームは WebGL2 で描く。
+  - **何も掛からない調整**（全 effect が無効、または blur の値が 0 など）は素通しとして GPU 合成に残す。
+  - **画素の基準**: CPU 経路と画面の内側で maxAbs 8 / mean 0.75 以内（`bench-gpu-filter-parity.mjs`）。`chromaSplit` のずれ量が整数でないとき、画面端の列だけはこれを超える差が残る。
+  - **切り分け**: `globalThis.__mafterGpuFilters = false` で常に従来経路、`true` で環境によらず GPU（非直列化）。実行した effect 数は `globalThis.__mafterGpuFilterPasses`。
 - **WebGPU compositor（#78 Phase 2・実験・既定 OFF・2026-12-13）**: GPU 合成対象フレーム（WebGL2 compositor と同じ eligibility）で、実行時フラグ `globalThis.__mafterWebGpuCompositor = true` のときだけ [`WebGpuCompositor.ts`](../src/runtime/compositor/WebGpuCompositor.ts) を WebGL2 より先に試す。**既定は WebGL2 のまま**（実 GPU 計測で WebGPU が全 fixture で遅かったため・既定化は parity と速度の実機確認後に判断）。backend 選択は `project.json` に保存しない。
   - **合成式**: WebGL2 blend shader の WGSL 移植（straight source・premultiplied accumulator・15 blend mode と mosaic）。normal は固定機能の premultiplied source-over（連続する normal は 1 render pass にまとめる）、それ以外は blend shader で流す。parity の基準は Canvas2D（CPU）で許容差は WebGL2 と同じ（maxAbs 3 / mean 0.5）。
   - **非分離 blend の ClipColor**: 分母（`l - n` / `x - l`）が 0 のときは補正しない（灰色 `l` のまま）。全チャネル同値の backdrop で `lum(c)` が丸めで範囲外に出ると 0/0=NaN になり、source alpha=0 の画素でも backdrop を黒く潰していた（WebGL2 と WGSL の両方に同じ guard。2026-12-13 実測・回帰 fixture `greyNonSep`）。
