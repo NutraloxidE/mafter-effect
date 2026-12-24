@@ -24,6 +24,8 @@ import { collectFadeClips, computeFadeSuppression, fadeSec, isAutoFadeEnabled, s
 import { resolveFootageAudioPath } from "./footagePlayback";
 import { resolveExportVideoEncode } from "./exportVideoEncode";
 import { waitForEncoderQueueAtMost } from "./encoderBackpressure";
+import { releaseWebGl2RetainedSources } from "./compositor/WebGL2Compositor";
+import { releaseWebGpuRetainedSources } from "./compositor/WebGpuCompositor";
 import { isGpuDirectSurfaceEnabled } from "./compositor/gpuCompositorFlag";
 import { isStaticLayerCaptureCacheEnabled } from "./staticLayerCaptureCache";
 import { isDirectVideoCaptureEnabled } from "./directVideoCapture";
@@ -323,6 +325,8 @@ export async function exportComposition(
       }
     }
   } finally {
+    releaseWebGl2RetainedSources();
+    releaseWebGpuRetainedSources();
     // A caller-owned session outlives this call; only tear down a world we built ourselves.
     if (!options?.session) session.dispose();
     for (const r of extraRenderers) {

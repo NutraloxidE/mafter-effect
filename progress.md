@@ -1,6 +1,17 @@
 
 # Progress
 
+### 2026-12-24（Claude Code）— MV 方式の取り込み 1: レイヤ texture の保持と normal の 1 pass 化
+
+- **背景**: ユーザー依頼「MV リポジトリ（mv-kawaii-future-bassmusic）の WebGPU のやり方を参考にさらに最適化」。MV は素材を最初に 1 回だけ転送し、毎フレームは uniform だけを送る。こちらは変化のないレイヤも毎フレーム全画面 canvas で再転送していた（WebGL2 / WebGPU とも）。
+- **実装**: [retainedSourceCache.ts](src/runtime/compositor/retainedSourceCache.ts)（同じ canvas が 2 回目に届いたら texture を保持・256MB 上限・使われなくなったら解放・書き出し終了時に全解放）を両 backend に配線。normal レイヤは固定機能 source-over で現在の accumulator に直接重ね、WebGPU では連続する normal を 1 render pass にまとめた。spec §27.4.1 に追記。§5 / INV / project.json 不変。PR #79 マージ後の main と `claude/78-phase2-webgpu` を土台にした。
+- **計測（SwiftShader・1280x720・`bench-retained-sources.mjs`・保持 off → on の中央値）**: WebGL2 は normal 75.8 → 53.1ms、33 層 blend 混在 380.7 → 292.4ms。WebGPU は 281.8 → 77.1ms、1686.3 → 741.1ms。on / off の画素差は全フレーム 0、CPU 合成との差は maxAbs ≤2。webm 書き出しは転送 396 → 76 回で、復号した全 12 フレームが on / off で同一。**実 GPU では未計測。**
+- **無回帰**: compositor / blend / mosaic / webgpu parity、export-adjustment、fast-export、bundle-export、blend-mode、direct VideoFrame すべて PASS。`npm test` 1497 passed（4 Errors は既存の indexedDB 系）。
+- **Next steps**:
+  - 画像・単色・動画を元サイズの texture で持ち、変形を GPU で行う。単体試作（1080p・画像 8 枚）では Canvas2D と maxAbs 28（画素の 0.24%）で、許容差 3 を超える。差の原因を特定してから入れる。閾値は緩めない。
+  - 文字 / HTML は整数 px 移動以外では描き直しを続ける（画像化して動かすと maxAbs 94〜145）。
+  - WebGPU の `popErrorScope` 待ちを毎フレームしない案は、実 GPU の settle 内訳を見てから判断する。
+
 ### 2026-12-13（Claude Code）— #78 Phase 2: WebGPU compositor の切り分け（readback 出力・NaN 修正・batch submit）
 
 - **前提（ユーザー実 GPU 計測・Issue #78 コメント）**: Intel Iris Xe / Chrome 158 headed で videoFrameVsCopy は全 0。WebGPU は blend15 で maxAbs 251〜253、direct は normal3d / transparent で 43〜48、速度は全 fixture で WebGL2 より遅い。方針: **WebGL2 既定を維持**・buffer readback を実装して既存出力と比較・readback で差が消えると仮定せずまず切り分ける・閾値は緩めない。

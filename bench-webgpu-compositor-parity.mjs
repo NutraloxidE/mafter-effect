@@ -26,7 +26,8 @@
 //
 // 使い方: `npm run dev` 起動後 `node bench-webgpu-compositor-parity.mjs`
 //   WebGPU が無効な環境（headless の既定など）では WEBGPU_ARGS=1 で SwiftShader の WebGPU を有効化する。
-//   BENCH_HEADED=1 で画面ありの Chrome。BENCH_MODES=cpu,webgpu-readback のように方式を絞れる。
+//   BENCH_HEADED=1 で画面ありの Chrome。BENCH_MODES=cpu,webgpu-readback のように方式を、
+//   BENCH_FIXTURES=blend15,mosaic のように fixture を絞れる。
 // 出力: bench-webgpu-compositor-parity.json
 
 import { chromium } from "playwright";
@@ -290,7 +291,9 @@ const OPAQUE = { normal3d: true, blend15: true, mosaic: true, transparent: false
 
 const report = { when: new Date().toISOString(), headed: HEADED, env, frames: FRAMES, tolerance: { MAX_ABS, MAX_MEAN }, fixtures: {} };
 let fail = 0;
+const ONLY = process.env.BENCH_FIXTURES?.split(",");
 for (const [name, compId] of Object.entries(fixtures)) {
+  if (ONLY && !ONLY.includes(name)) continue;
   const res = {};
   for (const m of MODES) res[m] = await run(m, compId, OPAQUE[name]);
   const entry = { modes: {} };

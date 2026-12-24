@@ -33,6 +33,7 @@ import type { ExportChain } from "../exportComposite";
 import type { NativeElementSource } from "../nativeElementCapture";
 import type { RasterCompositor } from "./RasterCompositor";
 import { blendModeToGpuId } from "./WebGL2Compositor";
+import { RetainedSourceCache, recordSourceUse } from "./retainedSourceCache";
 
 const FULLSCREEN_VS = /* wgsl */ `
 @vertex
@@ -177,6 +178,17 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 }
 `;
 
+// normal: straight source を premultiplied にし、固定機能の source-over で accumulator へ重ねる。
+const NORMAL_WGSL = /* wgsl */ `
+${FULLSCREEN_VS}
+@group(0) @binding(0) var srcTex: texture_2d<f32>;
+@fragment
+fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let s = textureLoad(srcTex, vec2i(pos.xy), 0);
+  return vec4f(s.rgb * s.a, s.a);
+}
+`;
+
 const PRESENT_WGSL = /* wgsl */ `
 ${FULLSCREEN_VS}
 @group(0) @binding(0) var accum: texture_2d<f32>;
@@ -198,6 +210,7 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 `;
 
 const TEX_FORMAT: GPUTextureFormat = "rgba8unorm";
+const SOURCE_OVER: GPUBlendComponent = { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" };
 /** 1 回の submit にまとめるレイヤ数の上限（= source texture / uniform の pool サイズ）。 */
 const POOL_SIZE = 8;
 
@@ -211,6 +224,8 @@ interface FrameTargets {
   src: GPUTexture[];
   /** blend bind group: [pool index][読む accumulator index]。 */
   blendBind: [GPUBindGroup, GPUBindGroup][];
+  /** normal 用 bind group（source だけを読む）: [pool index]。 */
+  normalBind: GPUBindGroup[];
   presentBind: [GPUBindGroup, GPUBindGroup];
   /** readback 用（readback mode のみ）。 */
   straight: GPUTexture | null;
@@ -225,12 +240,24 @@ interface MosaicTemp {
   tex: GPUTexture;
 }
 
+/** フレーム間で保持するレイヤ texture。uniform を自前で持つので pool の枠を使わない。 */
+interface RetainedSource {
+  tex: GPUTexture;
+  params: GPUBuffer;
+  normalBind: GPUBindGroup;
+  /** 非 normal blend 用（accumulator を参照するので target を作り直したら作り直す）。 */
+  blendBind: [GPUBindGroup, GPUBindGroup] | null;
+  blendTargets: FrameTargets | null;
+}
+
 interface GpuState {
   device: GPUDevice;
   output: WebGpuOutputMode;
   canvas: HTMLCanvasElement | null;
   context: GPUCanvasContext | null;
   blendPipeline: GPURenderPipeline;
+  normalPipeline: GPURenderPipeline;
+  retained: RetainedSourceCache<RetainedSource>;
   mosaicDownPipeline: GPURenderPipeline;
   mosaicUpPipeline: GPURenderPipeline;
   presentPipeline: GPURenderPipeline;
@@ -341,19 +368,23 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
     context.configure({ device, format: TEX_FORMAT, alphaMode: "premultiplied", usage: GPUTextureUsage.RENDER_ATTACHMENT });
   }
 
-  const pipeline = (code: string, label: string) => {
+  const pipeline = (code: string, label: string, sourceOver = false) => {
     const module = device.createShaderModule({ code, label });
     return device.createRenderPipelineAsync({
       label,
       layout: "auto",
       vertex: { module, entryPoint: "vs" },
-      fragment: { module, entryPoint: "fs", targets: [{ format: TEX_FORMAT }] },
+      fragment: { module, entryPoint: "fs", targets: [{
+        format: TEX_FORMAT,
+        ...(sourceOver ? { blend: { color: SOURCE_OVER, alpha: SOURCE_OVER } } : {}),
+      }] },
       primitive: { topology: "triangle-list" },
     });
   };
   device.pushErrorScope("validation");
-  const [blendPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline] = await Promise.all([
+  const [blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline] = await Promise.all([
     pipeline(BLEND_WGSL, "mafter-blend"),
+    pipeline(NORMAL_WGSL, "mafter-normal", true),
     pipeline(MOSAIC_DOWN_WGSL, "mafter-mosaic-down"),
     pipeline(MOSAIC_UP_WGSL, "mafter-mosaic-up"),
     pipeline(PRESENT_WGSL, "mafter-present"),
@@ -370,7 +401,8 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
 
   const s: GpuState = {
     device, output, canvas, context,
-    blendPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline,
+    blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline,
+    retained: new RetainedSourceCache<RetainedSource>((r) => { r.tex.destroy(); r.params.destroy(); }),
     params,
     targets: null, mosaicTemp: null,
     broken: false, lastError: null,
@@ -467,6 +499,7 @@ function destroyTargets(t: FrameTargets): void {
 function disposeState(): void {
   if (!state) return;
   try {
+    state.retained.clear();
     if (state.targets) destroyTargets(state.targets);
     state.mosaicTemp?.tex.destroy();
     state.context?.unconfigure();
@@ -474,6 +507,11 @@ function disposeState(): void {
   } catch { /* best-effort */ }
   state = null;
   stats.output = null;
+}
+
+/** 書き出し終了時に、保持しているレイヤ texture を解放する（device と pipeline は残す）。 */
+export function releaseWebGpuRetainedSources(): void {
+  if (!inUse) state?.retained.clear();
 }
 
 /** テスト / 計測用: 共有 device を捨てる（出力方式の再 probe にも使う）。 */
@@ -517,6 +555,10 @@ function ensureTargets(s: GpuState, w: number, h: number): FrameTargets {
   const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
   s.targets = {
     w, h, accum, src, blendBind,
+    normalBind: src.map((srcTex) => device.createBindGroup({
+      layout: s.normalPipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: srcTex.createView() }],
+    })),
     presentBind: singleBind(s.presentPipeline),
     straight: readback ? makeTexture(device, w, h, "mafter-straight", GPUTextureUsage.COPY_SRC) : null,
     unpremultBind: readback ? singleBind(s.unpremultPipeline) : null,
@@ -557,7 +599,8 @@ export function canUseWebGpuCompositor(): boolean {
 
 /**
  * WebGPU 合成 backend。construct → drawLayer / drawElementLayer / applyAdjustment → `await settle()` →
- * `finish()` の 1 パス。normal も blend shader（mode=0）で流す（GL 版のような 2 経路の使い分けは無い）。
+ * `finish()` の 1 パス。normal は開いたままの render pass に固定機能の source-over で重ね（連続する normal は
+ * 1 pass）、背面を読む blend / mosaic の前で pass を閉じる。
  */
 export class WebGpuCompositor implements RasterCompositor {
   private readonly s: GpuState;
@@ -568,6 +611,8 @@ export class WebGpuCompositor implements RasterCompositor {
   private done = false;
   private settled = false;
   private encoder: GPUCommandEncoder;
+  /** 現在の accumulator へ normal を重ねている途中の pass。 */
+  private normalPass: GPURenderPassEncoder | null = null;
   /** 現在の encoder で使った pool スロット数（source texture / uniform）。 */
   private slot = 0;
   private readbackCanvas: HTMLCanvasElement | null = null;
@@ -582,6 +627,7 @@ export class WebGpuCompositor implements RasterCompositor {
     const { device } = this.s;
     device.pushErrorScope("out-of-memory");
     device.pushErrorScope("validation");
+    this.s.retained.beginFrame();
     this.t = ensureTargets(this.s, nw, nh);
     const [r, g, b, a] = parseBg(bg);
     this.encoder = device.createCommandEncoder();
@@ -602,7 +648,13 @@ export class WebGpuCompositor implements RasterCompositor {
     return this.slot++;
   }
 
+  private endNormalPass(): void {
+    this.normalPass?.end();
+    this.normalPass = null;
+  }
+
   private submit(): void {
+    this.endNormalPass();
     this.s.device.queue.submit([this.encoder.finish()]);
     stats.submits += 1;
     this.encoder = this.s.device.createCommandEncoder();
@@ -612,18 +664,58 @@ export class WebGpuCompositor implements RasterCompositor {
   drawLayer(sub: HTMLCanvasElement, blendMode: BlendMode): void {
     if (sub.width === 0 || sub.height === 0) return;
     this.assertOpen();
+    const kept = this.s.retained.acquire(sub, "straight", this.nw * this.nh * 4, () => this.createRetained(sub));
+    if (kept) {
+      this.blend(kept.normalBind, kept.params, () => this.retainedBlendBind(kept), blendMode);
+      return;
+    }
     const i = this.takeSlot();
+    this.upload(sub, this.t.src[i]!);
+    recordSourceUse("uploads");
+    this.blendSlot(i, blendMode);
+  }
+
+  private createRetained(sub: HTMLCanvasElement): RetainedSource {
+    const { device } = this.s;
+    const tex = makeTexture(device, this.nw, this.nh, "mafter-retained-src");
+    this.upload(sub, tex);
+    return {
+      tex,
+      params: device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+      normalBind: device.createBindGroup({
+        layout: this.s.normalPipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: tex.createView() }],
+      }),
+      blendBind: null,
+      blendTargets: null,
+    };
+  }
+
+  private retainedBlendBind(r: RetainedSource): [GPUBindGroup, GPUBindGroup] {
+    if (r.blendBind && r.blendTargets === this.t) return r.blendBind;
+    r.blendBind = [0, 1].map((a) => this.s.device.createBindGroup({
+      layout: this.s.blendPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: this.t.accum[a]!.createView() },
+        { binding: 1, resource: r.tex.createView() },
+        { binding: 2, resource: { buffer: r.params } },
+      ],
+    })) as [GPUBindGroup, GPUBindGroup];
+    r.blendTargets = this.t;
+    return r.blendBind;
+  }
+
+  private upload(sub: HTMLCanvasElement, texture: GPUTexture): void {
     const t0 = performance.now();
     // straight-alpha で upload（GL 版 blend パスの UNPACK_PREMULTIPLY_ALPHA=false と同じ）。capture canvas は
     // 常に nw×nh（compositeExportFrame の契約）なので source texture 全面が上書きされる。
     this.s.device.queue.copyExternalImageToTexture(
       { source: sub },
-      { texture: this.t.src[i]!, premultipliedAlpha: false },
+      { texture, premultipliedAlpha: false },
       [Math.min(sub.width, this.nw), Math.min(sub.height, this.nh)],
     );
     stats.canvasUploads += 1;
     stats.uploadMs += performance.now() - t0;
-    this.blendSlot(i, blendMode);
   }
 
   /**
@@ -657,9 +749,30 @@ export class WebGpuCompositor implements RasterCompositor {
   }
 
   private blendSlot(i: number, blendMode: BlendMode): void {
-    this.s.device.queue.writeBuffer(this.s.params[i]!, 0, new Int32Array([blendModeToGpuId(blendMode), 0, 0, 0]));
+    this.blend(this.t.normalBind[i]!, this.s.params[i]!, () => this.t.blendBind[i]!, blendMode);
+  }
+
+  private blend(
+    normalBind: GPUBindGroup,
+    params: GPUBuffer,
+    blendBind: () => [GPUBindGroup, GPUBindGroup],
+    blendMode: BlendMode,
+  ): void {
+    if (blendMode === "normal") {
+      if (!this.normalPass) {
+        this.normalPass = this.encoder.beginRenderPass({
+          colorAttachments: [{ view: this.t.accum[this.readIdx]!.createView(), loadOp: "load", storeOp: "store" }],
+        });
+        this.normalPass.setPipeline(this.s.normalPipeline);
+      }
+      this.normalPass.setBindGroup(0, normalBind);
+      this.normalPass.draw(3);
+      return;
+    }
+    this.endNormalPass();
+    this.s.device.queue.writeBuffer(params, 0, new Int32Array([blendModeToGpuId(blendMode), 0, 0, 0]));
     const writeIdx = 1 - this.readIdx;
-    pass(this.encoder, this.t.accum[writeIdx]!.createView(), this.s.blendPipeline, this.t.blendBind[i]![this.readIdx]!);
+    pass(this.encoder, this.t.accum[writeIdx]!.createView(), this.s.blendPipeline, blendBind()[this.readIdx]!);
     this.readIdx = writeIdx;
   }
 
@@ -678,6 +791,7 @@ export class WebGpuCompositor implements RasterCompositor {
 
   private applyMosaic(blockSize: number): void {
     if (blockSize <= 1) return; // CPU blockAverage と同じく no-op。
+    this.endNormalPass();
     const { device } = this.s;
     const bw = Math.ceil(this.nw / blockSize);
     const bh = Math.ceil(this.nh / blockSize);
@@ -729,6 +843,7 @@ export class WebGpuCompositor implements RasterCompositor {
   private async settleInner(): Promise<void> {
     const { device } = this.s;
     const readback = this.s.output === "readback";
+    this.endNormalPass();
     if (readback) {
       const t = this.t;
       pass(this.encoder, t.straight!.createView(), this.s.unpremultPipeline, t.unpremultBind![this.readIdx]!);
