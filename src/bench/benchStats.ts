@@ -13,6 +13,10 @@ export function median(values: number[]): number {
   return s[s.length >> 1] ?? NaN;
 }
 
+export function isUnstable(runs: number[]): boolean {
+  return Math.max(...runs) > Math.min(...runs) * 1.5;
+}
+
 export function diffPixels(
   base: Pick<ImageData, "data">[],
   other: Pick<ImageData, "data">[],

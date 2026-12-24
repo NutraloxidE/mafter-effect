@@ -22,7 +22,7 @@ import { exportComposition } from "../runtime/exporter";
 import { compositeExportFrame } from "../runtime/exportComposite";
 import { resolve } from "../runtime/resolve";
 import { readBenchParams } from "./benchParams";
-import { diffPixels, median, type PixelDiff } from "./benchStats";
+import { diffPixels, isUnstable, median, type PixelDiff } from "./benchStats";
 
 interface Mode {
   id: string;
@@ -329,13 +329,14 @@ export async function runGpuBench(root: HTMLElement, search: string): Promise<vo
 
     // 2. 合成だけの 1 フレーム時間。GPU のクロック変動が片方に偏らないよう交互に測る。
     const frames = Array.from({ length: params.frames }, (_, i) => i % 30);
-    const comp: Record<string, { ms: number; quads: number; gpuFrames: number; failures: Record<string, number> }> = {};
+    const comp: Record<string, { ms: number; quads: number; gpuFrames: number; failures: Record<string, number>; all: number[] }> = {};
     const samples: Record<string, number[]> = {};
     for (let k = 0; k < params.runs; k++) for (const m of usable(COMPOSITE_MODES)) {
       status.textContent = `2/3 合成の速さを計測中… ${k + 1}/${params.runs}（${m.label}）`;
       const r = await runFrames(project, fs, speed.comp, m, frames, false);
       (samples[m.id] ??= []).push(...r.ms);
-      comp[m.id] = { ms: +median(samples[m.id]!).toFixed(2), quads: r.quads, gpuFrames: r.gpuFrames, failures: r.failures };
+      comp[m.id] = { ms: +median(samples[m.id]!).toFixed(2), quads: r.quads, gpuFrames: r.gpuFrames, failures: r.failures,
+        all: [...(comp[m.id]?.all ?? []), +median(r.ms).toFixed(2)] };
     }
     report.composite_ms_per_frame = comp;
 
@@ -355,6 +356,9 @@ export async function runGpuBench(root: HTMLElement, search: string): Promise<vo
     }
     report.export = exports;
     report.tabWasHidden = hidden;
+    // 同じ方式の測定が回ごとに 1.5 倍以上違うなら、他の処理の負荷などで揺れていて比べられない。
+    const unstable = [comp, ...Object.values(exports)].some((g) => Object.values(g).some((r) => isUnstable(r.all)));
+    report.unstable = unstable;
 
     const ratio = (base: number, v: number) => `${(base / v).toFixed(2)}倍`;
     const speedRows = usable(COMPOSITE_MODES).map((m) =>
@@ -370,7 +374,8 @@ export async function runGpuBench(root: HTMLElement, search: string): Promise<vo
         const d = diffs[s.name]![m.id]!;
         return `縁 ${d.edge} / 内側 ${d.inner}`;
       })])), ...previews);
-    status.textContent = hidden ? "完了（途中でタブが隠れたので、速さは不正確かもしれません）" : "完了。下のボタンで結果をコピーして貼ってください。";
+    status.textContent = hidden ? "完了（途中でタブが隠れたので、速さは不正確かもしれません）"
+      : unstable ? "完了（測るたびに速さが大きく変わりました。ほかの重い処理を止めて、もう一度開くと正確になります）" : "完了。下のボタンで結果をコピーして貼ってください。";
     report.ok = true;
   } catch (e) {
     report.ok = false;
