@@ -16,6 +16,8 @@
 //   - adapter / device / pipeline 生成は `ensureWebGpuCompositor()`（async）で 1 回だけ。合成は同期 API。
 //   - 検証エラーは `settle()`（async）で popErrorScope して確認してから `finish()` で提示する。
 //     合成結果は持続する accumulator texture にあるので、settle を await しても失われない。
+//   - 映像書き出し（`runWithDeferredWebGpu`）の canvas 出力だけは確認を後回しにして先行し、エラーが
+//     あれば書き出し全体をやり直す。
 //   - 出力方式は 2 つ（初期化時の実機 probe で選ぶ・`__mafterWebGpuOutput` で強制可）:
 //     * "canvas": accumulator を WebGPU canvas に提示。current texture は次の rendering update で失効
 //       しうる（WebGL の preserveDrawingBuffer 相当は無い）ので、`finish()` は提示と 2D canvas への複製
@@ -34,6 +36,7 @@ import type { NativeElementSource } from "../nativeElementCapture";
 import type { RasterCompositor } from "./RasterCompositor";
 import { blendModeToGpuId } from "./WebGL2Compositor";
 import { RetainedSourceCache, recordSourceUse } from "./retainedSourceCache";
+import { GPU_QUAD_UNIFORM_FLOATS, QUAD_WGSL, recordGpuQuadDraw, type GpuQuad } from "./gpuQuad";
 
 const FULLSCREEN_VS = /* wgsl */ `
 @vertex
@@ -213,6 +216,8 @@ const TEX_FORMAT: GPUTextureFormat = "rgba8unorm";
 const SOURCE_OVER: GPUBlendComponent = { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" };
 /** 1 回の submit にまとめるレイヤ数の上限（= source texture / uniform の pool サイズ）。 */
 const POOL_SIZE = 8;
+/** 1 回の submit で描ける quad 数（uniform buffer の枠）。 */
+const QUAD_POOL_SIZE = 256;
 
 export type WebGpuOutputMode = "canvas" | "readback";
 
@@ -250,6 +255,19 @@ interface RetainedSource {
   blendTargets: FrameTargets | null;
 }
 
+interface RetainedImage {
+  tex: GPUTexture;
+  bind: GPUBindGroup;
+}
+
+interface QuadPass {
+  pipeline: GPURenderPipeline;
+  layout: GPUBindGroupLayout;
+  uniforms: GPUBuffer;
+  stride: number;
+  whiteBind: GPUBindGroup;
+}
+
 interface GpuState {
   device: GPUDevice;
   output: WebGpuOutputMode;
@@ -258,6 +276,8 @@ interface GpuState {
   blendPipeline: GPURenderPipeline;
   normalPipeline: GPURenderPipeline;
   retained: RetainedSourceCache<RetainedSource>;
+  images: RetainedSourceCache<RetainedImage>;
+  quad: QuadPass;
   mosaicDownPipeline: GPURenderPipeline;
   mosaicUpPipeline: GPURenderPipeline;
   presentPipeline: GPURenderPipeline;
@@ -304,6 +324,8 @@ export interface WebGpuCompositorStats {
   canvasUploads: number;
   submits: number;
   readbackFrames: number;
+  /** 完了を待たずに次へ進んだフレーム数。 */
+  deferredFrames: number;
   /** 現在の出力方式（未初期化なら null）。 */
   output: WebGpuOutputMode | null;
   /** canvas 出力 probe が失敗して readback を選んだ回数。 */
@@ -317,7 +339,7 @@ export interface WebGpuCompositorStats {
 }
 
 const stats: WebGpuCompositorStats = {
-  frames: 0, directSurfaceFrames: 0, elementUploads: 0, canvasUploads: 0, submits: 0, readbackFrames: 0,
+  frames: 0, directSurfaceFrames: 0, elementUploads: 0, canvasUploads: 0, submits: 0, readbackFrames: 0, deferredFrames: 0,
   output: null, canvasProbeFailures: 0, uploadMs: 0, settleMs: 0, readbackMs: 0, finishMs: 0, failures: {},
 };
 
@@ -342,12 +364,57 @@ export function resetWebGpuCompositorStats(): void {
   stats.canvasUploads = 0;
   stats.submits = 0;
   stats.readbackFrames = 0;
+  stats.deferredFrames = 0;
   stats.uploadMs = 0;
   stats.settleMs = 0;
   stats.readbackMs = 0;
   stats.finishMs = 0;
   stats.failures = {};
   publishStats();
+}
+
+async function createQuadPass(device: GPUDevice): Promise<QuadPass> {
+  const module = device.createShaderModule({ code: QUAD_WGSL, label: "mafter-quad" });
+  const size = GPU_QUAD_UNIFORM_FLOATS * 4;
+  const align = device.limits.minUniformBufferOffsetAlignment;
+  const stride = Math.ceil(size / align) * align;
+  const layout = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
+      {
+        binding: 1,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: size },
+      },
+    ],
+  });
+  const pipeline = await device.createRenderPipelineAsync({
+    label: "mafter-quad",
+    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+    vertex: { module, entryPoint: "vs" },
+    fragment: {
+      module, entryPoint: "fs",
+      targets: [{ format: TEX_FORMAT, blend: { color: SOURCE_OVER, alpha: SOURCE_OVER } }],
+    },
+    primitive: { topology: "triangle-strip" },
+  });
+  const uniforms = device.createBuffer({
+    size: stride * QUAD_POOL_SIZE,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const white = makeTexture(device, 1, 1, "mafter-white");
+  device.queue.writeTexture({ texture: white }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1]);
+  return { pipeline, layout, uniforms, stride, whiteBind: quadBind(device, layout, uniforms, white) };
+}
+
+function quadBind(device: GPUDevice, layout: GPUBindGroupLayout, uniforms: GPUBuffer, tex: GPUTexture): GPUBindGroup {
+  return device.createBindGroup({
+    layout,
+    entries: [
+      { binding: 0, resource: tex.createView() },
+      { binding: 1, resource: { buffer: uniforms, size: GPU_QUAD_UNIFORM_FLOATS * 4 } },
+    ],
+  });
 }
 
 async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | null> {
@@ -390,6 +457,7 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
     pipeline(PRESENT_WGSL, "mafter-present"),
     pipeline(UNPREMULT_WGSL, "mafter-unpremult"),
   ]);
+  const quad = await createQuadPass(device);
   const params = Array.from({ length: POOL_SIZE }, () =>
     device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
   const initError = await device.popErrorScope();
@@ -403,6 +471,8 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
     device, output, canvas, context,
     blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline,
     retained: new RetainedSourceCache<RetainedSource>((r) => { r.tex.destroy(); r.params.destroy(); }),
+    images: new RetainedSourceCache<RetainedImage>((r) => r.tex.destroy()),
+    quad,
     params,
     targets: null, mosaicTemp: null,
     broken: false, lastError: null,
@@ -500,6 +570,7 @@ function disposeState(): void {
   if (!state) return;
   try {
     state.retained.clear();
+    state.images.clear();
     if (state.targets) destroyTargets(state.targets);
     state.mosaicTemp?.tex.destroy();
     state.context?.unconfigure();
@@ -511,7 +582,9 @@ function disposeState(): void {
 
 /** 書き出し終了時に、保持しているレイヤ texture を解放する（device と pipeline は残す）。 */
 export function releaseWebGpuRetainedSources(): void {
-  if (!inUse) state?.retained.clear();
+  if (inUse) return;
+  state?.retained.clear();
+  state?.images.clear();
 }
 
 /** テスト / 計測用: 共有 device を捨てる（出力方式の再 probe にも使う）。 */
@@ -592,6 +665,57 @@ function pass(
   rp.end();
 }
 
+/** 完了を待たずに進んだフレームで後からエラーが分かったときに投げる。書き出しは最初からやり直す。 */
+export class WebGpuDeferredError extends Error {}
+
+interface DeferredRun {
+  /** 発行順。各 Promise は reject せず、エラー文（正常なら null）で解決する。 */
+  pending: Promise<string | null>[];
+  error: string | null;
+}
+
+let deferredRun: DeferredRun | null = null;
+
+/** 先行して発行するフレーム数（非直列化・切り分け用）。1 = 毎フレーム完了を待つ従来動作。 */
+function framesInFlight(): number {
+  const v = (globalThis as { __mafterWebGpuFramesInFlight?: unknown }).__mafterWebGpuFramesInFlight;
+  return typeof v === "number" && v >= 1 ? Math.floor(v) : 3;
+}
+
+/** 完了を待たずに進んだフレームのエラーが判明していれば投げる（フレームの区切りで呼ぶ）。 */
+export function throwIfWebGpuDeferredFailed(): void {
+  if (deferredRun?.error) throw new WebGpuDeferredError(deferredRun.error);
+}
+
+async function awaitOldestDeferred(run: DeferredRun): Promise<void> {
+  const error = await run.pending.shift();
+  if (error && !run.error) {
+    run.error = error;
+    recordWebGpuFailure("deferred");
+  }
+}
+
+/**
+ * 映像書き出し 1 本を、WebGPU の毎フレームの完了待ちなしで実行する。エラーは遅れて分かるため、
+ * 1 つでもあれば結果を捨て、毎フレーム確認する従来動作（フレーム単位の fallback つき）でやり直す。
+ */
+export async function runWithDeferredWebGpu<T>(run: () => Promise<T>): Promise<T> {
+  if (!isWebGpuCompositorEnabled() || deferredRun || framesInFlight() <= 1) return run();
+  const current: DeferredRun = { pending: [], error: null };
+  deferredRun = current;
+  try {
+    const result = await run();
+    while (current.pending.length > 0) await awaitOldestDeferred(current);
+    throwIfWebGpuDeferredFailed();
+    return result;
+  } catch (e) {
+    if (!(e instanceof WebGpuDeferredError)) throw e;
+  } finally {
+    deferredRun = null;
+  }
+  return run();
+}
+
 /** WebGPU compositor が今使えるか（ensureWebGpuCompositor 済み・未使用・device 健全）。 */
 export function canUseWebGpuCompositor(): boolean {
   return !inUse && state !== null && !state.broken;
@@ -613,6 +737,9 @@ export class WebGpuCompositor implements RasterCompositor {
   private encoder: GPUCommandEncoder;
   /** 現在の accumulator へ normal を重ねている途中の pass。 */
   private normalPass: GPURenderPassEncoder | null = null;
+  private normalPassPipeline: GPURenderPipeline | null = null;
+  /** 現在の encoder で使った quad uniform の枠数。 */
+  private quadSlot = 0;
   /** 現在の encoder で使った pool スロット数（source texture / uniform）。 */
   private slot = 0;
   private readbackCanvas: HTMLCanvasElement | null = null;
@@ -628,6 +755,7 @@ export class WebGpuCompositor implements RasterCompositor {
     device.pushErrorScope("out-of-memory");
     device.pushErrorScope("validation");
     this.s.retained.beginFrame();
+    this.s.images.beginFrame();
     this.t = ensureTargets(this.s, nw, nh);
     const [r, g, b, a] = parseBg(bg);
     this.encoder = device.createCommandEncoder();
@@ -648,9 +776,21 @@ export class WebGpuCompositor implements RasterCompositor {
     return this.slot++;
   }
 
+  private openNormalPass(pipeline: GPURenderPipeline): GPURenderPassEncoder {
+    this.normalPass ??= this.encoder.beginRenderPass({
+      colorAttachments: [{ view: this.t.accum[this.readIdx]!.createView(), loadOp: "load", storeOp: "store" }],
+    });
+    if (this.normalPassPipeline !== pipeline) {
+      this.normalPass.setPipeline(pipeline);
+      this.normalPassPipeline = pipeline;
+    }
+    return this.normalPass;
+  }
+
   private endNormalPass(): void {
     this.normalPass?.end();
     this.normalPass = null;
+    this.normalPassPipeline = null;
   }
 
   private submit(): void {
@@ -659,6 +799,7 @@ export class WebGpuCompositor implements RasterCompositor {
     stats.submits += 1;
     this.encoder = this.s.device.createCommandEncoder();
     this.slot = 0;
+    this.quadSlot = 0;
   }
 
   drawLayer(sub: HTMLCanvasElement, blendMode: BlendMode): void {
@@ -673,6 +814,39 @@ export class WebGpuCompositor implements RasterCompositor {
     this.upload(sub, this.t.src[i]!);
     recordSourceUse("uploads");
     this.blendSlot(i, blendMode);
+  }
+
+  /**
+   * image / solid を素材 + 座標から normal 合成する。素材が大きすぎる・保持の予算を超えるときは
+   * 何も描かず false（呼び出し側が canvas で描く）。
+   */
+  drawQuad(quad: GpuQuad): boolean {
+    this.assertOpen();
+    const { device, images, quad: pass } = this.s;
+    const { image } = quad;
+    if (image && Math.max(image.width, image.height) > device.limits.maxTextureDimension2D) return false;
+    const bind = image
+      ? images.acquire(image.element, image.src, image.width * image.height * 4, () => {
+        const tex = makeTexture(device, image.width, image.height, "mafter-image");
+        const t0 = performance.now();
+        device.queue.copyExternalImageToTexture(
+          { source: image.element },
+          { texture: tex, premultipliedAlpha: true },
+          [image.width, image.height],
+        );
+        stats.uploadMs += performance.now() - t0;
+        return { tex, bind: quadBind(device, pass.layout, pass.uniforms, tex) };
+      }, true)?.bind
+      : pass.whiteBind;
+    if (!bind) return false;
+    if (this.quadSlot >= QUAD_POOL_SIZE) this.submit();
+    const offset = this.quadSlot++ * pass.stride;
+    device.queue.writeBuffer(pass.uniforms, offset, quad.uniforms);
+    const rp = this.openNormalPass(pass.pipeline);
+    rp.setBindGroup(0, bind, [offset]);
+    rp.draw(4);
+    recordGpuQuadDraw();
+    return true;
   }
 
   private createRetained(sub: HTMLCanvasElement): RetainedSource {
@@ -759,14 +933,9 @@ export class WebGpuCompositor implements RasterCompositor {
     blendMode: BlendMode,
   ): void {
     if (blendMode === "normal") {
-      if (!this.normalPass) {
-        this.normalPass = this.encoder.beginRenderPass({
-          colorAttachments: [{ view: this.t.accum[this.readIdx]!.createView(), loadOp: "load", storeOp: "store" }],
-        });
-        this.normalPass.setPipeline(this.s.normalPipeline);
-      }
-      this.normalPass.setBindGroup(0, normalBind);
-      this.normalPass.draw(3);
+      const rp = this.openNormalPass(this.s.normalPipeline);
+      rp.setBindGroup(0, normalBind);
+      rp.draw(3);
       return;
     }
     this.endNormalPass();
@@ -854,6 +1023,10 @@ export class WebGpuCompositor implements RasterCompositor {
       );
     }
     this.submit();
+    if (deferredRun && !readback) {
+      await this.deferSettle(deferredRun);
+      return;
+    }
     const validation = await device.popErrorScope();
     const oom = await device.popErrorScope();
     if (validation || oom || this.s.broken) {
@@ -866,6 +1039,21 @@ export class WebGpuCompositor implements RasterCompositor {
       this.readbackCanvas = await this.readBack();
       stats.readbackMs += performance.now() - t1;
     }
+  }
+
+  /** エラー確認を後回しにし、先行フレームが上限に達したときだけ最も古いものの完了を待つ。 */
+  private async deferSettle(run: DeferredRun): Promise<void> {
+    const { s } = this;
+    run.pending.push(Promise.all([
+      s.device.popErrorScope(),
+      s.device.popErrorScope(),
+      s.device.queue.onSubmittedWorkDone(),
+    ]).then(
+      ([validation, oom]) => (validation ?? oom)?.message ?? (s.broken ? s.lastError ?? "device lost" : null),
+      (e: unknown) => String(e),
+    ));
+    stats.deferredFrames += 1;
+    while (run.pending.length >= framesInFlight()) await awaitOldestDeferred(run);
   }
 
   private async readBack(): Promise<HTMLCanvasElement> {

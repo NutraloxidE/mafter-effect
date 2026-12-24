@@ -241,6 +241,8 @@ function directImageCaptureWithElement(entry: ObjectEntry): DirectImageCaptureSo
   if (images.length !== 1 || entry.div.querySelector("canvas")) return null;
   const image = images[0];
   if (!(image instanceof HTMLImageElement) || !image.complete || image.naturalWidth <= 0 || image.naturalHeight <= 0) return null;
+  // 埋め込み素材（数 MB の data URL）を毎フレーム URL として解析しない。
+  if (/^(?:data|blob):/.test(image.getAttribute("src") ?? "")) return { ...descriptor, image };
   try {
     const url = new URL(image.currentSrc || image.src, document.baseURI);
     if (url.protocol !== "blob:" && url.protocol !== "data:" && url.origin !== location.origin && image.crossOrigin === null) return null;

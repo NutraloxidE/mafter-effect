@@ -58,9 +58,10 @@ export class RetainedSourceCache<T> {
   /**
    * 保持 texture を返す。無ければ、2 回目以降に見た canvas で予算内のときだけ `create` で作る。
    * null のときは呼び出し側が従来どおり使い回しの texture へ転送する。
+   * `immediate` は初回から作る（描き換わらないと分かっている素材用）。
    * `format` は転送形式（premultiplied / straight）。同じ canvas でも形式が違えば共有しない。
    */
-  acquire(key: object, format: string, bytes: number, create: () => T): T | null {
+  acquire(key: object, format: string, bytes: number, create: () => T, immediate = false): T | null {
     if (!isRetainedSourcesEnabled()) return null;
     const hit = this.entries.get(key);
     if (hit) {
@@ -70,7 +71,7 @@ export class RetainedSourceCache<T> {
       recordSourceUse("reuses");
       return hit.resource;
     }
-    if (!this.seen.has(key)) {
+    if (!immediate && !this.seen.has(key)) {
       this.seen.add(key);
       return null;
     }

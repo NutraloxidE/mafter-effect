@@ -10,6 +10,23 @@
 - **既存作品への影響**: 縮んだ状態に合わせて文字を大きくしていた作品は約 2 倍に見えるので、サイズの再調整が必要（ユーザー承認済み）。
 - **Next steps（同日の評価で見つけた未修正分）**: 3D text 16 個以上で context が溢れたレイヤが左上へ飛ぶ / Hyper Glow が暗い色で黒くにじむ / Noise Grain の既定 size=1 が無効果 / depth=0 で背面が勝って暗い / Optics Compensation が静止中も毎フレーム変位マップを再計算。
 
+### 2026-12-24（Claude Code）— MV 方式の取り込み 3: WebGPU の毎フレームの完了待ちをなくす
+
+- **実装**: `runWithDeferredWebGpu`（[WebGpuCompositor.ts](src/runtime/compositor/WebGpuCompositor.ts)）。webm / mp4 書き出しで、WebGPU canvas 出力のとき最大 3 フレーム先行する。エラーが後から分かったら結果を捨て、毎フレーム確認する従来動作で最初からやり直す（spec §27.4.1）。WebGPU は既定 OFF のまま。
+- **検証（`bench-webgpu-in-flight.mjs`・SwiftShader）**: 12 フレーム全てが待たずに進み、従来動作と全画素一致。途中 / 最後のフレームへのエラー注入と device 破棄でも、やり直して同じ画になる。
+- **速度**: SwiftShader では待ちの合計が 154 → 10ms に減ったが、1080p の書き出し時間は変わらない（3385ms と 3479ms）。GPU の仕事も CPU が行うため。実 GPU のアプリ書き出しは未計測。
+- **検証環境の注意**: クラウドの headless Chromium では WebGPU canvas の画素が全て 0 になる。`WEBGPU_ARGS=2 BENCH_HEADED=1 xvfb-run -a node …` なら正しく出る。
+- **Next steps**: 実 GPU で、アプリの書き出しを WebGL2 / WebGPU（`__mafterWebGpuFramesInFlight = 1` と既定）で比べ、WebGPU を既定にするか決める。
+
+### 2026-12-24（Claude Code）— MV 方式の取り込み 2: image / solid の変形を GPU で行う
+
+- **実装**: [gpuQuad.ts](src/runtime/compositor/gpuQuad.ts)。normal blend の単純 2D image / solid を、全画面 canvas ではなく「素材 1 回転送 + 座標」で描く。WebGL2（既定）/ WebGPU 両対応。対象外は従来経路（spec §27.4.1）。取り込み 1 は PR #80 でマージ・本番反映済み。
+- **計測（SwiftShader・`bench-gpu-quads.mjs`）**: 1080p・動く画像 8 枚の合成中央値は WebGL2 221.8 → 47.4ms、WebGPU 714 → 71.2ms。webm 8 フレームの書き出しは 1801 → 394ms。アプリの実 GPU では未計測。合成だけの単体試作は、ユーザーの GTX 980 Ti で WebGL2 11.5 → 0.5ms、WebGPU 16.9 → 3ms（3 フレーム先行で 0.35ms）。
+- **画素差（Canvas2D が GPU で描く環境・xvfb 実測）**: 回転した縁は最大 49、小数 px にある回転なしの単色の縁は最大 42、内側は最大 5（EXIF 回転つき JPEG だけ 16）。回転なしの画像の縁は、当初は常に整数 px へ丸めていて最大 68 ずれた。Canvas2D の丸め方を実測して合わせ、最大 3 になった。
+- **画素差（Canvas2D が CPU で描く環境・headless）**: 内側は最大 2。ただし小数 px 移動の画像だけ最大 10（CPU 描画の Canvas2D が補間の重みを 1/16 に丸めるため）。回転した縁は最大 28。同じ Chromium の Canvas2D でも、CPU 描画と GPU 描画で回転した縁は最大 64 違う。**ユーザー決定（2026-12-24）: 回転した縁の差は許容して GPU で描く。** 戻すときは `__mafterGpuQuads = "unrotated"`。
+- **分かった Chrome の規則**: `drawImage` は、canvas を CPU で描く環境では回転していない縁を整数 px に丸め、GPU で描く環境では丸めない。headless の計測だけでは後者を見落とす。`<img>` は縦横とも 0.5 倍以下で縮小済みの復号画像が使われる（canvas が素材なら使われない）。
+- **Next steps**: 下の「取り込み 3」へ。
+
 ### 2026-12-24（Claude Code）— MV 方式の取り込み 1: レイヤ texture の保持と normal の 1 pass 化
 
 - **背景**: ユーザー依頼「MV リポジトリ（mv-kawaii-future-bassmusic）の WebGPU のやり方を参考にさらに最適化」。MV は素材を最初に 1 回だけ転送し、毎フレームは uniform だけを送る。こちらは変化のないレイヤも毎フレーム全画面 canvas で再転送していた（WebGL2 / WebGPU とも）。
