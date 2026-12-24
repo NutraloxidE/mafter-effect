@@ -1,6 +1,12 @@
 
 # Progress
 
+### 2026-12-25（Claude Code）— 実機 GPU ベンチをリンク 1 つで実行できるようにする
+
+- **実装**: `/?bench=gpu`（[gpuBench.ts](src/bench/gpuBench.ts)）。書き出しと同じ経路で、今までの描き方と新しい描き方の画素差・合成時間・webm / mp4 書き出し時間を測り、結果を JSON でコピーできる。引数は `layers=8 frames=60 runs=3 formats=webm,mp4`。
+- **テスト用の公開先**: Cloudflare Pages の `mafter-effect-gpu-bench`（本番とは別プロジェクト・手動デプロイ）。`npx vite build` の後 `npx wrangler pages deploy dist --project-name mafter-effect-gpu-bench --branch main`。
+- **Next steps**: GTX 980 Ti などの実機の結果を見て、取り込み 2 の縁の差と WebGPU の既定化を判断する。
+
 ### 2026-12-24（Claude Code）— MV 方式の取り込み 3: WebGPU の毎フレームの完了待ちをなくす
 
 - **実装**: `runWithDeferredWebGpu`（[WebGpuCompositor.ts](src/runtime/compositor/WebGpuCompositor.ts)）。webm / mp4 書き出しで、WebGPU canvas 出力のとき最大 3 フレーム先行する。エラーが後から分かったら結果を捨て、毎フレーム確認する従来動作で最初からやり直す（spec §27.4.1）。WebGPU は既定 OFF のまま。

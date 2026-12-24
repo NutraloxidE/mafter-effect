@@ -11,8 +11,13 @@ registerBuiltinFonts(publicAssetUrl("fonts"));
 const root = document.getElementById("root");
 if (!root) throw new Error("root element not found");
 
-ReactDOM.createRoot(root).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>,
-);
+// 実機 GPU ベンチ（`/?bench=gpu`）。編集画面を開かないので、保存済みプロジェクトには触れない。
+if (new URLSearchParams(location.search).get("bench") === "gpu") {
+  void import("./bench/gpuBench").then((m) => m.runGpuBench(root, location.search));
+} else {
+  ReactDOM.createRoot(root).render(
+    <React.StrictMode>
+      <App />
+    </React.StrictMode>,
+  );
+}
