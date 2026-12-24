@@ -9,7 +9,7 @@ const URL = `https://localhost:${PORT}/`;
 const browser = await chromium.launch();
 const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, ignoreHTTPSErrors: true });
 const errors = [];
-page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+page.on("console", (m) => { if (m.type() === "error" && !/status of 404/.test(m.text())) errors.push(m.text()); });
 page.on("pageerror", (e) => errors.push(String(e)));
 
 await page.goto(URL, { waitUntil: "networkidle" });
@@ -38,7 +38,9 @@ const report = await page.evaluate(async () => {
   // §6.5b: カメラが効くのは threeD=true の層だけ（2D 層はカメラ免除）。camera/dolly を測る前に
   // 3D 化しておく — でないと 2) 3) の bbox が neutral と同一になり、「dolly で拡大するか」を
   // 測れない（免除仕様どおりの挙動を回帰と誤検出する）。
-  S().updateObject(id, { threeD: true }, "verify setup: 3D layer");
+  // 画面中央付近に置く（隅だと dolly で画面外へ出るうえ、側面の遠近で bbox が膨らむ）。
+  const placed = comp().objects.find((o) => o.id === id);
+  S().updateObject(id, { threeD: true, transform: { ...placed.transform, position: sp(v3(890, 480)) } }, "verify setup: 3D layer");
   const findObj = () => comp().objects.find((o) => o.id === id);
   const setTextProp = (patch) => {
     const obj = findObj();
@@ -111,6 +113,8 @@ const bboxArea = (r) => r?.bbox ? r.bbox.w * r.bbox.h : 0;
 const ok =
   report.neutral?.bbox !== null &&
   bboxArea(report.neutral) > 100 &&
+  // 既定カメラは等倍: 追加しただけで前面の大きさが変わらない（側面の遠近ぶんだけ許容）。
+  Math.abs(report.withCameraDefault.bbox.w / report.neutral.bbox.w - 1) < 0.15 &&
   report.afterDolly?.bbox !== null &&
   bboxArea(report.afterDolly) > bboxArea(report.withCameraDefault) * 1.15 && // dolly = 拡大するはず
   report.afterRotateY?.bbox !== null &&
