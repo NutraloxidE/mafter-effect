@@ -397,6 +397,8 @@ interface Geom3DTextProps {
   内積して lambert 陰影を計算する＝回転させると陰影が正しく面を横断する（真の per-object 3D 回転応答）。
   **中立性**: camera 無し・回転無し・`depth=0` のとき既存 2D 描画とスクリーン位置/サイズが一致する（実機 verify 済み、水平方向は厳密一致・
   垂直方向は 2D の CSS line-box と GL の ink-bbox の測定手法差ぶんの許容あり）。
+  カメラ有りでも `z=0` の面は CSS の 3D 層と同じ位置・大きさに投影される（視点からの距離 `d` で割る `screen = center + (Q-center)·P/d`）。
+  既定カメラ（`addCamera` 直後）は等倍なので、追加しただけで大きさが変わってはならない（2026-12-24 修正: 除数が `d+P` で半分に縮んでいた）。
   **描画方式**: per-object canvas（3D レイヤーごとに 1 canvas）。canvas は **comp 全域**を `devicePixelRatio` 解像度で覆い、
   親 div（`entry.div`）の CSS `matrix3d` 傾けは打ち消す（投影は GL の `mvp` が一手に担う。§ AABB 最適化は次フェーズ）。
   レイヤー間の合成は既存 z-order（DOM）、オブジェクト内の自己遮蔽は GL depth buffer が担う。

@@ -1,6 +1,15 @@
 
 # Progress
 
+### 2026-12-24（Claude Code）— カメラを足すと 3D 押し出し text が半分に縮むバグの修正（PR #82）
+
+- **症状**: カメラを追加しただけで `geomEnabled` text が縦横ちょうど半分になり、画面中央へ寄る。2D 層・CSS の 3D 層・カメラ無しは正常。
+- **真因**: [geom3dDomApply.ts](src/runtime/geom3d/geom3dDomApply.ts) `perspectivePixelMvp` の除数。視点は `cameraPre` 適用後の `Q.z=P` にあるので `d = P - Q.z` で割るべきところを `d + P` で割っていた。既定カメラで 1/2 になるほか、寄り・引きの遠近も弱かった。
+- **修正**: `w = d`。深度は far 無しの `1 - 2·near/d`（near = P/100）。spec §5.5f に中立性を追記。§5 型 / INV / project.json 不変。
+- **検証**: 新規 `test/geom3d/perspectiveProjection.test.ts`（旧式では 5/6 が FAIL）。実 Chromium で既定・寄り・引き・斜め+回転・ネスト（寄り）の外接矩形が CSS 3D 層と一致、寄りの webm も一致。`verify-geom3d-mvp.mjs` に等倍ゲートを追加し、隅ではなく中央付近に置くよう変更。`npm test` 1503 passed（4 Errors は既存の indexedDB 系）。カメラ付きの HTML bundle の大きさと実 GPU は未確認。
+- **既存作品への影響**: 縮んだ状態に合わせて文字を大きくしていた作品は約 2 倍に見えるので、サイズの再調整が必要（ユーザー承認済み）。
+- **Next steps（同日の評価で見つけた未修正分）**: 3D text 16 個以上で context が溢れたレイヤが左上へ飛ぶ / Hyper Glow が暗い色で黒くにじむ / Noise Grain の既定 size=1 が無効果 / depth=0 で背面が勝って暗い / Optics Compensation が静止中も毎フレーム変位マップを再計算。
+
 ### 2026-12-24（Claude Code）— MV 方式の取り込み 3: WebGPU の毎フレームの完了待ちをなくす
 
 - **実装**: `runWithDeferredWebGpu`（[WebGpuCompositor.ts](src/runtime/compositor/WebGpuCompositor.ts)）。webm / mp4 書き出しで、WebGPU canvas 出力のとき最大 3 フレーム先行する。エラーが後から分かったら結果を捨て、毎フレーム確認する従来動作で最初からやり直す（spec §27.4.1）。WebGPU は既定 OFF のまま。
