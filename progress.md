@@ -8,6 +8,14 @@
 - **テスト用の公開先**: Cloudflare Pages の `mafter-effect-gpu-bench`（本番とは別プロジェクト・手動デプロイ）。`npx vite build` の後 `npx wrangler pages deploy dist --project-name mafter-effect-gpu-bench --branch main`。
 - **Next steps**: GTX 980 Ti などの実機の結果を見て、取り込み 2 の縁の差と WebGPU の既定化を判断する。
 
+### 2026-12-25（Claude Code）— 描画の GPU 化 段階 2 の 1: 文字
+
+- **描き方の決定**: ユーザーの GTX 980 Ti で 5 方式を比較。200 文字で、大きめの画像を保持して縮小する方式が 0.32ms、毎フレーム描く従来相当が 11.07ms。輪郭方式は system font で使えず、msdf は形が崩れた。
+- **実装**: [gpuText.ts](src/runtime/compositor/gpuText.ts) / [directTextCapture.ts](src/runtime/directTextCapture.ts)（spec §27.4.1）。3D レイヤとカメラにも対応。§5 型 / INV / project.json 不変。
+- **画素差**: `bench-gpu-text-parity.mjs` PASS。回転・拡縮のない文字は、従来の縦位置の丸めが無くなるため最大 0.5px ずれる（掃引して -0.5px で最も一致することを確認）。
+- **速度（CPU で GL を動かすクラウド・`true` で強制）**: pj17 `camera wiggle expression` 約 400 → 230ms/フレーム。`Comp 8` は大きい文字で約 260 → 3500ms と遅くなるため、この環境では既定で従来経路。**アプリでの実 GPU は未計測**。
+- **Next steps**: 980 Ti で `__mafterGpuText` の false / 既定を比べる。次は blur 付きの文字、ネスト comp、3D の画像 / solid / 動画。
+
 ### 2026-12-24（Claude Code）— 描画の GPU 化 段階 0・1: 動画の空待ちと調整レイヤーの filter
 
 - **背景**: ユーザー依頼「MV リポジトリと同じくらい軽くする」。実作品の書き出しを分解すると、調整レイヤーの CPU 往復と動画の待ちが重かった（mini-purini `main 1`: 737ms/フレーム中 約 466ms と 216ms・SwiftShader）。

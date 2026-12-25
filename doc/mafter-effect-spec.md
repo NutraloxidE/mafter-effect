@@ -2984,7 +2984,7 @@ HTML（live）再生でディストーション 3 種（`wave` / `ripple` / `tur
   - **切り分け**: kill switch `globalThis.__mafterRetainedSources = false`（非直列化）。転送数と再利用数は `globalThis.__mafterGpuSourceUse`。計測は `bench-retained-sources.mjs`。
   - **WebGL2 の混在フレーム**: 非 normal blend や調整を含むフレームでも、normal レイヤは accumulator への固定機能 source-over で描く（全画面 blend shader を通さない）。
 - **image / solid の直接描画（WebGL2 / WebGPU 共通・2026-12-24）**: browser video export の GPU 合成で、normal blend の単純 2D image / solid（`directImageCapture` / `directSolidCapture` の対象）は全画面 canvas を作らず、素材（1 回だけ転送して保持）と座標から GPU で描く（[`gpuQuad.ts`](../src/runtime/compositor/gpuQuad.ts)）。
-  - **対象外（従来の canvas 経路）**: 非 normal blend、SVG / GIF、縦横とも 0.5 倍以下に縮む画像（Chrome が縮小済みの復号画像から描くため再現できない）、GPU の最大 texture 寸法または保持予算を超える画像。video・文字・HTML も従来どおり。
+  - **対象外（従来の canvas 経路）**: 非 normal blend、SVG / GIF、縦横とも 0.5 倍以下に縮む画像（Chrome が縮小済みの復号画像から描くため再現できない）、GPU の最大 texture 寸法または保持予算を超える画像。video・HTML も従来どおり（文字は下記）。
   - **画素の基準**: 四角形の内側と、回転していない縁は Canvas2D に合わせる。回転していない画像の縁は、Canvas2D が CPU で描く環境では整数 px に丸め、GPU で描く環境では丸めない（起動後に 1 回実測して選ぶ）。GPU で描く Canvas2D は縁の濃さが 8 段階なので、小数 px の縁は回転していなくても連続値とずれる。回転した縁の濃さは Canvas2D 自身が CPU 描画と GPU 描画で最大 64/255 違うため完全一致を求めず（ユーザー決定 2026-12-24）、`bench-gpu-quads.mjs` で内側と縁を分けて検査する。
   - **切り分け**: `globalThis.__mafterGpuQuads = false` で全て従来経路、`"unrotated"` で回転したレイヤだけ従来経路に戻る（非直列化）。描いた数は `globalThis.__mafterGpuQuadLayers`。
   - **実機計測**: `/?bench=gpu` で開くと編集画面の代わりにベンチ（[`gpuBench.ts`](../src/bench/gpuBench.ts)）が動き、今までの描き方との画素差・合成時間・webm / mp4 書き出し時間を JSON でコピーできる。素材は `MemoryFs` 上に作り、保存済みプロジェクトは読み書きしない。引数は `tests`（`quads` = 本項 / `filters` = 調整レイヤーの filter / `video` = 動画の提示待ち。省略時 `quads`）/ `layers` / `frames` / `runs` / `formats`。
@@ -2994,6 +2994,13 @@ HTML（live）再生でディストーション 3 種（`wave` / `ripple` / `tur
   - **何も掛からない調整**（全 effect が無効、または blur の値が 0 など）は素通しとして GPU 合成に残す。
   - **画素の基準**: CPU 経路と画面の内側で maxAbs 8 / mean 0.75 以内（`bench-gpu-filter-parity.mjs`）。`chromaSplit` のずれ量が整数でないとき、画面端の列だけはこれを超える差が残る。
   - **切り分け**: `globalThis.__mafterGpuFilters = false` で常に従来経路、`true` で環境によらず GPU（非直列化）。実行した effect 数は `globalThis.__mafterGpuFilterPasses`。
+- **文字を GPU で描く（WebGL2・2026-12-25）**: browser video export（webm / mp4・非透過）の GPU 合成で、文字レイヤを毎フレーム写し取らず、1 回だけ大きめに描いた画像を保持して、位置・回転・拡縮・3D・カメラの遠近・不透明度を GPU で掛ける（[`gpuText.ts`](../src/runtime/compositor/gpuText.ts)）。
+  - **画像の倍率**: そのフレームで使う倍率の 2〜4 倍（2 のべき乗）。直前のフレームに依存させない（どのフレームから書き出しても同じ画にする・INV-1 / INV-2）。文字の見た目か倍率の段が変わったフレームだけ描き直す。縮小は mipmap と 1 画素 4x4 点の平均。
+  - **対象**: `text` component 1 つだけの normal blend レイヤ（`threeD` + カメラを含む）。
+  - **対象外（そのレイヤだけ従来の写し取り）**: 3D 押し出し、効いている effect、調整、トラックマットの塗りと源、非 normal blend、視点の近くまで来る面、画像が大きすぎて等倍にも届かない文字。ネスト comp 内・PNG 連番・透過書き出し・preview・bundle player・WebGPU backend・CPU で GL を実行する環境も従来どおり。
+  - **root を 1 回で写し取れるフレーム**は、全レイヤを写し取り無しで描けるときだけ個別合成に切り替える。
+  - **画素の基準**: 縁の濃さは描き方で異なるため 1 画素ずつの一致は求めず、5x5 平均の差で位置・太さ・色を検査する（`bench-gpu-text-parity.mjs`）。従来は回転も拡縮もない文字の縦位置が整数 px に丸められるが、GPU では丸めない（最大 0.5px の差。ゆっくり動く文字の段つきは無くなる）。
+  - **切り分け**: `globalThis.__mafterGpuText = false` で常に従来経路、`true` で環境によらず GPU（非直列化）。描いたレイヤ数は `globalThis.__mafterGpuTextLayers`。
 - **WebGPU compositor（#78 Phase 2・実験・既定 OFF・2026-12-13）**: GPU 合成対象フレーム（WebGL2 compositor と同じ eligibility）で、実行時フラグ `globalThis.__mafterWebGpuCompositor = true` のときだけ [`WebGpuCompositor.ts`](../src/runtime/compositor/WebGpuCompositor.ts) を WebGL2 より先に試す。**既定は WebGL2 のまま**（実 GPU 計測で WebGPU が全 fixture で遅かったため・既定化は parity と速度の実機確認後に判断）。backend 選択は `project.json` に保存しない。
   - **合成式**: WebGL2 blend shader の WGSL 移植（straight source・premultiplied accumulator・15 blend mode と mosaic）。normal は固定機能の premultiplied source-over（連続する normal は 1 render pass にまとめる）、それ以外は blend shader で流す。parity の基準は Canvas2D（CPU）で許容差は WebGL2 と同じ（maxAbs 3 / mean 0.5）。
   - **非分離 blend の ClipColor**: 分母（`l - n` / `x - l`）が 0 のときは補正しない（灰色 `l` のまま）。全チャネル同値の backdrop で `lum(c)` が丸めで範囲外に出ると 0/0=NaN になり、source alpha=0 の画素でも backdrop を黒く潰していた（WebGL2 と WGSL の両方に同じ guard。2026-12-13 実測・回帰 fixture `greyNonSep`）。
