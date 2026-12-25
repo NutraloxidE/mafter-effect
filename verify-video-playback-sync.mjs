@@ -6,6 +6,7 @@
 //   pastEnd   … レイヤーがソース尺より長い（最終フレームで静止する）
 //   gap       … 同じ素材の 2 クリップの間が空く
 //   multi     … 3 本同時
+//   nested    … ネスト comp の中で別素材の 4K へ切り替わる（旧: 先読みされず、入ってから読み込んで遅れる）
 //
 // 使い方: `npm run dev` 起動後 `node verify-video-playback-sync.mjs [case,...]`（ffmpeg が必要）
 //   MAFTER_GPU_PREVIEW=1 … GPU の無い環境でも GPU プレビュー（§11.4c）で再生する
@@ -24,6 +25,7 @@ const CASES = {
   cutJump: { clips: [["hd.mp4", 0, 20, 0], ["4k.mp4", 20, 200, 240]], maxStartMs: 1500, maxFreezeMs: 2500 },
   pastEnd: { clips: [["hd.mp4", 0, 240, 360]], maxStartMs: 1500, maxFreezeMs: 500 },
   gap: { clips: [["hd.mp4", 0, 60, 0], ["hd.mp4", 80, 240, 60]], maxStartMs: 1500, maxFreezeMs: 900 },
+  nested: { nested: true, clips: [["hd.mp4", 0, 90, 0], ["4k.mp4", 90, 240, 240]], maxStartMs: 1500, maxFreezeMs: 700, maxOffPct: 25 },
   multi: { clips: [["hd.mp4", 0, 240, 0], ["hd.mp4", 0, 240, 60], ["hd.mp4", 0, 240, 120]], maxStartMs: 1500, maxFreezeMs: 500 },
 };
 const SOURCE_FRAMES = 420;
@@ -67,7 +69,7 @@ for (const [name, c] of Object.entries(CASES)) {
   await page.goto(URL_);
   await page.waitForFunction(() => window.__mafterEditorStore?.getState().project);
   await page.waitForTimeout(400);
-  await page.evaluate(async ({ clips, media }) => {
+  await page.evaluate(async ({ clips, media, nested }) => {
     const s = () => window.__mafterEditorStore.getState();
     const compId = s().addTimelineComp("sync", { width: 1280, height: 720, fps: 30, duration: 300 });
     const assets = {};
@@ -83,7 +85,12 @@ for (const [name, c] of Object.entries(CASES)) {
         components: obj.components.map((m) => ({ ...m, props: { ...m.props, trimStart } })),
       });
     }
-  }, { clips: c.clips, media });
+    if (nested) {
+      const parentId = s().addTimelineComp("parent", { width: 1280, height: 720, fps: 30, duration: 300 });
+      s().setCurrentComp(parentId);
+      s().addCompLayer(compId);
+    }
+  }, { clips: c.clips, media, nested: c.nested === true });
   await page.waitForTimeout(1500);
   await page.mouse.click(5, 5);
 
@@ -136,9 +143,9 @@ for (const [name, c] of Object.entries(CASES)) {
   }
   const tail = running.slice(-20).flatMap((s) => s.videos);
   const settled = tail.length > 0 && tail.every((v) => v.shown !== null && Math.abs(v.shown - Math.min(v.want, SOURCE_FRAMES - 1)) <= 2);
-  const pass = startMs <= c.maxStartMs && maxFreezeMs <= c.maxFreezeMs && settled;
-  failed ||= !pass;
   const offPct = (100 * offs.reduce((a, b) => a + b, 0)) / Math.max(1, offs.length);
+  const pass = startMs <= c.maxStartMs && maxFreezeMs <= c.maxFreezeMs && settled && offPct <= (c.maxOffPct ?? 100);
+  failed ||= !pass;
   console.log(`${pass ? "PASS" : "FAIL"} ${name}: 開始 ${Math.round(startMs)}ms / 最長静止 ${Math.round(maxFreezeMs)}ms / ` +
     `2 コマ超のずれ ${offPct.toFixed(0)}% / 最後は${settled ? "同期" : "ずれたまま"}`);
 }

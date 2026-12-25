@@ -534,8 +534,10 @@ export function PreviewPanel() {
 
   // §11.4 異なるアセット間カット境界の先読み warm-up — comp 内 video クリップ一覧を DomRenderer へ。
   useEffect(() => {
-    rendererRef.current?.setVideoLookaheadClips(comp ? collectVideoClipsFromComp(comp) : null);
-  }, [comp?.id, comp?.objects]);
+    const resolveComp = (id: string) =>
+      project?.compositions.find((c): c is TimelineComposition => c.kind === "timeline" && c.id === id);
+    rendererRef.current?.setVideoLookaheadClips(comp ? collectVideoClipsFromComp(comp, resolveComp) : null);
+  }, [comp, project?.compositions]);
 
   useEffect(() => {
     setRenderTick((t) => t + 1);

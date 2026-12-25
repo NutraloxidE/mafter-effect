@@ -3654,3 +3654,12 @@ GPT 5.6 指摘（ユーザー経由）を採用。`ImageAssetCache` の症状（
 - **速さは未確認**: クラウドは GL を CPU で動かすため、GPU 描画のほうが遅い（Master 300f で 8.5 → 6.6fps）。そのため、CPU で GL を動かす環境では自動で DOM 描画になる。JS の処理は 1 フレーム約 15ms。
 - 動画の同期: `MAFTER_GPU_PREVIEW=1 node verify-video-playback-sync.mjs` は 5 件中 4 件 PASS。cutJump（4K へのカット）は不合格。ずれは DOM と同じく毎秒縮むが、CPU が重く検査の 6 秒以内に追いつき切らない（5.7 秒で残り 8 コマ。DOM は 4.7 秒で 1 コマ）。実機で要確認。
 - Next: 実機で `BENCH_HEADED=1 BENCH_CHANNEL=chrome node bench-preview-playback.mjs <zip>` を測り、DOM より速いことを確かめる。遅い場面があれば既定を見直す。その後、対象の effect（tint / noise など）と trackMatte・shape を増やす。
+
+### 2026-12-25 (Claude Opus 5.6) - ネスト comp 内の動画が切り替わりで遅れる不具合の修正
+
+- 実機（Iris Xe）で実プロジェクトを再生すると、4K 動画が入る所（Master 540 / 1100 付近）だけ動画がずれた。
+- 原因: 先読みの対象が表示中の comp の直下だけで、ネスト comp の動画は入場してから読み込んでいた。離脱した要素も再利用されなかった。
+- 修正: spec §11.4 に追記し、`collectVideoClipsFromComp` がネストをたどり、`renderNestedComp` もプールを使う。書き出し（`exportVideoStep`）では使わない。§5 / INV / project.json は不変。
+- 検証: `verify-video-playback-sync.mjs nested`（クラウド）で、2 コマ超のずれ 44% → 0%、最長静止 2132 → 49ms。
+- `bench-preview-playback.mjs` に、止まった所のフレームと原因の処理名（Long Animation Frames）、動画ごとの最大ずれを足した。
+- Next: 実機で 540 / 1100 を測り直す。1950 付近の約 0.4 秒の停止は動画の切り替わりではなく、原因は未特定（クラウドでは再現しない）。

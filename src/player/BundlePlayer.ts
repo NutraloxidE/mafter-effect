@@ -125,7 +125,8 @@ export class BundlePlayer {
 
     this.renderer.setHtmlComps(new Map(htmlComps.map((c) => [c.id, c])));
     this.renderer.setTimelineComps(new Map(timelineComps.map((c) => [c.id, c])));
-    this.renderer.setVideoLookaheadClips(collectVideoClipsFromComp(comp));
+    const timelineCompById = new Map(timelineComps.map((c) => [c.id, c]));
+    this.renderer.setVideoLookaheadClips(collectVideoClipsFromComp(comp, (id) => timelineCompById.get(id)));
 
     await this.engine.prepare(comp);
     this.evaluator = this.engine.makeEvaluator(comp);

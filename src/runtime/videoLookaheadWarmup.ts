@@ -2,6 +2,7 @@
 // 入場 in 点が近い video クリップを列挙し、DomRenderer が offscreen <video> をプールへ先行投入する。
 
 import type { Frame, TimelineComposition } from "../core/schema";
+import { isCompNestDepthAllowed } from "./compLayer";
 
 /** 先読み判定に使う video クリップの最小情報。 */
 export interface VideoClipLookaheadInput {
@@ -103,11 +104,40 @@ export function computeVideoLookaheadWarmupTargets(
   return out;
 }
 
-/** 編集中 comp から video クリップ一覧を抽出（PreviewPanel / BundlePlayer 向け）。 */
-export function collectVideoClipsFromComp(comp: TimelineComposition): VideoClipLookaheadInput[] {
+/**
+ * 編集中 comp から video クリップ一覧を抽出（PreviewPanel / BundlePlayer 向け）。
+ * resolveComp を渡すとネスト comp の中も集める。in / out / trimStart は comp の frame 単位へ写し、
+ * ネストの表示範囲で切り詰める。同じ comp を複数置けるので、ネスト内の objectId は経路つきにする。
+ */
+export function collectVideoClipsFromComp(
+  comp: TimelineComposition,
+  resolveComp?: (compId: string) => TimelineComposition | undefined,
+  depth = 0,
+): VideoClipLookaheadInput[] {
   const clips: VideoClipLookaheadInput[] = [];
   for (const obj of comp.objects) {
     if (!obj.enabled) continue;
+    for (const c of obj.components) {
+      if (c.type !== "comp" || !resolveComp || !isCompNestDepthAllowed(depth + 1)) continue;
+      const child = resolveComp(String(c.props["compId"]));
+      if (!child) continue;
+      const layerTrim = (c.props["trimStart"] as number | undefined) ?? 0;
+      const ratio = comp.fps / child.fps;
+      const toParent = (frame: Frame): Frame => Math.round(obj.inPoint + (frame - layerTrim) * ratio);
+      for (const clip of collectVideoClipsFromComp(child, resolveComp, depth + 1)) {
+        const start = toParent(clip.inPoint);
+        const inPoint = Math.max(obj.inPoint, start);
+        const outPoint = Math.min(obj.outPoint, toParent(clip.outPoint));
+        if (inPoint >= outPoint) continue;
+        clips.push({
+          ...clip,
+          objectId: `${obj.id}/${clip.objectId}`,
+          inPoint,
+          outPoint,
+          trimStart: clip.trimStart * ratio + (inPoint - start),
+        });
+      }
+    }
     const videoComp = obj.components.find((c) => c.type === "video");
     if (!videoComp) continue;
     const assetId = videoComp.props["asset"];

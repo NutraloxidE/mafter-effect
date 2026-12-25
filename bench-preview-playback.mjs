@@ -3,8 +3,10 @@
 // 使い方: `npm run dev` 起動後 `BENCH_HEADED=1 node bench-preview-playback.mjs <project.zip> [開始フレーム,...]`
 //   値は、実際に描き替わったコマ数/秒と、描き替わる間隔（ms）の中央値・95%点・最大。2 方式を交互に ROUNDS 回測る。
 //   env: BENCH_COMP（コンプ名。既定 Master） / BENCH_SEC（1 区間の秒数。既定 5） / ROUNDS（既定 2）
+//        BENCH_MODES=dom（片方だけ測る。既定 dom,gpu）
 //        BENCH_HEADED=1（実機 GPU で測るときは必須） / BENCH_URL（既定 https://localhost:5173/） / BENCH_CHANNEL（例 chrome）
 //        BENCH_SOFTWARE=1（GPU の無い環境でも GPU 描画を試す）
+//   150ms を超えて止まった所は、その時のフレームと、画面の更新を止めていた処理（Long Animation Frames）を表の後に出す。
 //   H.264 の動画を含むときは BENCH_CHANNEL=chrome を付ける（Playwright 付属の Chromium は再生できない）。
 import { createReadStream, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -17,6 +19,8 @@ if (!zip) throw new Error("project.zip のパスを渡してください");
 const compName = process.env.BENCH_COMP ?? "Master";
 const seconds = Number(process.env.BENCH_SEC ?? 5);
 const rounds = Number(process.env.ROUNDS ?? 2);
+const modes = (process.env.BENCH_MODES ?? "dom,gpu").split(",");
+const STALL_MS = 150;
 
 const server = createServer((_req, res) => {
   res.setHeader("access-control-allow-origin", "*");
@@ -61,7 +65,8 @@ try {
   }));
 
   const rows = [];
-  for (const start of starts.split(",").map(Number)) for (let round = 0; round < rounds; round++) for (const mode of ["dom", "gpu"]) {
+  const stalls = [];
+  for (const start of starts.split(",").map(Number)) for (let round = 0; round < rounds; round++) for (const mode of modes) {
     await page.evaluate(({ mode, software }) => {
       if (mode === "dom") window.__mafterGpuPreview = false;
       else if (software) window.__mafterGpuPreview = true;
@@ -69,12 +74,17 @@ try {
     }, { mode, software: process.env.BENCH_SOFTWARE === "1" });
     await page.evaluate((f) => window.__mafterEditorStore.getState().setFrame(f), start);
     await page.waitForTimeout(2000);
-    rows.push({ start, mode, ...await page.evaluate(async (seconds) => {
+    const { stalled, ...row } = await page.evaluate(async ({ seconds, stallMs }) => {
       const s = () => window.__mafterEditorStore.getState();
       const from = s().currentFrame;
       const t0 = performance.now();
       let last = from, at = 0, startMs = null, offs = 0, checks = 0;
       const gaps = [];
+      const stalled = [];
+      const worstOff = {};
+      const longFrames = [];
+      const observer = new PerformanceObserver((list) => longFrames.push(...list.getEntries()));
+      if (PerformanceObserver.supportedEntryTypes.includes("long-animation-frame")) observer.observe({ type: "long-animation-frame" });
       s().setPlaying(true);
       while (performance.now() - t0 < seconds * 1000 + (startMs ?? 3000) && s().isPlaying) {
         await new Promise(requestAnimationFrame);
@@ -82,7 +92,10 @@ try {
         const frame = s().currentFrame;
         if (frame !== last) {
           if (startMs === null) startMs = now - t0;
-          else gaps.push(now - at);
+          else {
+            gaps.push(now - at);
+            if (now - at > stallMs) stalled.push({ frames: `${last}→${frame}`, ms: Math.round(now - at), from: at, to: now });
+          }
           at = now;
           last = frame;
         }
@@ -90,21 +103,38 @@ try {
           const want = Number(v.dataset.mafterTargetSec);
           if (!(want < v.duration - 0.1)) continue;
           checks++;
-          if (v.seeking || Math.abs(v.currentTime - want) > 0.1) offs++;
+          const off = Math.abs(v.currentTime - want);
+          if (v.seeking || off > 0.1) offs++;
+          worstOff[v.videoWidth] = Math.max(worstOff[v.videoWidth] ?? 0, Number(off.toFixed(2)));
         }
       }
       const drawnByGpu = document.querySelector("[data-testid=gpu-preview]") !== null;
       s().setPlaying(false);
+      await new Promise((done) => setTimeout(done, 100));
+      observer.disconnect();
       const total = gaps.reduce((a, b) => a + b, 0);
       gaps.sort((a, b) => a - b);
       const at_ = (q) => Math.round(gaps[Math.min(gaps.length - 1, Math.floor(gaps.length * q))] ?? 0);
       return {
+        stalled: stalled.map(({ frames, ms, from, to }) => ({
+          frames, ms,
+          longFrames: longFrames.filter((l) => l.startTime < to && l.startTime + l.duration > from).map((l) => ({
+            ms: Math.round(l.duration),
+            blockingMs: Math.round(l.blockingDuration),
+            renderMs: l.renderStart ? Math.round(l.startTime + l.duration - l.renderStart) : 0,
+            scripts: l.scripts.map((x) => `${Math.round(x.duration)}ms ${x.invoker} ${x.sourceFunctionName} ${x.sourceURL.split("/").pop().split("?")[0]}`),
+          })),
+        })),
         drawnByGpu, startMs: Math.round(startMs ?? -1), fps: Number(((gaps.length * 1000) / total).toFixed(1)),
         p50: at_(0.5), p95: at_(0.95), max: at_(1), "動画のずれ%": Math.round((100 * offs) / Math.max(1, checks)),
+        "動画の最大ずれ(秒)": Object.entries(worstOff).map(([w, sec]) => `${w}:${sec}`).join(" "),
       };
-    }, seconds) });
+    }, { seconds, stallMs: STALL_MS });
+    rows.push({ start, mode, ...row });
+    for (const stall of stalled) stalls.push({ start, mode, ...stall });
   }
   console.table(rows);
+  if (stalls.length > 0) console.log("止まった所:\n" + stalls.map((x) => JSON.stringify(x)).join("\n"));
   if (rows.some((r) => (r.mode === "gpu") !== r.drawnByGpu)) {
     console.log("注意: gpu の行が GPU で描かれていないか、dom の行が GPU で描かれています。この結果は比較に使えません。");
   }
