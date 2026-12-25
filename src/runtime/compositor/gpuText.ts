@@ -91,8 +91,8 @@ export function textPlacement(
 
 /** 画像化の倍率。使う倍率の 2〜4 倍（2 のべき乗）。大きすぎれば下げ、等倍にも足りなければ null。 */
 export function textRasterScale(scale: number, rect: TextRect): number | null {
-  // 回転行列の丸め誤差で 1 や 2 をわずかに超えても、段を上げない（毎フレーム描き直しになる）。
-  let s = 2 ** (Math.ceil(Math.log2(scale) - 1e-6) + 1);
+  // CSS から読む行列は有効 6 桁なので、1 や 2 をわずかに超えても段を上げない（毎フレーム描き直しになる）。
+  let s = 2 ** (Math.ceil(Math.log2(scale) - 1e-4) + 1);
   const fits = (v: number): boolean =>
     rect.w * v <= MAX_RASTER_SIDE && rect.h * v <= MAX_RASTER_SIDE && rect.w * v * rect.h * v <= MAX_RASTER_PIXELS;
   while (!fits(s) && s > scale) s /= 2;
