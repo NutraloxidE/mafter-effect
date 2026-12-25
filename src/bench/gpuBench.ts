@@ -3,7 +3,7 @@
 // GPU のないクラウドでは測れない「実機での速さ」と「見た目の差」を、開発環境なしで測ってもらうためのもの。
 // 素材とプロジェクトはその場で作って MemoryFs に置くので、保存済みのユーザーのプロジェクトには触れない。
 //
-// URL 引数（省略可）: tests=quads,filters,video layers=8 frames=60 runs=3 formats=webm,mp4
+// URL 引数（省略可）: tests=quads,filters,video layers=8 frames=15 runs=2 formats=mp4（既定は 1〜2 分で終わる量）
 //   quads   : 動く画像・単色の GPU 描画（PR #81）と WebGPU。省略時はこれだけ
 //   filters : 調整レイヤーの filter の GPU 化（PR #83）
 //   text    : 文字の GPU 描画（PR #84）
@@ -256,9 +256,6 @@ function filterSuite(w: World, params: BenchParams): Suite {
       modes,
       scenes: [
         stacked,
-        speed("chroma-gradient", "色ずれ＋色変換", adjustment(100, chroma, gradient)),
-        speed("mosaicLite", "モザイク", adjustment(100, mosaic)),
-        speed("blur6", "ぼかし 6", adjustment(100, blur(6))),
         speed("blur43", "ぼかし 43", adjustment(100, blur(43))),
       ],
     },
@@ -318,13 +315,16 @@ function textSuite(w: World, params: BenchParams): Suite {
     }, {}, { threeD: true })),
     camera(1920, 1080),
   ];
-  const letters = addScene(w, "letters", "動く文字40個", Array.from({ length: 40 }, (_, i) => {
+  // 倍率が 2 のべき乗ちょうどの回転は、画像化の倍率がフレームごとに揺れやすい（PR #84 で実測）。1.5 倍と並べて見る。
+  const letters = (scale: number) => Array.from({ length: 40 }, (_, i) => {
     const at = vec3(120 + (i % 10) * 170, 150 + Math.floor(i / 10) * 220);
     return text("Expression文字"[i % 12]!, i, {
       position: tween(at, vec3(at.x + 40.5, at.y + 25.3)), rotation: tween(vec3(0, 0, i * 9), vec3(0, 0, i * 9 + 30)),
-      scale: staticProp(vec3(2, 2, 1)),
+      scale: staticProp(vec3(scale, scale, 1)),
     });
-  }), 1920, 1080);
+  });
+  const image = () => layer(w.opaque, 50, { position: tween(vec3(600, 300), vec3(700, 400)) });
+  const mixed = addScene(w, "letters-image", "回転する文字40個＋画像", [...letters(1), image()], 1920, 1080);
   const hugeScene = addScene(w, "huge", "巨大な文字4個（3D・拡大中）", huge(), 1920, 1080);
   const modes: Mode[] = [{ ...NOW, id: "old", label: "今まで", text: false }, NOW];
   return {
@@ -347,11 +347,14 @@ function textSuite(w: World, params: BenchParams): Suite {
     composite: {
       modes,
       scenes: [
-        letters, hugeScene,
+        addScene(w, "letters", "回転する文字40個だけ", letters(1), 1920, 1080),
+        mixed,
+        addScene(w, "letters-image-1.5", "回転する文字40個（1.5倍）＋画像", [...letters(1.5), image()], 1920, 1080),
+        hugeScene,
         addScene(w, "huge-blur", "巨大な文字4個＋ぼかし6", [...huge(), adjustment(100, ["blur", { blurriness: 6 }])], 1920, 1080),
       ],
     },
-    export: { scenes: [letters, hugeScene], modes },
+    export: { scenes: [mixed, hugeScene], modes },
   };
 }
 
@@ -621,7 +624,7 @@ export async function runGpuBench(root: HTMLElement, search: string): Promise<vo
   }
   root.replaceChildren(
     el("h1", "GPUベンチ", "font-size:22px;margin:0"),
-    el("p", "開いたまま、このタブを表示しておいてください。保存済みのプロジェクトには触れません。", "color:#bbb"),
+    el("p", "1〜2分かかります。このタブを表示したまま待ってください。保存済みのプロジェクトには触れません。", "color:#bbb"),
     nav, status, body,
   );
   let hidden = document.hidden;

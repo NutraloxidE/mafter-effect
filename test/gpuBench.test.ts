@@ -4,9 +4,9 @@ import { diffPixels, isUnstable, maxBoxDiff, median } from "../src/bench/benchSt
 
 describe("gpu bench", () => {
   it("URL 引数の既定値と範囲外の値", () => {
-    expect(readBenchParams("?bench=gpu")).toEqual({ tests: ["quads"], layers: 8, frames: 60, runs: 3, formats: ["webm", "mp4"] });
+    expect(readBenchParams("?bench=gpu")).toEqual({ tests: ["quads"], layers: 8, frames: 15, runs: 2, formats: ["mp4"] });
     expect(readBenchParams("?tests=video,x,filters,video&layers=9999&frames=abc&runs=-2&formats=mp4,exe,mp4"))
-      .toEqual({ tests: ["video", "filters"], layers: 64, frames: 60, runs: 1, formats: ["mp4"] });
+      .toEqual({ tests: ["video", "filters"], layers: 64, frames: 15, runs: 1, formats: ["mp4"] });
   });
   it("5x5 平均の差は、1 画素だけの差より広い差を大きく数える", () => {
     const image = (paint: (x: number, y: number) => number) => {

@@ -21,8 +21,8 @@ export function readBenchParams(search: string): BenchParams {
   return {
     tests: tests.length ? [...new Set(tests)] : ["quads"],
     layers: int("layers", 8, 1, 64),
-    frames: int("frames", 60, 1, 120),
-    runs: int("runs", 3, 1, 10),
-    formats: formats.length ? [...new Set(formats)] : ["webm", "mp4"],
+    frames: int("frames", 15, 1, 120),
+    runs: int("runs", 2, 1, 10),
+    formats: formats.length ? [...new Set(formats)] : ["mp4"],
   };
 }
