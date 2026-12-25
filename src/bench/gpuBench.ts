@@ -3,7 +3,10 @@
 // GPU のないクラウドでは測れない「実機での速さ」と「見た目の差」を、開発環境なしで測ってもらうためのもの。
 // 素材とプロジェクトはその場で作って MemoryFs に置くので、保存済みのユーザーのプロジェクトには触れない。
 //
-// URL 引数（省略可）: layers=8 frames=60 runs=3 formats=webm,mp4
+// URL 引数（省略可）: tests=quads,filters,video layers=8 frames=60 runs=3 formats=webm,mp4
+//   quads   : 動く画像・単色の GPU 描画（PR #81）と WebGPU。省略時はこれだけ
+//   filters : 調整レイヤーの filter の GPU 化（PR #83）
+//   video   : 動画の目的フレームが提示済みなら待たない修正（PR #83）
 
 import { createProject } from "../core/createProject";
 import { newObjectId } from "../core/ids";
@@ -21,7 +24,7 @@ import { imageQuad, solidQuad } from "../runtime/compositor/gpuQuad";
 import { exportComposition } from "../runtime/exporter";
 import { compositeExportFrame } from "../runtime/exportComposite";
 import { resolve } from "../runtime/resolve";
-import { readBenchParams } from "./benchParams";
+import { readBenchParams, type BenchParams, type BenchTest } from "./benchParams";
 import { diffPixels, isUnstable, median, type PixelDiff } from "./benchStats";
 
 interface Mode {
@@ -31,6 +34,10 @@ interface Mode {
   webgpu: boolean;
   /** 1 = 毎フレーム完了を待つ。undefined = 既定（先行あり）。 */
   inFlight?: number;
+  /** false = 調整レイヤーの filter を今までの Canvas2D 経路で掛ける。 */
+  filters?: false;
+  /** true = 動画の提示待ちを修正前の動作に戻す。 */
+  oldVideoWait?: true;
 }
 
 const OLD: Mode = { id: "webgl2-old", label: "WebGL2・今まで", quads: false, webgpu: false };
@@ -47,7 +54,11 @@ const EXPORT_MODES: Mode[] = [
   { id: "webgpu-inflight", label: "WebGPU・新（待たない）", quads: true, webgpu: true },
 ];
 
+const NOW: Mode = { id: "new", label: "新", quads: true, webgpu: false };
+
 type Flags = {
+  __mafterGpuFilters?: boolean;
+  __mafterGpuFilterPasses?: number;
   __mafterGpuQuads?: boolean | "unrotated";
   __mafterWebGpuCompositor?: boolean;
   __mafterWebGpuFramesInFlight?: number;
@@ -56,10 +67,32 @@ type Flags = {
 };
 const flags = globalThis as Flags;
 
+let oldVideoWait = false;
+/** 捨てた通知の数。0 なら修正前の動作を再現できていない。 */
+let droppedVideoCallbacks = 0;
+/**
+ * 修正前の動画待ちを再現する。修正は「seek の直前に提示通知を登録する」ことなので、登録の直後に seek が
+ * 始まった通知だけを捨てれば、seek 後に登録する修正前と同じ待ち方になる。
+ */
+function installOldVideoWait(): void {
+  const proto = HTMLVideoElement.prototype;
+  const original = proto.requestVideoFrameCallback;
+  if (typeof original !== "function") return;
+  proto.requestVideoFrameCallback = function (cb) {
+    if (!oldVideoWait) return original.call(this, cb);
+    queueMicrotask(() => { if (this.seeking) droppedVideoCallbacks++; else original.call(this, cb); });
+    return 0;
+  };
+}
+
 function applyMode(m: Mode): void {
   flags.__mafterGpuQuads = m.quads;
   flags.__mafterWebGpuCompositor = m.webgpu;
   flags.__mafterWebGpuFramesInFlight = m.inFlight;
+  flags.__mafterGpuFilters = m.filters;
+  oldVideoWait = m.oldVideoWait === true;
+  droppedVideoCallbacks = 0;
+  flags.__mafterGpuFilterPasses = 0;
   flags.__mafterGpuQuadLayers = 0;
   flags.__mafterGpuCompositorFrames = 0;
   resetWebGpuCompositorStats();
@@ -101,7 +134,20 @@ function paint(alpha: boolean): Promise<Uint8Array> {
 
 interface Scene { name: string; label: string; comp: TimelineComposition }
 
-async function buildScenes(layers: number): Promise<{ project: Project; fs: MemoryFs; parity: Scene[]; speed: Scene }> {
+/** 1 つの比較。modes の先頭が基準（今までの方式）。 */
+interface Suite {
+  key: string;
+  title: string;
+  parity: { scenes: Scene[]; modes: Mode[]; frames: number[]; mask: "quads" | "border"; shown: string };
+  /** 合成だけの時間を測るシーン。 */
+  composite: { scenes: Scene[]; modes: Mode[] } | null;
+  export: { scene: Scene; modes: Mode[] };
+  frames: number;
+}
+
+interface World { project: Project; fs: MemoryFs; png: Component; opaque: Component }
+
+async function createWorld(): Promise<World> {
   const fs = new MemoryFs();
   const project = createProject({ name: "GPU bench" });
   const importImage = async (alpha: boolean): Promise<Component> => {
@@ -111,46 +157,136 @@ async function buildScenes(layers: number): Promise<{ project: Project; fs: Memo
     project.assets.push({ id, path, kind: "image", meta: { width: alpha ? 320 : 300, height: alpha ? 200 : 180, mime: "image/png" } });
     return { type: "image", props: { asset: id, fit: "contain" } };
   };
-  const png = await importImage(true);
-  const opaque = await importImage(false);
-  const solid = (r: number, g: number, b: number, a: number): Component =>
-    ({ type: "solid", props: { color: staticProp({ r, g, b, a }), size: staticProp(vec3(260, 150)) } });
+  return { project, fs, png: await importImage(true), opaque: await importImage(false) };
+}
 
-  const scene = (name: string, label: string, objects: SceneObject[], width = 640, height = 360): Scene => {
-    const comp: TimelineComposition = {
-      id: newObjectId(), name, kind: "timeline", width, height, fps: 30, duration: DURATION,
-      background: { r: 0.12, g: 0.1, b: 0.16, a: 1 }, objects,
-    };
-    project.compositions.push(comp);
-    return { name, label, comp };
+function addScene(w: World, name: string, label: string, objects: SceneObject[], width = 640, height = 360): Scene {
+  const comp: TimelineComposition = {
+    id: newObjectId(), name, kind: "timeline", width, height, fps: 30, duration: DURATION,
+    background: { r: 0.12, g: 0.1, b: 0.16, a: 1 }, objects,
   };
-  const move = tween(vec3(260.3, 150.7), vec3(400.9, 210.2));
-  const spin = { position: move, rotation: tween(vec3(0, 0, 7), vec3(0, 0, 64)) };
-  const parity = [
-    scene("solid-move", "単色・移動", [layer(solid(0.2, 0.8, 0.9, 1), 0, { position: move })]),
-    scene("solid-spin", "単色・回転", [layer(solid(0.9, 0.4, 0.1, 0.6), 0, spin)]),
-    scene("image-move", "画像・移動", [layer(png, 0, { position: move })]),
-    scene("image-spin", "画像・回転", [layer(opaque, 0, spin)]),
-    scene("mixed", "重ね・ブレンド", [
-      layer(solid(0.6, 0.5, 0.3, 1), 0, { position: staticProp(vec3(320, 180)) }),
-      layer(solid(0.9, 0.4, 0.1, 0.8), 1, spin, "multiply"),
-      layer(png, 2, spin),
-    ]),
-  ];
-  const speed = scene("speed", `1080p・動く画像${layers}枚`, Array.from({ length: layers }, (_, i) => {
+  w.project.compositions.push(comp);
+  return { name, label, comp };
+}
+
+function movingImages(w: World, layers: number): SceneObject[] {
+  return Array.from({ length: layers }, (_, i) => {
     const at = vec3(300 + (i % 8) * 150, 250 + (i % 3) * 200);
-    return layer(i % 2 ? opaque : png, i, {
+    return layer(i % 2 ? w.opaque : w.png, i, {
       position: tween(at, vec3(at.x + 120, at.y + 80)),
       rotation: tween(vec3(0, 0, i * 20), vec3(0, 0, i * 20 + 40)),
       scale: staticProp(vec3(1.6, 1.6, 1)),
     });
-  }), 1920, 1080);
-  return { project, fs, parity, speed };
+  });
+}
+
+function quadSuite(w: World, params: BenchParams): Suite {
+  const { png, opaque } = w;
+  const solid = (r: number, g: number, b: number, a: number): Component =>
+    ({ type: "solid", props: { color: staticProp({ r, g, b, a }), size: staticProp(vec3(260, 150)) } });
+  const move = tween(vec3(260.3, 150.7), vec3(400.9, 210.2));
+  const spin = { position: move, rotation: tween(vec3(0, 0, 7), vec3(0, 0, 64)) };
+  const speed = addScene(w, "speed", `1080p・動く画像${params.layers}枚`, movingImages(w, params.layers), 1920, 1080);
+  return {
+    key: "quads", title: "動く画像・単色のGPU描画（PR #81）", frames: params.frames,
+    parity: {
+      frames: [0, 9, 19], mask: "quads", shown: "webgl2-new",
+      modes: [...COMPOSITE_MODES, { id: "webgl2-unrotated", label: "WebGL2・回転だけ今まで", quads: "unrotated", webgpu: false }],
+      scenes: [
+        addScene(w, "solid-move", "単色・移動", [layer(solid(0.2, 0.8, 0.9, 1), 0, { position: move })]),
+        addScene(w, "solid-spin", "単色・回転", [layer(solid(0.9, 0.4, 0.1, 0.6), 0, spin)]),
+        addScene(w, "image-move", "画像・移動", [layer(png, 0, { position: move })]),
+        addScene(w, "image-spin", "画像・回転", [layer(opaque, 0, spin)]),
+        addScene(w, "mixed", "重ね・ブレンド", [
+          layer(solid(0.6, 0.5, 0.3, 1), 0, { position: staticProp(vec3(320, 180)) }),
+          layer(solid(0.9, 0.4, 0.1, 0.8), 1, spin, "multiply"),
+          layer(png, 2, spin),
+        ]),
+      ],
+    },
+    composite: { scenes: [speed], modes: COMPOSITE_MODES },
+    export: { scene: speed, modes: EXPORT_MODES },
+  };
+}
+
+function adjustment(z: number, ...effects: [type: string, props: Record<string, unknown>][]): SceneObject {
+  return {
+    ...layer({ type: "solid", props: {} }, z, {}), components: [], isAdjustment: true,
+    effects: effects.map(([type, props]) => ({ id: newObjectId(), type, enabled: true, props })),
+  };
+}
+
+function filterSuite(w: World, params: BenchParams): Suite {
+  const chroma: [string, Record<string, unknown>] = ["chromaSplit", { amount: 8, angle: 30, mode: "rgb" }];
+  const gradient: [string, Record<string, unknown>] = ["gradientMap", { preset: "cyber", amount: 0.28, phase: 251 }];
+  const mosaic: [string, Record<string, unknown>] = ["mosaicLite", { blockSize: 10 }];
+  const blur = (blurriness: number): [string, Record<string, unknown>] => ["blur", { blurriness }];
+  // 整数位置の静止画だけを背面にして、filter 以外の描き方の差を混ぜない。
+  const still = (...adj: SceneObject[]) => [
+    layer(w.opaque, 0, { position: staticProp(vec3(20, 20)), scale: staticProp(vec3(2, 2, 1)) }),
+    layer(w.png, 1, { position: staticProp(vec3(330, 170)) }), ...adj,
+  ];
+  const parity = (name: string, label: string, ...adj: SceneObject[]) => addScene(w, name, label, still(...adj));
+  const speed = (name: string, label: string, ...adj: SceneObject[]) =>
+    addScene(w, name, label, [...movingImages(w, params.layers), ...adj], 1920, 1080);
+  const modes: Mode[] = [{ ...NOW, id: "old", label: "今まで", filters: false }, NOW];
+  const stacked = speed("stacked", "色ずれ＋色変換、モザイク、ぼかし6の3枚重ね",
+    adjustment(100, chroma, gradient), adjustment(101, mosaic), adjustment(102, blur(6)));
+  return {
+    key: "filters", title: "調整レイヤーのGPU化（PR #83）", frames: Math.min(params.frames, 30),
+    parity: {
+      frames: [0], mask: "border", shown: "new", modes,
+      scenes: [
+        parity("chromaSplit", "色ずれ", adjustment(100, chroma)),
+        parity("gradientMap", "色変換", adjustment(100, gradient)),
+        parity("mosaicLite", "モザイク", adjustment(100, mosaic)),
+        parity("blur6", "ぼかし 6", adjustment(100, blur(6))),
+        parity("blur43", "ぼかし 43", adjustment(100, blur(43))),
+        parity("stacked", "3枚重ね", adjustment(100, chroma, gradient), adjustment(101, mosaic), adjustment(102, blur(6))),
+      ],
+    },
+    composite: {
+      modes,
+      scenes: [
+        stacked,
+        speed("chroma-gradient", "色ずれ＋色変換", adjustment(100, chroma, gradient)),
+        speed("mosaicLite", "モザイク", adjustment(100, mosaic)),
+        speed("blur6", "ぼかし 6", adjustment(100, blur(6))),
+        speed("blur43", "ぼかし 43", adjustment(100, blur(43))),
+      ],
+    },
+    export: { scene: stacked, modes },
+  };
+}
+
+async function videoSuite(w: World, params: BenchParams): Promise<Suite> {
+  // 動画素材もこの場で書き出して作る（H.264。使えない環境では webm）。
+  const make = addScene(w, "footage", "素材", movingImages(w, 8), 1920, 1080);
+  applyMode(NOW);
+  let made = await exportComposition(w.project, make.comp.id, w.fs, { range: [0, 60], fps: 30, scale: 2 / 3, format: "mp4", alpha: false }, () => {});
+  if (made.format !== "mp4") {
+    made = await exportComposition(w.project, make.comp.id, w.fs, { range: [0, 60], fps: 30, scale: 2 / 3, format: "webm", alpha: false }, () => {});
+  }
+  if (made.format === "png-seq") throw new Error(`動画素材を作れません: ${made.fallbackReason ?? ""}`);
+  const id = newObjectId();
+  const path = `assets/${id}.${made.format}`;
+  await w.fs.write(path, new Uint8Array(await made.blob.arrayBuffer()));
+  w.project.assets.push({ id, path, kind: "video", meta: {
+    footageKind: "native", width: 1280, height: 720, duration: 2, mime: `video/${made.format}` } });
+  const video: Component = { type: "video", props: { asset: id, fit: "contain", trimStart: 0, gain: staticProp(0) } };
+  const scene = addScene(w, "video", `720p動画1本（${made.format === "mp4" ? "H.264" : "VP9"}）`, [layer(video, 0, {})], 1280, 720);
+  const modes: Mode[] = [{ ...NOW, id: "old", label: "今まで", oldVideoWait: true }, NOW];
+  return {
+    key: "video", title: "動画の空待ち（PR #83）", frames: Math.min(params.frames, 20),
+    parity: { scenes: [scene], modes, frames: [0, 1, 2, 3, 8, 14, 29, 30], mask: "border", shown: "new" },
+    composite: null,
+    export: { scene, modes },
+  };
 }
 
 // ─── 計測 ─────────────────────────────────────────────────────────────────────
 
-interface FrameRun { ms: number[]; pixels: ImageData[]; edges: Uint8Array[]; quads: number; gpuFrames: number; failures: Record<string, number> }
+interface FrameRun { ms: number[]; pixels: ImageData[]; edges: Uint8Array[]; quads: number; filterPasses: number; gpuFrames: number; failures: Record<string, number> }
 
 /** 四角形の辺から 1.5px 以内を 1 にしたマスク（「縁」と「内側」の差を分けて報告するため）。 */
 function edgeMask(layers: ReturnType<Awaited<ReturnType<typeof createCompFrameCaptureContext>>["renderer"]["getExportLayers"]>, w: number, h: number): Uint8Array {
@@ -171,17 +307,27 @@ function edgeMask(layers: ReturnType<Awaited<ReturnType<typeof createCompFrameCa
   return mask;
 }
 
+/** 画面端から 10px 以内。色ずれは端の列だけ差が大きくなるので分ける。 */
+function borderMask(w: number, h: number): Uint8Array {
+  const mask = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (x < 10 || y < 10 || x >= w - 10 || y >= h - 10) mask[y * w + x] = 1;
+  }
+  return mask;
+}
+
 /** 書き出しと同じ合成を 1 フレームずつ行う。keep = 画素を残す（比較用）。残さないときは 1px だけ読んで GPU の完了を待つ。 */
-async function runFrames(project: Project, fs: MemoryFs, comp: TimelineComposition, mode: Mode, frames: number[], keep: boolean): Promise<FrameRun> {
+async function runFrames(project: Project, fs: MemoryFs, comp: TimelineComposition, mode: Mode, frames: number[], keep: Suite["parity"]["mask"] | false): Promise<FrameRun> {
   applyMode(mode);
   const ctx = await createCompFrameCaptureContext(project, comp.id, fs, { textQuality: "precise" });
-  const out: FrameRun = { ms: [], pixels: [], edges: [], quads: 0, gpuFrames: 0, failures: {} };
+  const out: FrameRun = { ms: [], pixels: [], edges: [], quads: 0, gpuFrames: 0, filterPasses: 0, failures: {} };
   const b = comp.background!;
   const bg = `rgba(${[b.r, b.g, b.b].map((v) => Math.round(v * 255)).join(",")},${b.a})`;
   try {
     const draw = async (f: number) => {
       ctx.renderer.renderFrame(resolve(comp, f, { expressions: ctx.evaluator }), f);
       await ctx.renderer.flushRasterEffects();
+      await ctx.renderer.flushVideoFrames();
       await Promise.all([...ctx.renderer.getRoot()!.querySelectorAll("img")].map((i) => i.decode()));
       const t0 = performance.now();
       const c = await compositeExportFrame(ctx.renderer, ctx.nw, ctx.nh, ctx.nw, ctx.nh, bg, {
@@ -190,13 +336,15 @@ async function runFrames(project: Project, fs: MemoryFs, comp: TimelineCompositi
       });
       const px = c.getContext("2d")!.getImageData(0, 0, keep ? c.width : 1, keep ? c.height : 1);
       out.ms.push(performance.now() - t0);
-      if (keep) { out.pixels.push(px); out.edges.push(edgeMask(ctx.renderer.getExportLayers(), ctx.nw, ctx.nh)); }
+      if (keep) { out.pixels.push(px); out.edges.push(
+        keep === "quads" ? edgeMask(ctx.renderer.getExportLayers(), ctx.nw, ctx.nh) : borderMask(ctx.nw, ctx.nh)); }
     };
     await draw(frames[0]!); // 素材の初回転送と shader 準備は数えない
     out.ms = []; out.pixels = []; out.edges = [];
     applyMode(mode);
     for (const f of frames) await draw(f);
     const st = getWebGpuCompositorStats();
+    out.filterPasses = (flags.__mafterGpuFilterPasses ?? 0) / frames.length;
     out.quads = (flags.__mafterGpuQuadLayers ?? 0) / frames.length;
     out.gpuFrames = mode.webgpu ? st.frames : flags.__mafterGpuCompositorFrames ?? 0;
     out.failures = { ...st.failures };
@@ -208,7 +356,7 @@ async function runFrames(project: Project, fs: MemoryFs, comp: TimelineCompositi
   }
 }
 
-interface ExportRun { ms: number; format: string; quads: number; gpuFrames: number; deferred: number; settleMs: number; failures: Record<string, number>; fallbackReason?: string }
+interface ExportRun { ms: number; droppedVideoCallbacks: number; format: string; quads: number; filterPasses: number; gpuFrames: number; deferred: number; settleMs: number; failures: Record<string, number>; fallbackReason?: string }
 
 async function runExport(project: Project, fs: MemoryFs, comp: TimelineComposition, mode: Mode, format: ExportConfig["format"], frames: number): Promise<ExportRun> {
   applyMode(mode);
@@ -217,7 +365,8 @@ async function runExport(project: Project, fs: MemoryFs, comp: TimelineCompositi
   const ms = performance.now() - t0;
   const st = getWebGpuCompositorStats();
   return {
-    ms: Math.round(ms), format: r.format, quads: (flags.__mafterGpuQuadLayers ?? 0) / frames,
+    ms: Math.round(ms), droppedVideoCallbacks, format: r.format, quads: (flags.__mafterGpuQuadLayers ?? 0) / frames,
+    filterPasses: (flags.__mafterGpuFilterPasses ?? 0) / frames,
     gpuFrames: mode.webgpu ? st.frames : flags.__mafterGpuCompositorFrames ?? 0,
     deferred: st.deferredFrames, settleMs: Math.round(st.settleMs), failures: { ...st.failures },
     ...(r.fallbackReason ? { fallbackReason: r.fallbackReason } : {}),
@@ -283,6 +432,97 @@ function preview(label: string, a: ImageData, b: ImageData): HTMLElement {
   return box;
 }
 
+type CompositeRow = { ms: number; quads: number; filterPasses: number; gpuFrames: number; failures: Record<string, number>; all: number[] };
+type ExportRow = ExportRun & { all: number[] };
+
+async function runSuite(
+  w: World, suite: Suite, params: BenchParams, webgpu: boolean, say: (text: string) => void,
+): Promise<{ data: Record<string, unknown>; unstable: boolean; view: HTMLElement }> {
+  const usable = (modes: Mode[]) => modes.filter((m) => webgpu || !m.webgpu);
+  const { project, fs } = w;
+
+  // 1. 見た目: 先頭の方式（今まで）を基準に差を見る。
+  const [base, ...others] = usable(suite.parity.modes) as [Mode, ...Mode[]];
+  const diff: Record<string, Record<string, PixelDiff & { quads: number; filterPasses: number; gpuFrames: number }>> = {};
+  const nextFrameMax: Record<string, number> = {};
+  const previews: HTMLElement[] = [];
+  for (const [i, s] of suite.parity.scenes.entries()) {
+    say(`見た目の差を確認中… ${i + 1}/${suite.parity.scenes.length}`);
+    const { frames, mask } = suite.parity;
+    const a = await runFrames(project, fs, s.comp, base, frames, mask);
+    // 隣のコマとの差。小さすぎると、コマの取り違えを見つけられない。
+    if (frames.length > 1) {
+      const d = diffPixels(a.pixels.slice(1), a.pixels.slice(0, -1), a.edges.slice(1));
+      nextFrameMax[s.name] = Math.max(d.edge, d.inner);
+    }
+    const row: (typeof diff)[string] = (diff[s.name] = {});
+    for (const m of others) {
+      const r = await runFrames(project, fs, s.comp, m, frames, mask);
+      row[m.id] = { ...diffPixels(a.pixels, r.pixels, a.edges), quads: r.quads, filterPasses: r.filterPasses, gpuFrames: r.gpuFrames };
+      const at = frames.length >> 1;
+      if (m.id === suite.parity.shown) previews.push(preview(s.label, a.pixels[at]!, r.pixels[at]!));
+    }
+  }
+
+  // 2. 合成だけの 1 フレーム時間。GPU のクロック変動が片方に偏らないよう交互に測る。
+  const composite: Record<string, Record<string, CompositeRow>> = {};
+  const list = Array.from({ length: suite.frames }, (_, i) => i % 30);
+  for (const s of suite.composite?.scenes ?? []) {
+    const rows: Record<string, CompositeRow> = (composite[s.name] = {});
+    const samples: Record<string, number[]> = {};
+    for (let k = 0; k < params.runs; k++) for (const m of usable(suite.composite!.modes)) {
+      say(`合成の速さを計測中… ${s.label} ${k + 1}/${params.runs}（${m.label}）`);
+      const r = await runFrames(project, fs, s.comp, m, list, false);
+      (samples[m.id] ??= []).push(...r.ms);
+      rows[m.id] = { ms: +median(samples[m.id]!).toFixed(2), quads: r.quads, filterPasses: r.filterPasses, gpuFrames: r.gpuFrames,
+        failures: r.failures, all: [...(rows[m.id]?.all ?? []), +median(r.ms).toFixed(2)] };
+    }
+  }
+
+  // 3. 書き出し全体。最初の 1 周は準備運動として捨てる。
+  const exports: Record<string, Record<string, ExportRow>> = {};
+  const exportModes = usable(suite.export.modes);
+  for (const format of params.formats) {
+    const runs: Record<string, ExportRun[]> = {};
+    for (let k = 0; k <= params.runs; k++) for (const m of exportModes) {
+      say(`${format} 書き出しを計測中… ${k}/${params.runs}（${m.label}）`);
+      const r = await runExport(project, fs, suite.export.scene.comp, m, format, suite.frames);
+      if (k > 0) (runs[m.id] ??= []).push(r);
+    }
+    exports[format] = Object.fromEntries(Object.entries(runs).map(([id, rs]) => {
+      const sorted = [...rs].sort((x, y) => x.ms - y.ms);
+      return [id, { ...sorted[sorted.length >> 1]!, all: rs.map((r) => r.ms) }];
+    }));
+  }
+
+  const view = el("section");
+  view.append(el("h2", suite.title, "margin-top:32px"));
+  const ratio = (from: number, v: number) => `${(from / v).toFixed(2)}倍`;
+  for (const s of suite.composite?.scenes ?? []) {
+    const modes = usable(suite.composite!.modes), rows = composite[s.name]!;
+    view.append(el("h3", `合成の速さ: ${s.label}（1フレーム）`), table(["方式", "時間", "今までの速さとの比"],
+      modes.map((m) => [m.label, `${rows[m.id]!.ms} ms`, ratio(rows[modes[0]!.id]!.ms, rows[m.id]!.ms)])));
+  }
+  for (const [format, rows] of Object.entries(exports)) {
+    view.append(el("h3", `${format} 書き出し: ${suite.export.scene.label}（${suite.frames}フレーム）`),
+      table(["方式", "時間", "今までの速さとの比", "出力"], exportModes.map((m) => [
+        m.label, `${rows[m.id]!.ms} ms`, ratio(rows[exportModes[0]!.id]!.ms, rows[m.id]!.ms),
+        rows[m.id]!.format === format ? "OK" : `${rows[m.id]!.format} に変更された`])));
+  }
+  const edgeName = suite.parity.mask === "quads" ? "縁" : "画面端";
+  view.append(el("h3", "見た目の差（255段階での最大差）"), table(["シーン", ...others.map((m) => m.label)],
+    suite.parity.scenes.map((s) => [s.label, ...others.map((m) => {
+      const d = diff[s.name]![m.id]!;
+      return `${edgeName} ${d.edge} / 内側 ${d.inner}`;
+    })])), ...previews);
+  return {
+    data: { frames: suite.frames, diff_vs_old: diff, nextFrameMax, ...(suite.composite ? { composite_ms_per_frame: composite } : {}), export: exports },
+    // 同じ方式の測定が回ごとに 1.5 倍以上違うなら、他の処理の負荷などで揺れていて比べられない。
+    unstable: [...Object.values(composite), ...Object.values(exports)].some((g) => Object.values(g).some((r) => isUnstable(r.all))),
+    view,
+  };
+}
+
 export async function runGpuBench(root: HTMLElement, search: string): Promise<void> {
   const params = readBenchParams(search);
   document.title = "GPUベンチ — Mafter Effect";
@@ -290,90 +530,48 @@ export async function runGpuBench(root: HTMLElement, search: string): Promise<vo
   const status = el("p", "準備中…", "font-size:18px;font-weight:bold");
   status.setAttribute("role", "status");
   const body = el("div");
+  const nav = el("nav");
+  const links: [string, string][] = [
+    ["調整レイヤーと動画（PR #83）", "/?bench=gpu&tests=filters,video"],
+    ["動く画像・単色（PR #81）", "/?bench=gpu&tests=quads"],
+    // 文字の比較ページはテスト用サイトにだけ置く（リポジトリには入れない）。
+    ...(import.meta.env.VITE_BENCH_BUILD ? [["文字のGPU描画（試作の比較）", "/text-gpu-bench"] as [string, string]] : []),
+  ];
+  for (const [label, href] of links) {
+    const a = el("a", label, "display:inline-block;margin-right:20px;color:#8cf");
+    a.href = href;
+    nav.append(a);
+  }
   root.replaceChildren(
     el("h1", "GPUベンチ", "font-size:22px;margin:0"),
     el("p", "開いたまま、このタブを表示しておいてください。保存済みのプロジェクトには触れません。", "color:#bbb"),
-    status, body,
+    nav, status, body,
   );
   let hidden = document.hidden;
   document.addEventListener("visibilitychange", () => { hidden ||= document.hidden; });
 
-  const report: Record<string, unknown> = { bench: "gpu", v: 1, params };
+  const report: Record<string, unknown> = { bench: "gpu", v: 2, params };
   try {
     registerBuiltinComponents();
     registerBuiltinEffects();
     report.env = await environment();
-    const { project, fs, parity, speed } = await buildScenes(params.layers);
+    const w = await createWorld();
     const webgpu = await ensureWebGpuCompositor();
     report.webgpuOutput = webgpu ? getWebGpuCompositorStats().output : "unavailable";
-    const usable = (modes: Mode[]) => modes.filter((m) => webgpu || !m.webgpu);
-
-    // 1. 見た目: 今までの WebGL2（既定）を基準に、新しい描き方との差を見る。
-    const parityModes: Mode[] = usable([
-      ...COMPOSITE_MODES.slice(1),
-      { id: "webgl2-unrotated", label: "WebGL2・回転だけ今まで", quads: "unrotated", webgpu: false },
-    ]);
-    const diffs: Record<string, Record<string, PixelDiff & { quads: number; gpuFrames: number }>> = {};
-    const previews: HTMLElement[] = [];
-    for (const [i, s] of parity.entries()) {
-      status.textContent = `1/3 見た目の差を確認中… ${i + 1}/${parity.length}`;
-      const base = await runFrames(project, fs, s.comp, OLD, [0, 9, 19], true);
-      const row: (typeof diffs)[string] = (diffs[s.name] = {});
-      for (const m of parityModes) {
-        const r = await runFrames(project, fs, s.comp, m, [0, 9, 19], true);
-        row[m.id] = { ...diffPixels(base.pixels, r.pixels, base.edges), quads: r.quads, gpuFrames: r.gpuFrames };
-        if (m.id === "webgl2-new") previews.push(preview(s.label, base.pixels[1]!, r.pixels[1]!));
-      }
+    installOldVideoWait();
+    const suites: Record<BenchTest, () => Suite | Promise<Suite>> = {
+      quads: () => quadSuite(w, params), filters: () => filterSuite(w, params), video: () => videoSuite(w, params),
+    };
+    let unstable = false;
+    for (const [i, test] of params.tests.entries()) {
+      const suite = await suites[test]();
+      const r = await runSuite(w, suite, params, webgpu, (t) => { status.textContent = `${i + 1}/${params.tests.length} ${suite.title}: ${t}`; });
+      report[suite.key] = r.data;
+      unstable ||= r.unstable;
+      body.append(r.view);
     }
-    report.diff_vs_webgl2_old = diffs;
-
-    // 2. 合成だけの 1 フレーム時間。GPU のクロック変動が片方に偏らないよう交互に測る。
-    const frames = Array.from({ length: params.frames }, (_, i) => i % 30);
-    const comp: Record<string, { ms: number; quads: number; gpuFrames: number; failures: Record<string, number>; all: number[] }> = {};
-    const samples: Record<string, number[]> = {};
-    for (let k = 0; k < params.runs; k++) for (const m of usable(COMPOSITE_MODES)) {
-      status.textContent = `2/3 合成の速さを計測中… ${k + 1}/${params.runs}（${m.label}）`;
-      const r = await runFrames(project, fs, speed.comp, m, frames, false);
-      (samples[m.id] ??= []).push(...r.ms);
-      comp[m.id] = { ms: +median(samples[m.id]!).toFixed(2), quads: r.quads, gpuFrames: r.gpuFrames, failures: r.failures,
-        all: [...(comp[m.id]?.all ?? []), +median(r.ms).toFixed(2)] };
-    }
-    report.composite_ms_per_frame = comp;
-
-    // 3. 書き出し全体。最初の 1 周は準備運動として捨てる。
-    const exports: Record<string, Record<string, ExportRun & { all: number[] }>> = {};
-    for (const format of params.formats) {
-      const runs: Record<string, ExportRun[]> = {};
-      for (let k = 0; k <= params.runs; k++) for (const m of usable(EXPORT_MODES)) {
-        status.textContent = `3/3 ${format} 書き出しを計測中… ${k}/${params.runs}（${m.label}）`;
-        const r = await runExport(project, fs, speed.comp, m, format, params.frames);
-        if (k > 0) (runs[m.id] ??= []).push(r);
-      }
-      exports[format] = Object.fromEntries(Object.entries(runs).map(([id, rs]) => {
-        const sorted = [...rs].sort((a, b) => a.ms - b.ms);
-        return [id, { ...sorted[sorted.length >> 1]!, all: rs.map((r) => r.ms) }];
-      }));
-    }
-    report.export = exports;
     report.tabWasHidden = hidden;
-    // 同じ方式の測定が回ごとに 1.5 倍以上違うなら、他の処理の負荷などで揺れていて比べられない。
-    const unstable = [comp, ...Object.values(exports)].some((g) => Object.values(g).some((r) => isUnstable(r.all)));
     report.unstable = unstable;
-
-    const ratio = (base: number, v: number) => `${(base / v).toFixed(2)}倍`;
-    const speedRows = usable(COMPOSITE_MODES).map((m) =>
-      [m.label, `${comp[m.id]!.ms} ms`, ratio(comp[OLD.id]!.ms, comp[m.id]!.ms)]);
-    body.append(el("h2", `合成の速さ（${speed.label}・1フレーム）`), table(["方式", "時間", "今までの速さとの比"], speedRows));
-    for (const [format, r] of Object.entries(exports)) {
-      body.append(el("h2", `${format} 書き出し（${params.frames}フレーム）`), table(["方式", "時間", "今までの速さとの比", "出力"],
-        usable(EXPORT_MODES).map((m) => [m.label, `${r[m.id]!.ms} ms`, ratio(r[OLD.id]!.ms, r[m.id]!.ms),
-          r[m.id]!.format === format ? "OK" : `${r[m.id]!.format} に変更された`])));
-    }
-    body.append(el("h2", "見た目の差（255段階での最大差）"), table(["シーン", ...parityModes.map((m) => m.label)],
-      parity.map((s) => [s.label, ...parityModes.map((m) => {
-        const d = diffs[s.name]![m.id]!;
-        return `縁 ${d.edge} / 内側 ${d.inner}`;
-      })])), ...previews);
     status.textContent = hidden ? "完了（途中でタブが隠れたので、速さは不正確かもしれません）"
       : unstable ? "完了（測るたびに速さが大きく変わりました。ほかの重い処理を止めて、もう一度開くと正確になります）" : "完了。下のボタンで結果をコピーして貼ってください。";
     report.ok = true;

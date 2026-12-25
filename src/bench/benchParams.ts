@@ -1,4 +1,7 @@
+export type BenchTest = "quads" | "filters" | "video";
+
 export interface BenchParams {
+  tests: BenchTest[];
   layers: number;
   frames: number;
   runs: number;
@@ -12,8 +15,11 @@ export function readBenchParams(search: string): BenchParams {
     const v = Number(q.get(key) || fallback);
     return Number.isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : fallback;
   };
+  const tests = (q.get("tests") ?? "").split(",")
+    .filter((t): t is BenchTest => t === "quads" || t === "filters" || t === "video");
   const formats = (q.get("formats") ?? "").split(",").filter((f): f is "webm" | "mp4" => f === "webm" || f === "mp4");
   return {
+    tests: tests.length ? [...new Set(tests)] : ["quads"],
     layers: int("layers", 8, 1, 64),
     frames: int("frames", 60, 1, 120),
     runs: int("runs", 3, 1, 10),

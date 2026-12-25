@@ -4,9 +4,9 @@ import { diffPixels, isUnstable, median } from "../src/bench/benchStats";
 
 describe("gpu bench", () => {
   it("URL 引数の既定値と範囲外の値", () => {
-    expect(readBenchParams("?bench=gpu")).toEqual({ layers: 8, frames: 60, runs: 3, formats: ["webm", "mp4"] });
-    expect(readBenchParams("?layers=9999&frames=abc&runs=-2&formats=mp4,exe,mp4"))
-      .toEqual({ layers: 64, frames: 60, runs: 1, formats: ["mp4"] });
+    expect(readBenchParams("?bench=gpu")).toEqual({ tests: ["quads"], layers: 8, frames: 60, runs: 3, formats: ["webm", "mp4"] });
+    expect(readBenchParams("?tests=video,x,filters,video&layers=9999&frames=abc&runs=-2&formats=mp4,exe,mp4"))
+      .toEqual({ tests: ["video", "filters"], layers: 64, frames: 60, runs: 1, formats: ["mp4"] });
   });
   it("縁と内側の差を分ける", () => {
     const a = { data: new Uint8ClampedArray(8) };
