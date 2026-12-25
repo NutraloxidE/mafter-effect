@@ -2529,23 +2529,26 @@ interface EffectDef {
 - `amplitude === 0` は `null`。`feDisplacementMap scale = 2·amplitude`（変位 = `scale·(channel−0.5)` ゆえ半径方向振幅 `amplitude` px）。
 - **preview↔export 一致（INV-2）**: displacement raster パイプライン（`runDirectSvgDisplacePipeline` → `rasterizeFilteredImage`）で先に displaced canvas を焼き、export はその canvas を `inlineCanvasBitmaps` で bake するため**同一ピクセル**（実測 alpha-coverage diff 0）。
 
-#### `opticsCompensation` — Optics Compensation（AE 相当・live）
+#### `opticsCompensation` — Optics Compensation（レンズ補正 / ディストーション・live）
 
 | param key | label | kind | default | range | animatable |
 |---|---|---|---|---|---|
-| `fieldOfView` | Field Of View | scalar | `50` | 0..170, step 0.1 | ✅ |
+| `fieldOfView` | Field Of View | scalar | `50` | -1440..1440, step 0.1 | ✅ |
 | `reverse` | Reverse Lens Distortion | bool | `false` | — | ❌ |
+| `orientation` | FOV Orientation | enum | `"horizontal"` | `horizontal` / `vertical` / `diagonal` | ❌ |
 | `centerX` | Center X | scalar | `0.5` | 0..1, step 0.01 | ✅ |
 | `centerY` | Center Y | scalar | `0.5` | 0..1, step 0.01 | ✅ |
 | `quality` | Quality | scalar | `1` | 0.1..1, step 0.05 | ✅ |
 
-- `apply` → `{ kind: "svg", primitives }`。ripple 同型の **2D ベクトル PNG map**（`opticsCompensationDisplaceMap` → `feImage` → `feDisplacementMap`）。**等距離 fisheye ↔ rectilinear** 写像（半角 `θ = fieldOfView·π/360`）:
-  - forward（`reverse=false`）: `rn' = tan(θ·rn)/tan(θ)`（fisheye 付与）
-  - reverse（`reverse=true`）: `rn' = atan(rn·tan(θ))/θ`（fisheye 除去）
-  - 変位は半径方向 `(dx,dy)/dist · (rn'−rn)·rMax`。`scale = 2·rMax·max|rn'−rn|`（rn∈[0,1] の解析最大・四隅 rn=1 では 0）。
-- **`executionPath`: `"live"`** / **`previewBakeRequired`: `false`** / **`LIVE_DISPLACEMENT_EFFECT_TYPES`**（§27.12・raster capture 対象外）。
-- filter region = layer bounds `(0,0,w,h)` クランプ（§27.12 改定3）。
-- **非目標**: AE ピクセル完全一致、**Resize**（reverse 時のレイヤー拡大・端クリップは Phase 2）、色収差、カメラプロファイル。
+- **改定（2026-12-25・ユーザー要望）**: 写像を MV リポジトリ（`mv-kawaii-future-bassmusic`）の `resources/shared/lens-distortion.wgsl` と同じ式にした。同じ値なら同じ歪みになる。式の正本は [`lensDistortion.ts`](../src/runtime/lensDistortion.ts)。
+  - 半径 `r` は `orientation` の軸の半分を 1 とする px 空間の距離、`h` は FOV の半角。`reverse=false` は `atan(r·tan h)/h`、`reverse=true` は `tan(r·h)/tan h`。
+  - **FOV が負なら `reverse` を反転**する。170 度を超える `tan` 側は 179.9 度へなめらかに近づけ、`atan` 側は `atan(r·a)/a`（`a` = FOV の半角、上限なし）で伸ばし続ける。
+  - **自動ズーム**: 歪めた画が素材の外を読まない最小の倍率で拡大する。黒い縁や透明な縁は出ない。倍率は CPU で 1 回だけ求める（MV は画素ごとに 24 回の二分探索をする。結果は同じ）。
+- **旧版との違い**: `reverse` の向きが旧版と逆で、自動ズームも旧版には無い。既存作品のこの effect は見た目が変わる。
+- **GPU 描画**（§27.14）は式をそのまま shader で計算する。
+- **DOM 描画**は `feImage` の PNG map → `feDisplacementMap`。8bit の map は大きな変位で段が見えるため、変位が大きいほど写像を最大 4 段に分けて順に掛ける（段の合成は元の写像と一致する）。
+- **`executionPath`: `"live"`** / **`previewBakeRequired`: `false`** / **`LIVE_DISPLACEMENT_EFFECT_TYPES`**（§27.12・raster capture 対象外）。filter region = layer bounds `(0,0,w,h)` クランプ（§27.12 改定3）。
+- **非目標**: AE ピクセル完全一致、Resize、Optimal Pixels、色収差。
 - `fieldOfView === 0` は `null`（恒等）。
 
 #### §27.4 ディストーション軽量化ノブ（`quality`）— 確定
@@ -2987,11 +2990,11 @@ HTML（live）再生でディストーション 3 種（`wave` / `ripple` / `tur
   - **対象外（従来の canvas 経路）**: 非 normal blend、SVG / GIF、縦横とも 0.5 倍以下に縮む画像（Chrome が縮小済みの復号画像から描くため再現できない）、GPU の最大 texture 寸法または保持予算を超える画像。video・文字・HTML も従来どおり。
   - **画素の基準**: 四角形の内側と、回転していない縁は Canvas2D に合わせる。回転していない画像の縁は、Canvas2D が CPU で描く環境では整数 px に丸め、GPU で描く環境では丸めない（起動後に 1 回実測して選ぶ）。GPU で描く Canvas2D は縁の濃さが 8 段階なので、小数 px の縁は回転していなくても連続値とずれる。回転した縁の濃さは Canvas2D 自身が CPU 描画と GPU 描画で最大 64/255 違うため完全一致を求めず（ユーザー決定 2026-12-24）、`bench-gpu-quads.mjs` で内側と縁を分けて検査する。
   - **切り分け**: `globalThis.__mafterGpuQuads = false` で全て従来経路、`"unrotated"` で回転したレイヤだけ従来経路に戻る（非直列化）。描いた数は `globalThis.__mafterGpuQuadLayers`。
-- **調整レイヤーの CSS/SVG filter を GPU で掛ける（WebGL2・2026-12-24）**: GPU 合成対象フレームで、`blur` / `chromaSplit` / `gradientMap` / `mosaicLite` を accumulator への shader pass として実行する（[`gpuFilters.ts`](../src/runtime/compositor/gpuFilters.ts)）。背面の PNG 化・SVG 画像の復号・読み戻しをしない。
+- **調整レイヤーの CSS/SVG filter を GPU で掛ける（WebGL2・2026-12-24、2026-12-25 改定）**: GPU 合成対象フレームで、§27.14 の effect を accumulator への shader pass として実行する（[`gpuFilters.ts`](../src/runtime/compositor/gpuFilters.ts)）。背面の PNG 化・SVG 画像の復号・読み戻しをしない。
   - **適用順と領域**: CPU 経路と同じ pre → raster → post の順。画面外は透明として扱う（blur の画面端が暗くなる従来の export の画を変えない）。
-  - **対象外（フレーム全体を従来の Canvas2D 経路で描く）**: 上記以外の filter effect が 1 つでもある、`mosaicLite` の block が 64 超、CPU で GL を実行する環境（SwiftShader 等。広い blur が Chrome の filter より遅い）。ネスト comp 内の調整・PNG 連番・透過書き出し・preview・bundle player も従来どおり。WebGPU backend は pass を持たず、対象フレームは WebGL2 で描く。
+  - **対象外（フレーム全体を従来の Canvas2D 経路で描く）**: §27.14 に無い filter effect（plugin 等）が 1 つでもある、CPU で GL を実行する環境（SwiftShader 等）。Canvas2D 経路で合成するフレーム（PNG 連番・透過書き出し・ネスト comp 内の調整）でも、effect だけは GPU で掛けて読み戻す。bundle player は従来どおり。WebGPU backend は pass を持たず、対象フレームは WebGL2 で描く。
   - **何も掛からない調整**（全 effect が無効、または blur の値が 0 など）は素通しとして GPU 合成に残す。
-  - **画素の基準**: CPU 経路と画面の内側で maxAbs 8 / mean 0.75 以内（`bench-gpu-filter-parity.mjs`）。`chromaSplit` のずれ量が整数でないとき、画面端の列だけはこれを超える差が残る。
+  - **画素の基準**: §27.14。
   - **切り分け**: `globalThis.__mafterGpuFilters = false` で常に従来経路、`true` で環境によらず GPU（非直列化）。実行した effect 数は `globalThis.__mafterGpuFilterPasses`。
 - **WebGPU compositor（#78 Phase 2・実験・既定 OFF・2026-12-13）**: GPU 合成対象フレーム（WebGL2 compositor と同じ eligibility）で、実行時フラグ `globalThis.__mafterWebGpuCompositor = true` のときだけ [`WebGpuCompositor.ts`](../src/runtime/compositor/WebGpuCompositor.ts) を WebGL2 より先に試す。**既定は WebGL2 のまま**（実 GPU 計測で WebGPU が全 fixture で遅かったため・既定化は parity と速度の実機確認後に判断）。backend 選択は `project.json` に保存しない。
   - **合成式**: WebGL2 blend shader の WGSL 移植（straight source・premultiplied accumulator・15 blend mode と mosaic）。normal は固定機能の premultiplied source-over（連続する normal は 1 render pass にまとめる）、それ以外は blend shader で流す。parity の基準は Canvas2D（CPU）で許容差は WebGL2 と同じ（maxAbs 3 / mean 0.5）。
@@ -3286,6 +3289,21 @@ interface PreviewCacheSettings {
 - **Pipeline UI**: 通常レイヤー + `mosaicLite` / Fast* のみ → `live`。full displacement / `mosaic` → `raster`（reason: 自己 capture・ドリフト回避 / buffer 処理）。
 - **`compNeedsAutoPreviewCache`**: `mosaicLite` / fast-only comp は **Auto Cache 対象外**（live・per-frame raster ではない）。full displacement / `mosaic` comp は対象。
 - **再生 UX 補助**: `holdLastRaster` — raster 完了まで前フレームの canvas を保持（full displacement / raster 調整向け）。`draftPlayback` モード（RAF バイパス等）は §28.9 と独立。
+
+### §27.14 軽量 GPU effect（2026-12-25）
+
+MV リポジトリの「1 枚の絵に、画面 1 回ずつの shader pass を順に掛ける」方式を builtin effect に広げる。実装は [`gpuFilters.ts`](../src/runtime/compositor/gpuFilters.ts)（op への変換と実行）と [`gpuFilterShaders.ts`](../src/runtime/compositor/gpuFilterShaders.ts)。
+
+- **使う場所**: export の調整レイヤー（§27.4.1）、通常レイヤー / Raster 調整の displacement の焼き込み（`applyFilterChainToBuffer`）。プレビューと bundle player の live effect は、従来どおり CSS/SVG filter。GL を CPU で実行する環境では GPU 版を使わない。
+- **対象**: `pixelSorter` 以外の builtin effect すべて。plugin effect は対象外で、従来経路で描く。
+- **近似してよいこと（ユーザー決定 2026-12-25「誤差は許容する」）**: 数式と乱数の列は CSS/SVG 版と同じものを使い、位置・大きさ・模様を合わせる。画素の一致は求めない。違いは次のとおり。
+  - 変位系は 8bit map を介さず式を直接計算し、線形補間で読む（CSS/SVG 版は最近傍）。
+  - sigma 12 を超える blur と glow は縮小した絵に掛ける。kernel は隣り合う 2 画素を 1 回の線形補間で読む（MV の `fast-box-blur.wgsl` と同じ手法）。
+  - `mosaic` の平均は 1 block あたり最大 8×8 点の標本で求める。
+  - Fast 系の noise map の平滑化は省き、その分だけ振幅を下げる。
+  - Offset・Evolution・Center で noise をずらすと、CSS/SVG 版は画の端に無変位の帯が出て裂ける。GPU 版には出ない。
+- **検査**: `bench-gpu-filter-parity.mjs`（CSS/SVG 版との差を effect ごとの上限で判定）。
+- §5 の型・INV・`project.json` の形式は変えない。
 
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 

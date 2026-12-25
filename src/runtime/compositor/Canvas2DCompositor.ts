@@ -37,13 +37,13 @@ export class Canvas2DCompositor implements RasterCompositor {
   async applyAdjustment(chain: ExportChain, nw: number, nh: number): Promise<void> {
     let buffer = canvasToRasterBuffer(this.master);
     if (chain.preFilterStr) {
-      buffer = await applyFilterChainToBuffer(buffer, nw, nh, chain.preFilterStr, chain.preSvgFilters, chain.region);
+      buffer = await applyFilterChainToBuffer(buffer, nw, nh, chain.preFilterStr, chain.preSvgFilters, chain.region, { list: chain.preFilterEffects, frame: chain.frame });
     }
     if (chain.rasterChain.length > 0) {
       buffer = await processRasterChainAsync(buffer, chain.rasterChain, { width: nw, height: nh, frame: chain.frame });
     }
     if (chain.postFilterStr) {
-      buffer = await applyFilterChainToBuffer(buffer, nw, nh, chain.postFilterStr, chain.postSvgFilters, chain.region);
+      buffer = await applyFilterChainToBuffer(buffer, nw, nh, chain.postFilterStr, chain.postSvgFilters, chain.region, { list: chain.postFilterEffects, frame: chain.frame });
     }
     this.mctx.globalCompositeOperation = "source-over";
     this.mctx.putImageData(new ImageData(new Uint8ClampedArray(buffer.data), buffer.width, buffer.height), 0, 0);

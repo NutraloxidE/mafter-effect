@@ -2,7 +2,8 @@
 // トップレベル（DomRenderer.applyEffects）と export のネスト comp タグ付けが同一ロジックを共有し、
 // preview と export で chain が 2 本にならないようにする（INV-2）。
 
-import { DISPLACEMENT_EFFECT_TYPES, opticsDisplaceScalePx } from "./effectSvg";
+import { lensOptsFromProps } from "./builtinEffects";
+import { DISPLACEMENT_EFFECT_TYPES, lensMaxShiftPx } from "./effectSvg";
 import { globalPluginRegistry } from "./pluginRegistry";
 import type { ResolvedEffect } from "./resolved";
 
@@ -76,14 +77,7 @@ export function resolveEffectChain(
         : effect.type === "mosaicLite"
           ? Math.max(1, typeof p["blockSize"] === "number" ? p["blockSize"] : 16)
         : effect.type === "opticsCompensation"
-          ? opticsDisplaceScalePx(
-              typeof p["fieldOfView"] === "number" ? p["fieldOfView"] : 0,
-              p["reverse"] === true,
-              ctx.width,
-              ctx.height,
-              typeof p["centerX"] === "number" ? p["centerX"] : 0.5,
-              typeof p["centerY"] === "number" ? p["centerY"] : 0.5,
-            )
+          ? lensMaxShiftPx(lensOptsFromProps(p, ctx.width, ctx.height))
           : effect.type === "glitchSlice"
             ? Math.max(0, typeof p["maxShift"] === "number" ? p["maxShift"] : 0)
             : effect.type === "pixelStretch"
