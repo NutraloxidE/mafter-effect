@@ -24,9 +24,12 @@ export interface ResolvedEffectChain {
   /** raster section より前の CSS/SVG filter token（`url(#id)` 含む）。 */
   preTokens: string[];
   preSvgFilters: { id: string; primitives: string }[];
+  /** preTokens の元 effect（同順）。GPU 合成が文字列を解析せずに済むように残す。 */
+  preFilterEffects: ResolvedEffect[];
   /** raster section より後の CSS/SVG filter token。 */
   postTokens: string[];
   postSvgFilters: { id: string; primitives: string }[];
+  postFilterEffects: ResolvedEffect[];
   /** raster 実行 effect（pixelSorter / 完全 displacement 等）。 */
   rasterChain: RasterChainItem[];
   /** displacement 系 effect の最大スケール（filter region クランプ用）。 */
@@ -96,6 +99,8 @@ export function resolveEffectChain(
   const preSvgFilters: { id: string; primitives: string }[] = [];
   const postSvgFilters: { id: string; primitives: string }[] = [];
   const rasterChain: RasterChainItem[] = [];
+  const preFilterEffects: ResolvedEffect[] = [];
+  const postFilterEffects: ResolvedEffect[] = [];
   let inRasterSection = false;
   let preSvgIndex = 0;
   let postSvgIndex = 0;
@@ -111,8 +116,10 @@ export function resolveEffectChain(
       inRasterSection = true;
       rasterChain.push({ effect, def });
     } else if (inRasterSection) {
+      postFilterEffects.push(effect);
       pushFilterPiece(piece, postTokens, postSvgFilters, `${idPrefix}-post-${postSvgIndex++}`);
     } else {
+      preFilterEffects.push(effect);
       pushFilterPiece(piece, preTokens, preSvgFilters, `${idPrefix}-pre-${preSvgIndex++}`);
     }
   }
@@ -120,8 +127,10 @@ export function resolveEffectChain(
   return {
     preTokens,
     preSvgFilters,
+    preFilterEffects,
     postTokens,
     postSvgFilters,
+    postFilterEffects,
     rasterChain,
     fxMaxDisplaceScale,
     hasDisplacementFx,

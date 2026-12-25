@@ -17,6 +17,44 @@ type VideoWithRvf = HTMLVideoElement & {
 /** target フレームを実際に present し終えるまでの最大待ち（rVFC 未発火時のフォールバック）。 */
 const PRESENT_WAIT_MS = 300;
 
+/**
+ * export の seek ごとに、目的フレームの提示を記録する。提示は `seeked` より先に来ることが多く、
+ * seeked 後に rVFC を登録すると取り逃して PRESENT_WAIT_MS いっぱい待ってしまう。
+ */
+interface ExportSeek { seekTo: number; frameSec: number; presented: boolean }
+const exportSeeks = new WeakMap<HTMLVideoElement, ExportSeek>();
+
+function trackExportSeek(video: HTMLVideoElement, seekTo: number, fps: number): void {
+  const rvf = (video as VideoWithRvf).requestVideoFrameCallback;
+  if (typeof rvf !== "function") return;
+  const frameSec = 1 / Math.max(1, fps);
+  const seek: ExportSeek = { seekTo, frameSec, presented: false };
+  exportSeeks.set(video, seek);
+  // seek 先は comp フレームの中央。そこから 1 フレーム以内に始まる提示だけを目的フレームとみなす。
+  // 直前フレームの遅れた提示は必ず範囲外になる（素材が低 fps で範囲外なら従来の待ちに任せる）。
+  const onFrame = (_now: number, meta: RvfMeta): void => {
+    if (exportSeeks.get(video) !== seek) return;
+    const mt = meta?.mediaTime;
+    if (typeof mt === "number" && mt <= seekTo && mt > seekTo - frameSec) {
+      seek.presented = true;
+      return;
+    }
+    rvf.call(video, onFrame);
+  };
+  rvf.call(video, onFrame);
+}
+
+/** いま止まっている位置への export seek で、目的フレームが提示済みか。 */
+function isExportSeekPresented(video: HTMLVideoElement, targetSec: number | undefined): boolean {
+  const seek = exportSeeks.get(video);
+  return targetSec !== undefined
+    && seek?.presented === true
+    && !video.seeking
+    && Math.abs(video.currentTime - seek.seekTo) < 1e-3
+    && targetSec <= seek.seekTo
+    && seek.seekTo - targetSec <= seek.frameSec + 1e-6;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -110,6 +148,8 @@ export async function waitForVideoFrame(
 
   // 1. seek / decode の完了を待つ（currentTime が target に乗り data が揃うまで）。
   await waitVideoDataReady(video, deadline);
+
+  if (isExportSeekPresented(video, targetSec)) return;
 
   // 2. target フレームが compositor に present されるまで待つ（drawImage が新フレームを得る）。
   const presentBudget = Math.min(PRESENT_WAIT_MS, Math.max(0, deadline - performance.now()));
@@ -267,6 +307,7 @@ function syncVideoElementExportStep(
     video.muted = true;
     if (!video.paused) video.pause();
     if (Math.abs(video.currentTime - seekTo) > halfFrame) {
+      trackExportSeek(video, seekTo, fps);
       video.currentTime = seekTo;
     }
   } catch {
