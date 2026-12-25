@@ -3603,3 +3603,21 @@ GPT 5.6 指摘（ユーザー経由）を採用。`ImageAssetCache` の症状（
 - 検証: typecheck / build PASS。IndexedDB mock preload を付け .claude checkout を除いた全体テスト 155 files / 1486 tests 全 PASS。resourceFileKind の 13 ケースを追加。
 - 恒久 Playwright ハーネス verify-resource-drop.mjs を追加（MAFTER_TEST_URL、既定 localhost:5188、installed Chrome、成果物は OS temp）。実 SVG / canvas PNG / MediaRecorder WebM / PCM WAV の混在ドロップ、連続キュー、overlay enter/leave、順序と kind と寸法、保存再読込、読み込み失敗注入後の継続、非対応 file の表示、menu 複数選択、内部 MIME 非横取り、bin への内部移動を PASS。screenshot を目視。
 - Next: この変更を main に反映し、本番 Vercel deployment と本番 URL の D&D を確認する。Cloudflare Actions の既知 billing block は前項参照。
+
+### 2026-12-25 (Claude Opus 5.6) - 編集中プレビューの高速化（3D テキスト大量時）
+
+ユーザー要望: 編集中のプレビューも MV リポジトリ並みに軽く。特に 3D テキストが多いとき。仕様は §5.5f-2（INV / §5 型は不変）。
+
+- 原因: ① 3D text 1 個ごとに comp 全面の WebGL canvas と context（16 個を超えた分は平面に落ちていた）② 位置が変わるだけでも輪郭抽出と正規化を毎フレームやり直し ③ タイムラインの全行を毎フレーム再描画（親レイヤー選択肢がレイヤー数の 2 乗）。
+- 対応: context を全体で 1 個に共有し mesh を常駐、写る範囲だけ描画。プレビューでは連続する 3D レイヤーを 1 枚にまとめ、表示倍率に合わせた画素数で描く。タイムライン行は `LayerRowSlot` + memo で変わった行だけ再描画。
+- 計測（GPU なしクラウド・SwiftShader・dev build・1080p・Fit 表示・中央値 ms）。旧は 16 個超が平面に落ちた状態の値。再現は `bench-preview-3d-text.mjs`:
+
+  | シーン | シーク | ドラッグ | 確定編集 |
+  |---|---|---|---|
+  | 3D テキスト 40 個 | 402 → 209 | 678 → 165 | 732 → 196 |
+  | 3D テキスト 100 個 | 1374 → 273 | 2402 → 288 | 2463 → 293 |
+  | 40 個 + 2D 図形・blur・半透明・blend | 505 → 383 | 765 → 87 | 720 → 99 |
+
+- 画の比較（旧と同じ画が出る 12 個のシーン・1080p）: 1 枚ずつ描く経路は縁の 4 画素だけ >8、まとめ描きは 26 画素だけ >8（最大 48）。ネスト comp も同じ。書き出し合成は 3 画素だけ >8。
+- 検証スクリプト: `verify-geom3d-neutral` / `-glyph-fidelity` / `verify-font-3d-*` / `verify-track-matte` / `verify-context-menu` は main でも同じ箇所で不合格（favicon 等の 404 を error と数えるものを含む）。
+- **未計測: 実機 GPU**。2D レイヤーと交互に重なる場合は canvas が分かれ、転写が枚数ぶん残る（混在シーンのシークは短縮が小さい）。次の候補は 1 フレームぶんをまとめて描く atlas 化。

@@ -258,7 +258,7 @@ describe("glLayers（§5.5f WebGL context 上限の目安）", () => {
 
     const gl = pipelineAnalysis(timeline(p), p).glLayers;
     expect(gl.geom3d).toBe(2);
-    expect(gl.total).toBe(2);
+    expect(gl.total).toBe(1); // context は 3D text 全体で 1 個
   });
 
   it("canvas 共有したレイヤー群は 1 canvas として数える（§5.5f-1）", () => {
@@ -311,6 +311,8 @@ describe("glLayers（§5.5f WebGL context 上限の目安）", () => {
     timeline(p).objects = [compLayer("01P1"), compLayer("01P2"), text3d("01T", true)];
 
     // nested 2 枚 × precomp 2 個 + 直下 1 枚 = 5
-    expect(pipelineAnalysis(timeline(p), p).glLayers.total).toBe(5);
+    const gl = pipelineAnalysis(timeline(p), p).glLayers;
+    expect(gl.geom3d).toBe(5);
+    expect(gl.total).toBe(1);
   });
 });

@@ -1,19 +1,9 @@
-// master-nested-composite-performance-plan Phase 2/3 — 非破壊 runtime-only キャッシュ flag。
+// 3D text の prepared geometry cache（outline 抽出・輪郭正規化・押し出しの結果を持ち越す）。
+// 既定 ON。runtime-only（project.json に保存しない・INV 非関与）。miss は必ず従来経路で作り直す。
 //
-// いずれも既定 OFF（挙動不変）。project.json に保存しない・INV 非関与・dev/bench 用。
-// flag ON でも「miss は必ず従来経路へ倒す」設計（§1.3 cache 契約）。
-//
-//   globalThis.__mafterPreparedGeomCache = true   // Phase 2: 3D text prepared geometry cache
-//   globalThis.__mafterGpuMeshCache = true         // Phase 3: WebGL mesh buffer 常駐 cache
+//   globalThis.__mafterPreparedGeomCache = false   // 比較計測用に毎フレーム作り直す
 
-/** Phase 2: 3D text の outline/normalize を transform-only frame で省く prepared geometry cache。既定 false。 */
 export function isPreparedGeomCacheEnabled(): boolean {
   const g = globalThis as { __mafterPreparedGeomCache?: unknown };
-  return g.__mafterPreparedGeomCache === true;
-}
-
-/** Phase 3: 共有 canvas の mesh 切替ごとの GPU buffer 再 upload を省く常駐 buffer cache。既定 false。 */
-export function isGpuMeshCacheEnabled(): boolean {
-  const g = globalThis as { __mafterGpuMeshCache?: unknown };
-  return g.__mafterGpuMeshCache === true;
+  return g.__mafterPreparedGeomCache !== false;
 }

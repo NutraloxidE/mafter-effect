@@ -523,8 +523,13 @@ export function PreviewPanel() {
   useEffect(() => {
     const dpr = typeof window !== "undefined" && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
     rendererRef.current?.setRenderScale(Math.max(1, effectiveZoom) * dpr);
+    // §5.5f-2: 縮小表示では画面に出る画素数だけ 3D text を描く。ズーム中に毎回作り直さないよう 1/8 刻みで切り上げる。
+    rendererRef.current?.setGeom3DPreviewMode({
+      merge: true,
+      pixelScale: Math.min(1, Math.ceil(effectiveZoom * 8) / 8) * dpr,
+    });
     setRenderTick((t) => t + 1);
-  }, [effectiveZoom]);
+  }, [effectiveZoom, comp?.id]);
 
   // undo/redo 等で project が差し替わったら draft を捨てて DomRenderer を必ず再描画
   useEffect(() => {
