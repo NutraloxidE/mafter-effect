@@ -1,17 +1,17 @@
-// §27.4.1 — 文字の GPU 描画（gpuText.ts）が従来の写し取りと同じ位置・太さ・色になるかの検査。
-// 使い方: `npm run dev` 起動後 `node bench-gpu-text-parity.mjs`（VERIFY_URL で URL を変更可、BENCH_HEADED=1 で画面あり）。
+// §27.4.1 — 文字の GPU 描画（gpuText.ts）の位置・太さ・色が正しいかの検査。
+// 使い方: `npm run dev` 起動後 `node bench-gpu-text-parity.mjs`（VERIFY_URL で URL を変更可、BENCH_HEADED=1 で画面あり、
+// BENCH_ARGS で Chrome の引数を追加）。
 //
-// 縁の濃さは描き方ごとに違うので、1 画素ずつではなく 5x5 平均の差で見る。位置や太さが違えばここに出る。
+// 正解は、同じ場面を縦横 4 倍の comp に従来経路で描いて縮めた画。従来経路の等倍は字の位置を整数 px に丸めるので
+// 正解にできない（最大 0.5px ずれる）。縁の濃さは描き方ごとに違うため、5x5 平均の差で見る。
 // 負のコントロール: 1px ずらした画では同じ検査が落ちること。採用の証拠は出力に描いた文字レイヤ数。
 import { chromium } from "playwright";
 
 const MAX_BOX = 30;
-// 回転も拡縮もない文字は、従来の写し取りでは字の縦位置が整数 px に丸められる。GPU は丸めないので最大 0.5px ずれる。
-const MAX_BOX_SNAPPED = 55;
-const limit = (r) => (/^(integer|move|below-blend)$/.test(r.name) ? MAX_BOX_SNAPPED : MAX_BOX);
 const browser = await chromium.launch({
   headless: process.env.BENCH_HEADED !== "1",
   executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || chromium.executablePath(),
+  args: (process.env.BENCH_ARGS ?? "").split(" ").filter(Boolean),
 });
 const page = await browser.newPage({ ignoreHTTPSErrors: true });
 await page.goto(process.env.VERIFY_URL ?? "https://localhost:5173/", { waitUntil: "networkidle" });
@@ -28,7 +28,14 @@ const rows = await page.evaluate(async () => {
     { frame: 0, value: a, easing: { type: "linear" } }, { frame: 29, value: b, easing: { type: "linear" } }] });
   const p = (x, y, z = 0) => ({ x, y, z });
   const W = 960, H = 540;
-  const text = (props, transform, patch = {}) => {
+  const BIG = 4;
+  let zoom = 1; // 正解用の comp を作る間だけ BIG。
+  const zoomed = (prop, z = zoom) => {
+    const f = (v) => ({ x: v.x * zoom, y: v.y * zoom, z: v.z * z });
+    return { value: f(prop.value), keyframes: prop.keyframes.map((k) => ({ ...k, value: f(k.value) })) };
+  };
+  const text = (props, base, patch = {}) => {
+    const transform = { ...base, position: zoomed(base.position), scale: zoomed(base.scale ?? still(p(1, 1, 1)), 1) };
     const id = s().addText("T");
     const o = objOf(id);
     const c = o.components[0];
@@ -46,6 +53,7 @@ const rows = await page.evaluate(async () => {
     integer: [1, () => text(white, { position: still(p(300, 200)) })],
     move: [1, () => text(white, move)],
     spin: [1, () => text(white, spin)],
+    "spin-2x": [1, () => text(white, { ...spin, scale: still(p(2, 2, 1)) })],
     "scale-up": [1, () => text(white, { ...move, scale: keys(p(1, 1, 1), p(3.3, 3.3, 1)) })],
     "scale-down": [1, () => text({ ...white, size: 120 }, { ...spin, scale: still(p(0.3, 0.3, 1)) })],
     multiline: [1, () => text({ ...white, text: "一行目\nsecond line\n三", align: "center", leading: 70, tracking: 6 }, spin)],
@@ -59,29 +67,45 @@ const rows = await page.evaluate(async () => {
   };
   const NV = window.VideoFrame;
   const g = globalThis;
-  const shots = async (compId, on) => {
-    g.__mafterGpuText = on; g.__mafterGpuTextLayers = 0;
+  const makeComp = async (name, build, z) => {
+    zoom = z;
+    const id = s().addTimelineComp(name, { width: W * z, height: H * z, fps: 30, duration: 30 });
+    s().setCurrentComp(id);
+    s().setCompBackground({ r: 0.12, g: 0.1, b: 0.16, a: 1 });
+    build();
+    zoom = 1;
+    await s().saveToFs();
+    return id;
+  };
+  const shots = async (compId, on, z = 1) => {
+    g.__mafterGpuText = on; g.__mafterGpuTextLayers = 0; g.__mafterGpuTextRasters = 0;
     const frames = [];
     window.VideoFrame = class extends NV {
       constructor(src, o) {
         super(src, o);
-        const k = document.createElement("canvas"); k.width = W; k.height = H;
+        const k = document.createElement("canvas"); k.width = W * z; k.height = H * z;
         const x = k.getContext("2d", { willReadFrequently: true });
-        x.drawImage(src, 0, 0); frames.push(x.getImageData(0, 0, W, H).data);
+        x.drawImage(src, 0, 0);
+        const d = x.getImageData(0, 0, W * z, H * z).data;
+        const mean = new Float32Array(W * H * 4);
+        for (let Y = 0; Y < H * z; Y++) for (let X = 0; X < W * z; X++) for (let c = 0; c < 3; c++) {
+          mean[(Math.floor(Y / z) * W + Math.floor(X / z)) * 4 + c] += d[(Y * W * z + X) * 4 + c] / (z * z);
+        }
+        frames.push(mean);
       }
     };
     try {
       await exportComposition(s().project, compId, s().getFs(),
-        { range: [6, 9], fps: 30, scale: 1, format: "webm", alpha: false, textRenderMode: "precise" }, () => {});
+        { range: [6, 8], fps: 30, scale: 1, format: "webm", alpha: false, textRenderMode: "precise" }, () => {});
     } finally { window.VideoFrame = NV; }
-    return { frames, layers: g.__mafterGpuTextLayers / frames.length };
+    return { frames, layers: g.__mafterGpuTextLayers / frames.length, rasters: g.__mafterGpuTextRasters };
   };
   const compare = (a, b, shift = 0) => {
     let box = 0, max = 0, ink = 0;
     const d = new Float32Array(W * H);
     for (let c = 0; c < 3; c++) {
       for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-        const i = y * W + x, j = y * W + Math.min(W - 1, x + shift);
+        const i = y * W + x, j = y * W + Math.max(0, Math.min(W - 1, x + shift));
         d[i] = a[i * 4 + c] - b[j * 4 + c];
         max = Math.max(max, Math.abs(d[i]));
         if (Math.abs(a[i * 4 + c] - a[c]) > 40) ink++;
@@ -96,17 +120,15 @@ const rows = await page.evaluate(async () => {
   };
   const out = [];
   for (const [name, [expected, build]] of Object.entries(cases)) {
-    const id = s().addTimelineComp(name, { width: W, height: H, fps: 30, duration: 30 });
-    s().setCurrentComp(id);
-    s().setCompBackground({ r: 0.12, g: 0.1, b: 0.16, a: 1 });
-    build();
-    await s().saveToFs();
+    const id = await makeComp(name, build, 1);
     const off = await shots(id, false), on = await shots(id, true);
-    const r = off.frames.map((f, i) => compare(f, on.frames[i]));
+    const truth = (await shots(await makeComp(`${name}-big`, build, BIG), false, BIG)).frames;
+    const worst = (a, b, shift) => Math.max(...a.map((f, i) => compare(f, b[i], shift).box));
     out.push({
-      name, expected, layers: on.layers, offLayers: off.layers, ink: Math.min(...r.map((v) => v.ink)),
-      box: Math.max(...r.map((v) => v.box)), max: Math.max(...r.map((v) => v.max)),
-      shifted: compare(off.frames[0], on.frames[0], 1).box,
+      name, expected, layers: on.layers, offLayers: off.layers, rasters: on.rasters,
+      ink: compare(truth[0], on.frames[0]).ink,
+      gpu: worst(truth, on.frames), old: worst(truth, off.frames), gpuVsOld: worst(off.frames, on.frames),
+      shifted: Math.min(worst(truth, on.frames, 1), worst(truth, on.frames, -1)),
     });
   }
   return out;
@@ -114,8 +136,10 @@ const rows = await page.evaluate(async () => {
 await browser.close();
 
 console.table(rows);
-const failed = rows.filter((r) => r.box > limit(r) || r.layers !== r.expected || r.offLayers !== 0 || r.ink < 200);
-const blind = rows.filter((r) => r.expected && r.shifted <= limit(r));
+const used = rows.filter((r) => r.expected);
+const failed = rows.filter((r) => (r.expected && r.gpu > MAX_BOX) || r.layers !== r.expected || r.offLayers !== 0
+  || r.rasters !== r.expected || r.ink < 200);
+const blind = used.filter((r) => r.shifted <= MAX_BOX);
 if (failed.length || blind.length) {
   console.error("FAIL", { failed: failed.map((r) => r.name), 検出できていない: blind.map((r) => r.name) });
   process.exit(1);
