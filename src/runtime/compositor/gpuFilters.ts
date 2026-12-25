@@ -5,14 +5,28 @@
 // 中間 texture は premultiplied RGBA8 / bottom-origin（accumulator と同じ）。式の中だけ top-origin で扱う。
 
 import type { RGBA } from "../../core/schema";
-import { chromaOffsetPx, gradientMapTable } from "../effectSvg";
+import {
+  chromaOffsetPx,
+  displaceNeutralBiasPx,
+  glitchSliceDisplaceCodes,
+  gradientMapTable,
+  MOSAIC_TILE_MAX_DIM,
+  MOSAIC_TILE_MIN_DIM,
+  pixelStretchDisplaceCodes,
+  type DisplaceCodes,
+} from "../effectSvg";
+import { thresholdTransfer } from "../builtinEffects";
 import type { ResolvedEffect } from "../resolved";
 
 export type GpuFilterOp =
   | { kind: "blur"; sigma: number }
-  | { kind: "chroma"; dx: number; dy: number; screen: boolean }
+  /** `subpixel` = 整数 px に丸めずにずらす（縮小して描くプレビュー用）。 */
+  | { kind: "chroma"; dx: number; dy: number; screen: boolean; subpixel?: boolean }
   | { kind: "gradient"; amount: number; table: { r: string; g: string; b: string } }
-  | { kind: "mosaic"; block: number };
+  | { kind: "mosaic"; block: number }
+  | { kind: "glow"; slope: number; intercept: number; sigma: number; intensity: number; tint: RGBA }
+  /** 1 軸だけに依存する変位。`shift` は変位の後に全体をずらす整数 px。`scale` は描画先の縮尺（元の 1px が何 px か）。 */
+  | { kind: "displace"; map: DisplaceCodes; codeAxis: "x" | "y"; moveAxis: "x" | "y"; shift: number; scale: number };
 
 /** これを超える mosaicLite は Chrome の縮小 tile の丸めを再現できない（185 で画素の 1.9% がずれる）。 */
 const MAX_MOSAIC_BLOCK = 64;
@@ -58,6 +72,92 @@ export function gpuFilterOps(effects: readonly ResolvedEffect[]): GpuFilterOp[] 
     }
   }
   return ops;
+}
+
+const STRETCH_DIRECTIONS = ["right", "left", "down", "up"] as const;
+
+/**
+ * プレビュー再生用。書き出しで使う `gpuFilterOps` より多くの effect を受け付ける。`w`/`h` は filter region の寸法。
+ * 書き出しの正解は Chrome の画素なので、画素まで合うことを確かめていない effect はこちらだけに置く。
+ */
+export function gpuPreviewFilterOps(effects: readonly ResolvedEffect[], w: number, h: number): GpuFilterOp[] | null {
+  const ops: GpuFilterOp[] = [];
+  for (const effect of effects) {
+    if (!effect.enabled) continue;
+    const { type, props } = effect;
+    if (type === "mosaicLite") {
+      const block = Math.max(1, Math.round(num(props["blockSize"], 16)));
+      if (block > 1) ops.push({ kind: "mosaic", block });
+    } else if (type === "hyperGlow") {
+      const radius = Math.max(0, num(props["radius"], 24));
+      const intensity = Math.max(0, num(props["intensity"], 1.5));
+      if (radius === 0 || intensity === 0) continue;
+      ops.push({
+        kind: "glow",
+        ...thresholdTransfer(Math.min(1, Math.max(0, num(props["threshold"], 0.7)))),
+        sigma: radius * Math.min(1, Math.max(0.1, num(props["quality"], 1))),
+        intensity,
+        tint: color(props["tint"], 1),
+      });
+    } else if (type === "glitchSlice") {
+      const density = Math.min(1, Math.max(0, num(props["intensity"], 0.5)));
+      const maxShift = Math.max(0, num(props["maxShift"], 60));
+      if (density === 0 || maxShift === 0) continue;
+      const map = glitchSliceDisplaceCodes({
+        w, h, density, maxShift,
+        sliceHeight: num(props["sliceHeight"], 24),
+        seed: num(props["seed"], 0),
+        evolution: num(props["evolution"], 0),
+      });
+      ops.push({ kind: "displace", map, codeAxis: "y", moveAxis: "x", shift: 0, scale: 1 });
+    } else if (type === "pixelStretch") {
+      const length = Math.max(0, num(props["length"], 300));
+      if (length === 0) continue;
+      const { horiz, stage1, stage2 } = pixelStretchDisplaceCodes({
+        w, h, length,
+        direction: STRETCH_DIRECTIONS.find((d) => d === props["direction"]) ?? "right",
+        linePos: num(props["linePos"], 0.5),
+        density: num(props["density"], 1),
+        lineBias: num(props["lineBias"], 0),
+      });
+      const axis = horiz ? "x" : "y";
+      const shift = Math.floor(displaceNeutralBiasPx(stage1.scale + (stage2?.scale ?? 0)) + 0.5);
+      const stages = stage2 ? [stage1, stage2] : [stage1];
+      stages.forEach((map, i) => ops.push({
+        kind: "displace", map, codeAxis: axis, moveAxis: axis, shift: i === stages.length - 1 ? shift : 0, scale: 1,
+      }));
+    } else {
+      const exact = gpuFilterOps([effect]);
+      if (!exact) return null;
+      ops.push(...exact);
+    }
+  }
+  return ops;
+}
+
+/** 縮小した描画先に掛けるため、px 単位の量を `k` 倍にする。 */
+export function scaleFilterOps(ops: readonly GpuFilterOp[], k: number): GpuFilterOp[] {
+  if (k === 1) return [...ops];
+  return ops.map((op): GpuFilterOp => {
+    switch (op.kind) {
+      case "blur":
+      case "glow": return { ...op, sigma: op.sigma * k };
+      case "chroma": return { ...op, dx: op.dx * k, dy: op.dy * k, subpixel: true };
+      case "mosaic": return { ...op, block: Math.max(1, op.block * k) };
+      case "displace": return { ...op, scale: k };
+      case "gradient": return op;
+    }
+  });
+}
+
+/** effect が効く範囲の外側に必要な余白（px）。mosaic と変位は region の中だけで完結する。 */
+export function gpuFilterPadding(ops: readonly GpuFilterOp[]): number {
+  let pad = 0;
+  for (const op of ops) {
+    if (op.kind === "blur" || op.kind === "glow") pad += Math.ceil(op.sigma * 3);
+    else if (op.kind === "chroma") pad += Math.ceil(Math.hypot(op.dx, op.dy));
+  }
+  return pad;
 }
 
 /** Skia の 3 重 box と同じ離散 kernel（中心から片側）。 */
@@ -133,14 +233,28 @@ vec4 at(ivec2 p) {
 }
 `;
 
+const SMOOTH_AT = `
+vec4 smoothAt(vec2 p) {
+  ivec2 i = ivec2(floor(p));
+  vec2 f = p - vec2(i);
+  if (f == vec2(0.0)) return at(i);
+  return mix(mix(at(i), at(i + ivec2(1, 0)), f.x), mix(at(i + ivec2(0, 1)), at(i + ivec2(1, 1)), f.x), f.y);
+}`;
+
 const FRAGMENTS = {
   chroma: `${HEAD}
-uniform ivec2 uShift;
-uniform ivec2 uShiftB;
+uniform vec2 uShiftB;
+uniform bool uSubpixel;
+uniform vec2 uShift;
 uniform bool uScreen;
+vec4 shifted(vec2 by) {
+  vec2 p = pos() - by;
+  if (!uSubpixel) return at(ivec2(floor(p)));
+  if (any(lessThan(p, vec2(0.0))) || any(greaterThanEqual(p, vec2(uSize)))) return vec4(0.0);
+  return texture(uSrc, vec2(p.x, float(uSize.y) - p.y) / vec2(uSize));
+}
 void main() {
-  ivec2 p = ivec2(pos());
-  vec4 s = at(p), r = at(p - uShift), b = at(p - uShiftB);
+  vec4 s = at(ivec2(pos())), r = shifted(uShift), b = shifted(uShiftB);
   float a = 1.0 - (1.0 - r.a) * (1.0 - s.a) * (1.0 - b.a);
   vec3 c = uScreen ? vec3(r.r + s.r - r.r * s.r, s.g, b.b + s.b - b.b * s.b) : vec3(r.r, s.g, b.b);
   o = vec4(c, a) * s.a;
@@ -180,6 +294,40 @@ void main() {
   for (int i = -uRadius; i <= uRadius; i++) sum += at(p + uAxis * i) * texelFetch(uLut, ivec2(abs(i), 0), 0).r;
   o = sum;
 }`,
+  bright: `${HEAD}
+uniform float uSlope;
+uniform float uIntercept;
+void main() {
+  vec4 s = at(ivec2(pos()));
+  if (s.a == 0.0) { o = vec4(0.0); return; }
+  o = vec4(clamp(s.rgb / s.a * uSlope + uIntercept, 0.0, 1.0) * s.a, s.a);
+}`,
+  // uLut = ぼかした明部（uSrc と同じ寸法）。
+  glow: `${HEAD}
+uniform vec3 uGain;
+uniform vec3 uTint;
+void main() {
+  ivec2 p = ivec2(pos());
+  vec4 s = at(p);
+  vec4 g = texelFetch(uLut, ivec2(p.x, uSize.y - 1 - p.y), 0);
+  g.rgb = min(g.rgb * uGain, vec3(g.a)) * uTint;
+  o = s + g - s * g;
+}`,
+  displace: `${HEAD}
+uniform float uScale;
+uniform float uK;
+uniform bool uCodeX;
+uniform bool uMoveX;
+uniform float uShift;
+void main() {
+  vec2 p = pos() - uShift * uK;
+  if (any(lessThan(p, vec2(0.0))) || any(greaterThanEqual(p, vec2(uSize)))) { o = vec4(0.0); return; }
+  int code = min(int((uCodeX ? p.x : p.y) / uK), textureSize(uLut, 0).x - 1);
+  float moved = uScale * (texelFetch(uLut, ivec2(code, 0), 0).r - 0.5);
+  float neutral = uScale * (128.0 / 255.0 - 0.5);
+  vec2 d = uMoveX ? vec2(moved, neutral) : vec2(neutral, moved);
+  o = at(ivec2(floor(p + d * uK)));
+}`,
   // uPad = 縮小側の余白（画面外へにじむ分）。
   down: `${HEAD}
 uniform int uFactor;
@@ -190,14 +338,11 @@ void main() {
   for (int y = 0; y < uFactor; y++) for (int x = 0; x < uFactor; x++) sum += at(base + ivec2(x, y));
   o = sum / float(uFactor * uFactor);
 }`,
-  up: `${HEAD}
+  up: `${HEAD}${SMOOTH_AT}
 uniform int uFactor;
 uniform int uPad;
 void main() {
-  vec2 p = pos() / float(uFactor) + float(uPad) - 0.5;
-  ivec2 i = ivec2(floor(p));
-  vec2 f = p - vec2(i);
-  o = mix(mix(at(i), at(i + ivec2(1, 0)), f.x), mix(at(i + ivec2(0, 1)), at(i + ivec2(1, 1)), f.x), f.y);
+  o = smoothAt(pos() / float(uFactor) + float(uPad) - 0.5);
 }`,
 } as const;
 
@@ -215,11 +360,14 @@ export class GpuFilterRunner {
   private readonly programs = new Map<PassName, Program>();
   private readonly luts = new Map<string, WebGLTexture>();
   private targets: Target[] = [];
+  private mapTex: WebGLTexture | null = null;
   private readonly vao: WebGLVertexArrayObject;
 
   constructor(
     private readonly gl: WebGL2RenderingContext,
     private readonly link: (vertex: string, fragment: string) => WebGLProgram,
+    /** これを超える blur は縮小してから掛ける。小さいほど速く、その分だけ粗い。 */
+    private readonly maxFullResSigma = MAX_FULL_RES_SIGMA,
   ) {
     const vao = gl.createVertexArray();
     if (!vao) throw new Error("createVertexArray failed");
@@ -247,6 +395,7 @@ export class GpuFilterRunner {
     this.clearLuts();
     for (const t of this.targets) this.deleteTarget(t);
     this.targets = [];
+    gl.deleteTexture(this.mapTex);
     gl.deleteVertexArray(this.vao);
   }
 
@@ -264,11 +413,12 @@ export class GpuFilterRunner {
         return this.blur(op.sigma, src, out);
       case "chroma": {
         // Chrome の feOffset は整数 px に丸める（floor(v + 0.5)）。
-        const px = (v: number): number => Math.floor(v + 0.5);
+        const px = (v: number): number => (op.subpixel ? v : Math.floor(v + 0.5));
         return this.pass("chroma", src, out, (loc) => {
-          gl.uniform2i(loc("uShift"), px(op.dx), px(op.dy));
-          gl.uniform2i(loc("uShiftB"), px(-op.dx), px(-op.dy));
+          gl.uniform2f(loc("uShift"), px(op.dx), px(op.dy));
+          gl.uniform2f(loc("uShiftB"), px(-op.dx), px(-op.dy));
           gl.uniform1i(loc("uScreen"), op.screen ? 1 : 0);
+          gl.uniform1i(loc("uSubpixel"), op.subpixel ? 1 : 0);
         });
       }
       case "gradient": {
@@ -280,14 +430,52 @@ export class GpuFilterRunner {
       case "mosaic":
         return this.pass("mosaic", src, out, (loc) => {
           gl.uniform1f(loc("uBlock"), op.block);
-          gl.uniform1f(loc("uTile"), Math.max(16, op.block));
+          gl.uniform1f(loc("uTile"), Math.min(MOSAIC_TILE_MAX_DIM, Math.max(MOSAIC_TILE_MIN_DIM, op.block)));
         });
+      case "glow": {
+        const bright = this.pass("bright", src, null, (loc) => {
+          gl.uniform1f(loc("uSlope"), op.slope);
+          gl.uniform1f(loc("uIntercept"), op.intercept);
+        });
+        const own = this.targets.find((t) => t.tex === src.tex);
+        if (own) own.busy = true; // 最後にもう一度読むので、ぼかしの作業用に渡さない
+        const blurred = this.blur(op.sigma, bright, null);
+        const result = this.pass("glow", src, out, (loc) => {
+          gl.uniform3f(loc("uGain"), op.intensity, op.intensity, op.intensity);
+          gl.uniform3f(loc("uTint"), op.tint.r, op.tint.g, op.tint.b);
+        }, blurred.tex);
+        const used = this.targets.find((t) => t.tex === blurred.tex);
+        if (used) used.busy = false;
+        return result;
+      }
+      case "displace":
+        return this.pass("displace", src, out, (loc) => {
+          gl.uniform1f(loc("uScale"), op.map.scale);
+          gl.uniform1i(loc("uCodeX"), op.codeAxis === "x" ? 1 : 0);
+          gl.uniform1i(loc("uMoveX"), op.moveAxis === "x" ? 1 : 0);
+          gl.uniform1f(loc("uShift"), op.shift);
+          gl.uniform1f(loc("uK"), op.scale);
+        }, this.displaceMap(op.map.codes));
     }
+  }
+
+  private displaceMap(codes: Uint8Array): WebGLTexture {
+    const { gl } = this;
+    gl.activeTexture(gl.TEXTURE1);
+    if (this.mapTex) gl.bindTexture(gl.TEXTURE_2D, this.mapTex);
+    else this.mapTex = this.texture();
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, codes.length, 1, 0, gl.RED, gl.UNSIGNED_BYTE, codes);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    return this.mapTex;
   }
 
   private blur(sigma: number, src: Surface, out: WebGLFramebuffer | null): Surface {
     const { gl } = this;
-    if (sigma <= MAX_FULL_RES_SIGMA) {
+    if (sigma <= this.maxFullResSigma) {
       const kernel = sigma < BOX_MIN_SIGMA ? gaussBlurKernel(sigma) : boxBlurKernel(sigma);
       return this.separable(kernel, src, out);
     }
@@ -403,6 +591,9 @@ export class GpuFilterRunner {
     const { gl } = this;
     gl.activeTexture(gl.TEXTURE0);
     const tex = this.texture();
+    // texelFetch には影響しない。整数 px に丸めない chroma だけが使う。
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     const fbo = gl.createFramebuffer();
     if (!fbo) throw new Error("createFramebuffer failed");

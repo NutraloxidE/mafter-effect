@@ -312,6 +312,36 @@ export function prepareGeom3DText(
   };
 }
 
+/** prepared を comp に投影して描くための行列・色。DOM 版と GPU プレビューの共通の元。 */
+export function geom3DTextDraw(
+  prepared: PreparedGeom3DText,
+  props: Record<string, unknown>,
+  geom: Geom3DParams,
+  camera: Pick<Geom3DCameraContext, "cameraPre" | "fov" | "world" | "compW" | "compH" | "opacity">,
+): Geom3DDraw {
+  // object のローカル原点（= worldTransform が仮定する座標系）へ戻すには (minX, minY) を足し戻す
+  // ＝ 旧実装が div の left/top=minX/minY で行っていたのと同じ補正を world 側の平行移動で行う。
+  const meshWorld = multiply(camera.world, translation(prepared.minX, prepared.minY, 0));
+  const color = parseTextProps(props).color ?? DEFAULT_RGBA;
+  return {
+    mesh: prepared.mesh,
+    mvp: multiply(compPixelProjection(camera.compW, camera.compH, camera.cameraPre, camera.fov), meshWorld),
+    normalMatrix: normalMatrix(meshWorld),
+    baseColor: [color.r, color.g, color.b, color.a],
+    lightDirWorld: [geom.lightDir.x, geom.lightDir.y, geom.lightDir.z],
+    ambient: geom.ambient,
+    opacity: camera.opacity ?? 1,
+    clearDepth: true,
+  };
+}
+
+/** comp px 空間 → clip 空間（カメラがあれば view 込み）。 */
+export function compPixelProjection(compW: number, compH: number, cameraPre: Mat4 | null, fov: number | null): Mat4 {
+  if (!cameraPre || fov === null) return orthoPixelMvp(compW, compH);
+  const focalP = compH / 2 / Math.tan((fov * Math.PI) / 360);
+  return multiply(perspectivePixelMvp(compW, compH, focalP), cameraPre);
+}
+
 /**
  * §5.5f text の 3D 押し出し描画。3D にできないときは false を返し、
  * 呼び出し側が既存 2D 描画へフォールバックする（§26.4.1 と同じ制約）。
@@ -349,29 +379,9 @@ export function applyGeom3DText(
   el.style.overflow = "visible";
   el.style.transform = "";
 
-  // object のローカル原点（= worldTransform が仮定する座標系）へ戻すには (minX, minY) を足し戻す
-  // ＝ 旧実装が div の left/top=minX/minY で行っていたのと同じ補正を world 側の平行移動で行う。
-  const meshWorld = multiply(camera.world, translation(prepared.minX, prepared.minY, 0));
-
-  let mvp: Mat4;
-  if (camera.cameraPre && camera.fov !== null) {
-    const focalP = camera.compH / 2 / Math.tan((camera.fov * Math.PI) / 360);
-    const proj = perspectivePixelMvp(camera.compW, camera.compH, focalP);
-    mvp = multiply(proj, multiply(camera.cameraPre, meshWorld));
-  } else {
-    mvp = multiply(orthoPixelMvp(camera.compW, camera.compH), meshWorld);
-  }
-
-  const color = parseTextProps(props).color ?? DEFAULT_RGBA;
   const depthGroup = camera.depthGroup ?? "";
   run.draws.push({
-    mesh: prepared.mesh,
-    mvp,
-    normalMatrix: normalMatrix(meshWorld),
-    baseColor: [color.r, color.g, color.b, color.a],
-    lightDirWorld: [geom.lightDir.x, geom.lightDir.y, geom.lightDir.z],
-    ambient: geom.ambient,
-    opacity: camera.opacity ?? 1,
+    ...geom3DTextDraw(prepared, props, geom, camera),
     clearDepth: run.depthGroup !== depthGroup,
   });
   run.depthGroup = depthGroup;

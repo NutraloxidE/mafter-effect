@@ -46,15 +46,8 @@ void main() {
   fragColor = texture(uTex, vUv);
 }`;
 
-// blend パス: backdrop（premultiplied）と source（straight）から W3C 合成式で premultiplied 出力。
-const BLEND_FRAGMENT_SRC = `#version 300 es
-precision highp float;
-in vec2 vUv;
-uniform sampler2D uBackdrop;  // premultiplied accumulator
-uniform sampler2D uSrc;       // straight-alpha source layer
-uniform int uMode;
-out vec4 fragColor;
-
+/** W3C 合成式。`blendOver(premultiplied backdrop, straight source, mode)` が premultiplied を返す。 */
+export const BLEND_OVER_GLSL = `
 vec3 unpremult(vec4 c) { return c.a > 0.0 ? c.rgb / c.a : vec3(0.0); }
 
 float b_screen(float cb, float cs) { return cb + cs - cb * cs; }
@@ -113,28 +106,39 @@ vec3 setSat(vec3 c, float s) {
   return d > 0.0 ? (c - mn) * s / d : vec3(0.0);
 }
 
-void main() {
-  vec4 bpm = texture(uBackdrop, vUv);   // premultiplied backdrop
+vec4 blendOver(vec4 bpm, vec4 s, int mode) {
   float ab = bpm.a;
   vec3 cb = unpremult(bpm);
-  vec4 s = texture(uSrc, vUv);          // straight source
   float as = s.a;
   vec3 cs = s.rgb;
   vec3 B;
-  if (uMode >= 100) {
-    if (uMode == 100) B = setLum(setSat(cs, sat(cb)), lum(cb));      // hue
-    else if (uMode == 101) B = setLum(setSat(cb, sat(cs)), lum(cb)); // saturation
-    else if (uMode == 102) B = setLum(cs, lum(cb));                 // color
+  if (mode >= 100) {
+    if (mode == 100) B = setLum(setSat(cs, sat(cb)), lum(cb));      // hue
+    else if (mode == 101) B = setLum(setSat(cb, sat(cs)), lum(cb)); // saturation
+    else if (mode == 102) B = setLum(cs, lum(cb));                 // color
     else B = setLum(cb, lum(cs));                                   // luminosity
   } else {
-    B = vec3(sepChannel(uMode, cb.r, cs.r),
-             sepChannel(uMode, cb.g, cs.g),
-             sepChannel(uMode, cb.b, cs.b));
+    B = vec3(sepChannel(mode, cb.r, cs.r),
+             sepChannel(mode, cb.g, cs.g),
+             sepChannel(mode, cb.b, cs.b));
   }
   vec3 csb = mix(cs, B, ab);                        // (1-ab)*Cs + ab*B
   vec3 co = as * csb + bpm.rgb * (1.0 - as);        // premultiplied source-over
   float ao = as + ab * (1.0 - as);
-  fragColor = vec4(co, ao);
+  return vec4(co, ao);
+}`;
+
+// blend パス: backdrop（premultiplied）と source（straight）から premultiplied 出力。
+const BLEND_FRAGMENT_SRC = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uBackdrop;  // premultiplied accumulator
+uniform sampler2D uSrc;       // straight-alpha source layer
+uniform int uMode;
+out vec4 fragColor;
+${BLEND_OVER_GLSL}
+void main() {
+  fragColor = blendOver(texture(uBackdrop, vUv), texture(uSrc, vUv), uMode);
 }`;
 
 // mosaic pass 1（downsample）: accumulator（premultiplied）から blockSize ごとの straight RGBA 平均を
@@ -294,7 +298,7 @@ function compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLSh
   return sh;
 }
 
-function linkProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram {
+export function linkProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram {
   const program = gl.createProgram();
   if (!program) throw new Error("createProgram failed");
   gl.attachShader(program, compile(gl, gl.VERTEX_SHADER, vsSrc));
@@ -318,7 +322,7 @@ function makeAccumTexture(gl: WebGL2RenderingContext, w: number, h: number): Web
   return t;
 }
 
-function isSoftwareGl(gl: WebGL2RenderingContext): boolean {
+export function isSoftwareGl(gl: WebGL2RenderingContext): boolean {
   const info = gl.getExtension("WEBGL_debug_renderer_info");
   const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
   return /swiftshader|llvmpipe|softpipe|basic render/i.test(name);

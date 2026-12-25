@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { GpuPreviewRenderer } from "../../runtime/gpuPreview/GpuPreviewRenderer";
+import type { ResolvedScene } from "../../runtime/resolved";
 import { resolve, type ExpressionEvaluator } from "../../runtime/resolve";
 import { DomRenderer } from "../../runtime/DomRenderer";
 import { collectVideoClipsFromComp } from "../../runtime/videoLookaheadWarmup";
@@ -95,6 +97,16 @@ const ZOOM_PRESETS: { label: string; mode: ZoomMode; zoom?: number }[] = [
   { label: "400%", mode: "manual", zoom: 4 },
 ];
 
+/** 編集が続く間は準備を始めないための待ち時間。 */
+const GPU_PREVIEW_PREPARE_DELAY_MS = 150;
+const GPU_PREVIEW_HANDOVER_TIMEOUT_MS = 400;
+
+/** 検証用の切り替え（非直列化）。false = 常に DOM 描画、true = GPU の無い環境でも
+ * 再生中は GPU 描画、"always" = 停止中も GPU 描画（画の比較用）。 */
+function gpuPreviewMode(): unknown {
+  return (globalThis as { __mafterGpuPreview?: unknown }).__mafterGpuPreview;
+}
+
 export function PreviewPanel() {
   const project = useEditorStore((s) => s.project);
   const compId = useEditorStore((s) => s.currentCompId);
@@ -160,6 +172,12 @@ export function PreviewPanel() {
   });
   const draftPlaybackRenderGenRef = useRef(0);
   const evaluatorRef = useRef<ExpressionEvaluator | undefined>(undefined);
+  const compEvaluatorsRef = useRef<Map<string, ExpressionEvaluator>>(new Map());
+  // §11.4c 再生中だけ使う GPU 描画。undefined = まだ作っていない / null = この環境では使わない。
+  const gpuPreviewRef = useRef<GpuPreviewRenderer | null | undefined>(undefined);
+  const gpuPreviewProjectRef = useRef<unknown>(null);
+  const gpuPreviewShownRef = useRef(false);
+  const gpuPreviewScaleRef = useRef(1);
   const cacheOverlayRef = useRef<HTMLImageElement>(null);
 
   const [viewerSettings, setViewerSettings] = useState<PreviewViewerSettings>(() =>
@@ -238,6 +256,37 @@ export function PreviewPanel() {
   }, []);
 
   const effectiveCacheEnabled = cacheSettings.enabled || autoCacheSession;
+  const cacheEnabledRef = useRef(effectiveCacheEnabled);
+  cacheEnabledRef.current = effectiveCacheEnabled;
+
+  /** §11.4c 停止後、DOM の画が揃ってから GPU の画面を外す（画像の復号待ちで一瞬消えるのを防ぐ）。 */
+  const hideGpuPreview = useCallback(async () => {
+    const canvas = gpuPreviewRef.current?.canvas;
+    if (!canvas?.isConnected) return;
+    const images = [...(rendererRef.current?.getRoot()?.querySelectorAll("img") ?? [])].filter((img) => img.src);
+    await Promise.race([
+      Promise.all(images.map((img) => img.decode().catch(() => { /* 壊れた画像は待たない */ }))),
+      new Promise((done) => setTimeout(done, GPU_PREVIEW_HANDOVER_TIMEOUT_MS)),
+    ]);
+    if (!gpuPreviewShownRef.current) canvas.remove();
+  }, []);
+
+  /** §11.4c 1 フレームを描く。再生中で GPU 描画に対応したコンプなら GPU、それ以外は DOM。 */
+  const renderLive = useCallback((renderer: DomRenderer, rc: TimelineComposition, scene: ResolvedScene, targetFrame: number) => {
+    const gpu = gpuPreviewRef.current;
+    const mode = gpuPreviewMode();
+    const useGpu = gpu != null && mode !== false && (isPlayingRef.current || mode === "always")
+      && previewOverrideRef.current === null && draftTransformRef.current === null && !cacheEnabledRef.current && gpu.canRender(rc);
+    gpuPreviewShownRef.current = useGpu;
+    if (!useGpu) {
+      renderer.renderFrame(scene, targetFrame);
+      void hideGpuPreview();
+      return;
+    }
+    renderer.renderMediaOnly(scene, targetFrame);
+    gpu.render(rc, scene, targetFrame, gpuPreviewScaleRef.current);
+    if (!gpu.canvas.isConnected) containerRef.current?.after(gpu.canvas);
+  }, [hideGpuPreview]);
 
   const performPreviewRender = useCallback(async (targetFrame: number, renderGen?: number) => {
     const isStale = () =>
@@ -272,7 +321,7 @@ export function PreviewPanel() {
     if (!preferCache) {
       setUseCachedFrame(false);
       const t0 = performance.now();
-      renderer.renderFrame(resolve(rc, targetFrame, resolveCtx), targetFrame);
+      renderLive(renderer, rc, resolve(rc, targetFrame, resolveCtx), targetFrame);
       await renderer.flushRasterEffects();
       if (isStale()) return;
       ram?.recordLiveRenderMs(performance.now() - t0);
@@ -300,7 +349,7 @@ export function PreviewPanel() {
     if (isStale()) return;
     ram?.recordLiveRenderMs(performance.now() - t0);
     afterLiveRender();
-  }, []);
+  }, [renderLive]);
 
   const activateAutoCacheIfNeeded = useCallback(() => {
     const state = useEditorStore.getState();
@@ -476,9 +525,8 @@ export function PreviewPanel() {
     void Promise.all([
       Promise.all(allTimelineComps.map((c) => _exprEngine.prepare(c))).then(() => {
         evaluatorRef.current = makeLiveEvaluator(comp);
-        rendererRef.current?.setCompEvaluators(
-          new Map(allTimelineComps.map((c) => [c.id, makeLiveEvaluator(c)])),
-        );
+        compEvaluatorsRef.current = new Map(allTimelineComps.map((c) => [c.id, makeLiveEvaluator(c)]));
+        rendererRef.current?.setCompEvaluators(compEvaluatorsRef.current);
       }),
       _htmlPlayer.prepare(htmlComps, (id) => `${compositionDir(id)}/script.js`),
     ]).then(() => setRenderTick((t) => t + 1));
@@ -509,6 +557,41 @@ export function PreviewPanel() {
     });
   }, [project, comp?.width, comp?.height]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // §11.4c GPU 描画の準備。shader の生成と画像の転送を、再生前の手が空いているときに済ませる。
+  // renderTick は、評価器・フォント・画像の読み込みが終わるたびに進む。
+  useEffect(() => {
+    if (!project || !comp) return;
+    // 再生中は、編集されたときだけ素材を差し替える（毎回だと文字の作り直しで止まる）。
+    if (isPlaying && gpuPreviewProjectRef.current === project) return;
+    const handle = window.setTimeout(() => {
+      gpuPreviewProjectRef.current = project;
+      if (gpuPreviewRef.current?.lost) {
+        gpuPreviewRef.current.dispose();
+        gpuPreviewRef.current = undefined;
+      }
+      if (gpuPreviewRef.current === undefined) {
+        gpuPreviewRef.current = GpuPreviewRenderer.create(gpuPreviewMode() !== undefined);
+      }
+      const gpu = gpuPreviewRef.current;
+      if (!gpu) return;
+      gpu.setSources({
+        images: imageCacheRef.current,
+        fonts: fontCacheRef.current,
+        comps: new Map(project.compositions.flatMap((c) => (c.kind === "timeline" ? [[c.id, c] as const] : []))),
+        evaluators: compEvaluatorsRef.current,
+        textQuality: effectiveTextQuality,
+        videoAt: (path) => rendererRef.current?.mediaVideoAt(path) ?? null,
+      });
+      gpu.canRender(comp);
+    }, isPlaying ? 0 : GPU_PREVIEW_PREPARE_DELAY_MS);
+    return () => window.clearTimeout(handle);
+  }, [project, comp, isPlaying, renderTick, effectiveTextQuality]);
+
+  useEffect(() => () => {
+    gpuPreviewRef.current?.dispose();
+    gpuPreviewRef.current = undefined;
+  }, []);
+
   textQualityRef.current = effectiveTextQuality;
   useEffect(() => {
     rendererRef.current?.setTextQuality(effectiveTextQuality);
@@ -522,10 +605,9 @@ export function PreviewPanel() {
     const dpr = typeof window !== "undefined" && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
     rendererRef.current?.setRenderScale(Math.max(1, effectiveZoom) * dpr);
     // §5.5f-2: 縮小表示では画面に出る画素数だけ 3D text を描く。ズーム中に毎回作り直さないよう 1/8 刻みで切り上げる。
-    rendererRef.current?.setGeom3DPreviewMode({
-      merge: true,
-      pixelScale: Math.min(1, Math.ceil(effectiveZoom * 8) / 8) * dpr,
-    });
+    const pixelScale = Math.min(1, Math.ceil(effectiveZoom * 8) / 8) * dpr;
+    rendererRef.current?.setGeom3DPreviewMode({ merge: true, pixelScale });
+    gpuPreviewScaleRef.current = pixelScale;
     setRenderTick((t) => t + 1);
   }, [effectiveZoom, comp?.id]);
 
@@ -573,7 +655,9 @@ export function PreviewPanel() {
     if (!preferCache) {
       setUseCachedFrame(false);
       const t0 = performance.now();
-      rendererRef.current.renderFrame(
+      renderLive(
+        rendererRef.current,
+        renderComp,
         resolve(renderComp, frame, {
           expressions: evaluatorRef.current,
           previewCamera: previewCamera ?? undefined,
@@ -618,7 +702,7 @@ export function PreviewPanel() {
     return () => {
       cancelled = true;
     };
-  }, [renderComp, frame, renderTick, projectRevision, isPlaying, previewOverride, previewCamera, draftTransform, effectiveCacheEnabled, draftPlaybackActive, editingLive]);
+  }, [renderComp, frame, renderTick, projectRevision, isPlaying, previewOverride, previewCamera, draftTransform, effectiveCacheEnabled, draftPlaybackActive, editingLive, renderLive]);
 
   playbackConfigRef.current = {
     fps: comp?.fps ?? 30,

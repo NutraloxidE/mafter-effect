@@ -8,6 +8,7 @@
 //   multi     … 3 本同時
 //
 // 使い方: `npm run dev` 起動後 `node verify-video-playback-sync.mjs [case,...]`（ffmpeg が必要）
+//   MAFTER_GPU_PREVIEW=1 … GPU の無い環境でも GPU プレビュー（§11.4c）で再生する
 //   MAFTER_TEST_URL（既定 https://localhost:5173/） / PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH（H.264 を再生できる Chrome）
 import { execFileSync } from "node:child_process";
 import { createReadStream, mkdtempSync, rmSync } from "node:fs";
@@ -52,6 +53,7 @@ for (const [name, c] of Object.entries(CASES)) {
   if (only.length && !only.includes(name)) continue;
   const context = await browser.newContext({ viewport: { width: 1500, height: 900 }, ignoreHTTPSErrors: true });
   const page = await context.newPage();
+  if (process.env.MAFTER_GPU_PREVIEW) await page.addInitScript(() => { window.__mafterGpuPreview = true; });
   if (c.slowDecodeMs) {
     await page.addInitScript((ms) => {
       const original = AudioContext.prototype.decodeAudioData;

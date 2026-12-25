@@ -990,6 +990,19 @@ interface ExportConfig {
 
 > **実装フェーズ（progress.md と一体）**: Phase 1 = 本節 spec + `footageQuality.ts` / `footagePlayback.ts`（純関数）+ `footageQuality` prop 登録 + 単体テスト（共有 capture パイプライン非変更＝既存 export 無回帰）。Phase 2 以降でプロキシ生成・cache の quality 解決・Inspector QualitySelect・zip 正規化・bundleCollect・内蔵音声抽出の clock 統合を順次配線する。
 
+### §11.4c GPU プレビュー再生（editor-only・非直列化）
+
+編集プレビューの**再生中だけ**、コンプ全体を 1 枚の WebGL2 canvas に描く（`src/runtime/gpuPreview/`）。DOM 版は、全面の `backdrop-filter` と 3D text の canvas 転写がフレームごとに重い。停止中・編集中・export・bundle player は従来どおり。
+
+- **入力は DOM 版と同じ `ResolvedScene`**（INV-3）。ネスト comp は子の `resolve()` を使い、comp 寸法の画像に描いてから親へ貼る（isolation + clip と等価）。子の frame が変わらず動画も含まなければ、前の画像を使い回す。
+- **素材は GPU に常駐**: 画像・2D text は 1 回だけ画像化して転送し、3D text は §5.5f のメッシュを直接描く。毎フレーム送るのは uniform と、動画の新しいコマだけ。
+- **動画**: `DomRenderer.renderMediaOnly()` が `<video>` の再生と同期（§11.4）だけを続け、GPU 側はその要素から絵を受け取る。同期規則は DOM 版と同じ。
+- **縮尺**: 表示倍率 × DPR（表示倍率は 1/8 刻みで切り上げ、上限は comp の等倍）で描く。px 単位の effect の量も同じ比で縮める。
+- **対象**: solid / image / video（透過を別の絵で持つ split / packed alpha は除く）/ text（2D・3D）/ comp / audio / camera、全 blendMode、effect は blur・chromaSplit・gradientMap・mosaicLite・hyperGlow・glitchSlice・pixelStretch。**再生前に comp 全体（ネスト込み）を調べ、対象外が 1 つでもあればその comp は最初から DOM で描く**（途中で切り替えない）。画像の読み込みが終わるまで、§28 のキャッシュが有効な間、GL を CPU で模擬する環境でも DOM で描く。
+- **停止時の受け渡し**: DOM を描き直し、画像の復号を待って（最大 400ms）から canvas を外す。
+- **許容差**: 等倍で、3×3 平均後の差が 24/255 を超える画素が 1% 以下（主に文字の縁）。検査は `verify-gpu-preview.mjs`。縮小表示では、縮小してから effect を掛けるため、mosaic の升目や色ずれの縁がこれより柔らかく見える。
+- 検証用の切り替え: `globalThis.__mafterGpuPreview`（`false` = DOM のみ、`true` = GPU の無い環境でも使う、`"always"` = 停止中も使う）。
+
 ### §11.5 audio コンポーネント（MVP / 最小）
 
 - `audio` は `asset(audio)` + `gain`（**`AnimatedProp<number>`, 0..1, keyframe 可**）+ `trimStart`。タイムライン配置（inPoint/outPoint）で再生区間が決まる。後方互換: 既存 plain number の `gain` は `readGainProp()` で `staticProp` に正規化する。

@@ -533,7 +533,70 @@ export class DomRenderer implements Renderer {
     this.lastRenderedFrame = null;
   }
 
+  /**
+   * §11.4c GPU プレビューの再生用。`<video>` の再生と時刻合わせだけを行い、画は作らない（root は隠す）。
+   * 次に `renderFrame` を呼ぶと、通常の描画に戻る。
+   */
+  renderMediaOnly(scene: ResolvedScene, frame: Frame): void {
+    this.setMediaOnly(true);
+    this.renderScene(this.mediaScene(scene), frame);
+  }
+
+  /** `renderMediaOnly` が用意した `<video>`。path は外側の comp レイヤーから順の [object id, component 番号]。 */
+  mediaVideoAt(path: readonly (readonly [ObjectId, number])[]): HTMLVideoElement | null {
+    let el: HTMLElement | undefined;
+    path.forEach(([id, index], depth) => {
+      const nested = depth > 0 && el ? this.nestedElReuse.get(el) : undefined;
+      const type = depth === path.length - 1 ? "video" : "comp";
+      el = depth === 0 ? this.entries.get(id)?.children[index] : nested?.get(`${id}:${index}:${type}`);
+    });
+    return el instanceof HTMLVideoElement ? el : null;
+  }
+
+  private mediaOnly = false;
+  private setMediaOnly(on: boolean): void {
+    if (on === this.mediaOnly) return;
+    this.mediaOnly = on;
+    this.nestedModeEpoch++;
+    if (this.root) this.root.style.visibility = on ? "hidden" : "";
+  }
+
+  /** 動画を（入れ子の中も含めて）持つレイヤーだけを、effect 等を外して残す。component の並びは変えない。 */
+  private mediaScene(scene: ResolvedScene): ResolvedScene {
+    const objects: ResolvedObject[] = [];
+    for (const obj of scene.objects) {
+      const plays = (c: ResolvedComponent): boolean => c.type === "video"
+        || (c.type === "comp" && this.compHasVideo(this.pendingTimelineComps?.get(String(c.props["compId"])), 1));
+      if (obj.isAdjustment || !obj.components.some(plays)) continue;
+      objects.push({
+        ...obj,
+        components: obj.components.map((c) => (plays(c) ? c : { type: "null", props: {} })),
+        effects: [],
+        blendMode: "normal",
+        trackMatte: undefined,
+        isTrackMatteSource: false,
+      });
+    }
+    return { width: scene.width, height: scene.height, objects };
+  }
+
+  private compsWithVideo = new WeakMap<TimelineComposition, boolean>();
+  private compHasVideo(comp: TimelineComposition | undefined, depth: number): boolean {
+    if (!comp || !isCompNestDepthAllowed(depth)) return false;
+    const known = this.compsWithVideo.get(comp);
+    if (known !== undefined) return known;
+    const has = comp.objects.some((o) => o.enabled && o.components.some((c) => c.type === "video"
+      || (c.type === "comp" && this.compHasVideo(this.pendingTimelineComps?.get(String(c.props["compId"])), depth + 1))));
+    this.compsWithVideo.set(comp, has);
+    return has;
+  }
+
   renderFrame(scene: ResolvedScene, frame: Frame): void {
+    this.setMediaOnly(false);
+    this.renderScene(scene, frame);
+  }
+
+  private renderScene(scene: ResolvedScene, frame: Frame): void {
     if (!this.root) return;
     const previousRenderedFrame = this.lastRenderedFrame;
     const loopWrapFrame =
@@ -2330,6 +2393,7 @@ export class DomRenderer implements Renderer {
   private pendingTimelineComps: Map<string, TimelineComposition> | null = null;
 
   setTimelineComps(comps: Map<string, TimelineComposition>): void {
+    this.compsWithVideo = new WeakMap();
     this.pendingTimelineComps = comps;
     this.nestedEvaluatorEpoch++;
   }
@@ -2395,7 +2459,7 @@ export class DomRenderer implements Renderer {
     if (!isCompNestDepthAllowed(depth)) return;
 
     // §28.11 — ラスター化対象のネスト comp は comp 単位画像（blob URL）で描く。
-    if (this.nestedCompRasterizer?.isRasterized(childComp.id)) {
+    if (!this.mediaOnly && this.nestedCompRasterizer?.isRasterized(childComp.id)) {
       this.renderNestedCompRaster(container, childComp, childFrame);
       return;
     }
@@ -2424,9 +2488,10 @@ export class DomRenderer implements Renderer {
 
     // §23.3b: 子 comp の expression を評価するため comp 固有の evaluator を渡す。
     // 渡さないと nested comp 内の wiggle 等が静的化し、opacity/effect param も動かない。
-    const childScene = resolve(childComp, childFrame, {
+    const resolvedChild = resolve(childComp, childFrame, {
       expressions: this.pendingCompEvaluators?.get(childComp.id),
     });
+    const childScene = this.mediaOnly ? this.mediaScene(resolvedChild) : resolvedChild;
     // §23.3a: isolation:isolate で内部ブレンドを precomp 内に閉じる（AE collapse OFF 相当）。
     // これで mix-blend-mode が外側へ漏れず、export の単一 capture でも内部ブレンドがネイティブに焼ける。
     const containerStyle = container.style;
