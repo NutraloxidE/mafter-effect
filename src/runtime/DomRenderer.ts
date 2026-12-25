@@ -550,6 +550,7 @@ export class DomRenderer implements Renderer {
         this.restoreAdjustmentSuppression(id);
         // §11.4 配下の <video> は破棄せずプールへ退避（同一アセットのカット境界で再利用する）。
         this.stashVideosToPool(entry);
+        if (!this.exportVideoStep) this.stashNestedVideos(entry.div);
         // 離脱オブジェクトごと div を破棄する前に split/packed alpha の GL compositor を明示解放
         // する（予算カウンタ・実 GL context のリーク防止。node.remove() だけでは解放されない）。
         this.releaseAlphaGlCompositorsUnder(entry.div);
@@ -700,6 +701,17 @@ export class DomRenderer implements Renderer {
     }
   }
 
+  /** §11.4 画面から外れるネスト comp 配下の `<video>` もプールへ退避する（live 専用）。 */
+  private stashNestedVideos(root: Element): HTMLVideoElement[] {
+    // split alpha の mask 動画も同じ asset 名を持つが、中身は別の絵なので退避しない。
+    const videos = [...root.querySelectorAll<HTMLVideoElement>(`video[data-mafter-video-asset]:not(.${SPLIT_ALPHA_VIDEO_CLASS})`)];
+    for (const el of videos) {
+      el.remove();
+      this.videoPool.stash(el.dataset.mafterVideoAsset!, el);
+    }
+    return videos;
+  }
+
   /**
    * §11.4 同一アセットの空き `<video>` をプールから1つ取り出す（無ければ null）。
    * 途切れず続く要素 → 読み出し位置が targetSec に近い要素（先読み済み）の順に選ぶ。
@@ -749,13 +761,8 @@ export class DomRenderer implements Renderer {
 
   private getActiveVideoAssetIds(): Set<string> {
     const ids = new Set<string>();
-    for (const entry of this.entries.values()) {
-      for (const el of entry.children) {
-        if (el instanceof HTMLVideoElement) {
-          const assetId = el.dataset.mafterVideoAsset;
-          if (assetId) ids.add(assetId);
-        }
-      }
+    for (const el of this.root?.querySelectorAll<HTMLVideoElement>("video[data-mafter-video-asset]") ?? []) {
+      ids.add(el.dataset.mafterVideoAsset!);
     }
     return ids;
   }
@@ -2355,8 +2362,11 @@ export class DomRenderer implements Renderer {
     }
     const seenObjIds = new Set<ObjectId>();
     for (const obj of childScene.objects) seenObjIds.add(obj.id);
+    // §11.4 離脱する <video> は、入場側が引き継げるように先にプールへ退避する（トップレベルと同じ順序）。
+    const stashedVideos = new Set<HTMLElement>();
     for (const [id, wrapperDiv] of wrappers) {
       if (seenObjIds.has(id)) continue;
+      if (!this.exportVideoStep) for (const el of this.stashNestedVideos(wrapperDiv)) stashedVideos.add(el);
       this.releaseAlphaGlCompositorsUnder(wrapperDiv);
       wrapperDiv.remove();
       wrappers.delete(id);
@@ -2466,9 +2476,19 @@ export class DomRenderer implements Renderer {
           // 2D=clearGeom3DCanvas+applyTextEl、video: src/seek/syncVideoElementTime）ため、
           // 再利用しても描画結果は変わらない。他型は従来どおり毎フレーム新規。
           const persistsAcrossFrames = c.type === "text" || c.type === "video";
-          const el = (persistsAcrossFrames ? prevEls.get(reuseKey) : undefined) ?? createComponentEl(c.type);
-          if (persistsAcrossFrames) nextEls.set(reuseKey, el);
           const hostInPoint = (c.props["_hostInPoint"] as number | undefined) ?? 0;
+          const pooledAsset = c.type === "video" && !this.exportVideoStep ? c.props["asset"] : undefined;
+          const el = (persistsAcrossFrames ? prevEls.get(reuseKey) : undefined)
+            ?? (typeof pooledAsset === "string" && pooledAsset !== ""
+              ? this.acquireVideoFromPool(
+                  pooledAsset,
+                  (childFrame - hostInPoint + ((c.props["trimStart"] as number | undefined) ?? 0)) / childComp.fps,
+                  childFrame,
+                  childComp.fps,
+                )
+              : null)
+            ?? createComponentEl(c.type);
+          if (persistsAcrossFrames) nextEls.set(reuseKey, el);
           // §16.2 split alpha: ensureSplitAlphaCompanion は video.parentElement に依存するため、
           // updateComponentEl より先に append する（順序を変えると nested comp 内の split alpha
           // video が「parent なし」で例外を投げる）。
@@ -2560,7 +2580,7 @@ export class DomRenderer implements Renderer {
 
     // 今フレーム使われなかった持ち越し el（レイヤー削除・3D OFF・型変更）は明示的に解放する。
     for (const [key, el] of prevEls) {
-      if (nextEls.get(key) === el) continue;
+      if (nextEls.get(key) === el || stashedVideos.has(el)) continue;
       this.releaseAlphaGlCompositorsUnder(el);
       if (el instanceof HTMLVideoElement) this.teardownVideoElement(el);
     }

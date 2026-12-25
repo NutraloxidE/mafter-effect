@@ -3615,3 +3615,11 @@ GPT 5.6 指摘（ユーザー経由）を採用。`ImageAssetCache` の症状（
 - main でも同じく不合格: verify-video-export / -export-monotonic / -audio-export / -audio-preview / packed-mixed-sync。verify-bundle-video-playback と verify-video-playback-warmup / -import / -import-edges / -quality-proxy は中身が空。
 - 未検証: HEVC（iPhone 動画。Comp 10 / 18 / 23 / 27 など。クラウドの Chromium は decode 不可）と実機 GPU。
 - Next: 4K の seek は 1 回約 0.3〜0.6 秒のまま（scrub は未改善）。短 GOP の軽いプロキシを自動で作るか、WebCodecs で scrub する案が候補。PR #83〜#85 とは `public/player.js`、#85 とは `DomRenderer.ts` も衝突するので、後からマージする側で解消して player を再ビルドする。
+
+### 2026-12-25 (Claude Opus 5.6) - ネスト comp 内の動画が切り替わりで遅れる不具合の修正
+
+- 実機（Iris Xe）で実プロジェクトを再生すると、4K 動画が入る所（Master 540 / 1100 付近）だけ動画がずれた。
+- 原因: 先読みの対象が表示中の comp の直下だけで、ネスト comp の動画は入場してから読み込んでいた。離脱した要素も再利用されなかった。
+- 修正: spec §11.4 に追記し、`collectVideoClipsFromComp` がネストをたどり、`renderNestedComp` もプールを使う。書き出し（`exportVideoStep`）では使わない。§5 / INV / project.json は不変。
+- 検証: `verify-video-playback-sync.mjs nested`（クラウド）で、2 コマ超のずれ 44% → 0%、最長静止 2132 → 49ms。
+- Next: 実機で 540 / 1100 を測り直す。1950 付近の約 0.4 秒の停止は動画の切り替わりではなく、原因は未特定（クラウドでは再現しない）。
