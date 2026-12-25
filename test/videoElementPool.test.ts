@@ -61,3 +61,19 @@ describe("KeyedElementPool — stash / acquire", () => {
     expect(pool.remove("assetA", "elA1")).toBe(false);
   });
 });
+
+describe("KeyedElementPool — distance / trim", () => {
+  it("distance が最小の要素を選ぶ", () => {
+    const pool = new KeyedElementPool<number>();
+    for (const n of [3, 10, 20]) pool.stash("a", n);
+    expect(pool.acquire("a", (n) => Math.abs(n - 9))).toBe(10);
+    expect(pool.size()).toBe(2);
+  });
+
+  it("上限を超えたら古い順に取り除き、keep は残す", () => {
+    const pool = new KeyedElementPool<string>();
+    pool.stash("a", "a1"); pool.stash("b", "b1"); pool.stash("a", "a2");
+    expect(pool.trim(1, (el) => el === "a1")).toEqual(["b1", "a2"]);
+    expect(pool.acquire("a")).toBe("a1");
+  });
+});

@@ -30,7 +30,7 @@ export interface VideoLookaheadTarget {
 export interface VideoLookaheadOptions {
   /** 先読み窓（フレーム）。省略時は fps（≈1 秒）。 */
   lookaheadFrames?: number;
-  /** 現フレームで表示中の video assetId。同一アセット連結カットはプール再利用で足りるため除外。 */
+  /** 現フレームで表示中の video assetId。そのまま続くカットだけはプール再利用で足りるため除外。 */
   activeAssetIds?: ReadonlySet<string>;
   /** loop 折り返し直前に loopStart で active なクリップを先読みする。 */
   loop?: { enabled: boolean; loopStart: Frame; loopEnd: Frame };
@@ -38,9 +38,17 @@ export interface VideoLookaheadOptions {
 
 const DEFAULT_LOOKAHEAD_SEC = 1;
 
+/** prev の読み出し終端が next の読み出し始端に続くか（要素をそのまま引き継げるカット）。 */
+function isSeamlessPredecessor(prev: VideoClipLookaheadInput, next: VideoClipLookaheadInput): boolean {
+  return prev.enabled
+    && prev.assetId === next.assetId
+    && prev.outPoint === next.inPoint
+    && prev.trimStart + (prev.outPoint - prev.inPoint) === next.trimStart;
+}
+
 /**
  * 現在フレームから先読み窓内に in 点がある enabled video クリップを返す。
- * 既に表示中（currentFrame >= inPoint）・窓外・activeAssetIds と同一 asset は除外。
+ * 既に表示中（currentFrame >= inPoint）・窓外・表示中の同一 asset から途切れず続くクリップは除外。
  */
 export function computeVideoLookaheadWarmupTargets(
   currentFrame: Frame,
@@ -63,7 +71,7 @@ export function computeVideoLookaheadWarmupTargets(
     if (currentFrame >= clip.inPoint) continue;
     const framesUntilIn = clip.inPoint - currentFrame;
     if (framesUntilIn > lookahead) continue;
-    if (active?.has(clip.assetId)) continue;
+    if (active?.has(clip.assetId) && clips.some((c) => isSeamlessPredecessor(c, clip))) continue;
 
     pushUnique({
       objectId: clip.objectId,

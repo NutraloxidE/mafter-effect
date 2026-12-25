@@ -1,17 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   computePlaybackSyncState,
-  computePlaybackRateForSync,
-  dominantVideoSyncErrorSec,
   filterPrimaryVideoSamples,
   holdThresholdsForFps,
   initialPlaybackSyncState,
   isVideoReadyAtTarget,
   isVideoSampleEligible,
   maxVideoLagSec,
-  maxVideoLeadSec,
   type VideoClockSample,
 } from "../src/runtime/playbackVideoSync";
+import { computePlaybackRateForSync } from "../src/runtime/playbackRate";
 import { videoSeekThresholdSec } from "../src/runtime/videoElementSync";
 
 function sample(partial: Partial<VideoClockSample> & Pick<VideoClockSample, "targetSec" | "currentTimeSec">): VideoClockSample {
@@ -49,6 +47,11 @@ describe("computePlaybackRateForSync", () => {
     expect(computePlaybackRateForSync(10, 30)).toBe(1.04);
     expect(computePlaybackRateForSync(-10, 30)).toBe(0.96);
   });
+
+  it("allows a faster catch-up while the video is muted", () => {
+    expect(computePlaybackRateForSync(10, 30, true)).toBe(1.5);
+    expect(computePlaybackRateForSync(-10, 30, true)).toBe(0.5);
+  });
 });
 
 describe("isVideoSampleEligible", () => {
@@ -60,154 +63,55 @@ describe("isVideoSampleEligible", () => {
     ).toBe(false);
   });
 
-  it("accepts paused samples so sync-pause does not drop lead measurement", () => {
+  it("accepts paused samples", () => {
     expect(isVideoSampleEligible(sample({ targetSec: 1, currentTimeSec: 1.2, paused: true }))).toBe(true);
   });
 });
 
-describe("maxVideoLagSec / maxVideoLeadSec", () => {
-  it("returns max lag and lead among eligible samples", () => {
-    const samples = [
+describe("maxVideoLagSec", () => {
+  it("returns the max lag among eligible samples", () => {
+    expect(maxVideoLagSec([
       sample({ targetSec: 2, currentTimeSec: 1 }),
       sample({ targetSec: 1, currentTimeSec: 1.5 }),
       sample({ targetSec: 5, currentTimeSec: 0, ended: true }),
-    ];
-    expect(maxVideoLagSec(samples)).toBeCloseTo(1, 6);
-    expect(maxVideoLeadSec(samples)).toBeCloseTo(0.5, 6);
+    ])).toBeCloseTo(1, 6);
   });
 
-  it("uses presentedSec when available and currentTimeSec as fallback", () => {
-    const samples = [
-      sample({ targetSec: 2, currentTimeSec: 1, presentedSec: 1.9 }),
-      sample({ targetSec: 1, currentTimeSec: 1.5 }),
-    ];
-    expect(maxVideoLagSec(samples)).toBeCloseTo(0.1, 6);
-    expect(maxVideoLeadSec(samples)).toBeCloseTo(0.5, 6);
-    expect(dominantVideoSyncErrorSec(samples)).toBeCloseTo(-0.5, 6);
+  it("uses presentedSec when available", () => {
+    expect(maxVideoLagSec([sample({ targetSec: 2, currentTimeSec: 1, presentedSec: 1.9 })])).toBeCloseTo(0.1, 6);
   });
 });
 
 describe("computePlaybackSyncState", () => {
   const th = holdThresholdsForFps(30);
-  const enter = th.enterSec + 0.001;
-  const exit = th.exitSec;
+  const lagging = (lag: number) => [sample({ targetSec: 1 + lag, currentTimeSec: 1 })];
 
-  it("holds timeline when video lags beyond the five-frame failsafe", () => {
-    const next = computePlaybackSyncState(
-      initialPlaybackSyncState(),
-      [sample({ targetSec: 1 + enter, currentTimeSec: 1 })],
-      th,
-      1000,
-    );
-    expect(next.holdTimeline).toBe(true);
-    expect(next.pauseVideo).toBe(false);
+  it("holds the timeline only beyond the five-frame threshold", () => {
+    expect(computePlaybackSyncState(initialPlaybackSyncState(), lagging(th.enterSec * 0.99), th, 0).holdTimeline).toBe(false);
+    expect(computePlaybackSyncState(initialPlaybackSyncState(), lagging(th.enterSec * 1.01), th, 0).holdTimeline).toBe(true);
   });
 
-  it("pauses video when video leads beyond the five-frame failsafe", () => {
-    const next = computePlaybackSyncState(
-      initialPlaybackSyncState(),
-      [sample({ targetSec: 1, currentTimeSec: 1 + enter })],
-      th,
-      1000,
-    );
-    expect(next.pauseVideo).toBe(true);
+  it("does not hold when the video leads", () => {
+    const next = computePlaybackSyncState(initialPlaybackSyncState(), [sample({ targetSec: 1, currentTimeSec: 3 })], th, 0);
     expect(next.holdTimeline).toBe(false);
   });
 
-  it("prefers timeline hold over video pause when both lag and lead exist", () => {
-    const next = computePlaybackSyncState(
-      initialPlaybackSyncState(),
-      [
-        sample({ targetSec: 2, currentTimeSec: 1 }), // lag 1s
-        sample({ targetSec: 1, currentTimeSec: 2 }), // lead 1s
-      ],
-      th,
-      1000,
-    );
-    expect(next.holdTimeline).toBe(true);
-    expect(next.pauseVideo).toBe(false);
+  it("keeps holding until the lag drops to half a frame (hysteresis)", () => {
+    const held = computePlaybackSyncState(initialPlaybackSyncState(), lagging(1), th, 0);
+    expect(computePlaybackSyncState(held, lagging(th.enterSec / 2), th, 100).holdTimeline).toBe(true);
+    expect(computePlaybackSyncState(held, lagging(th.exitSec * 0.5), th, 100).holdTimeline).toBe(false);
   });
 
-  it("keeps pause while lead is between exit and enter (hysteresis)", () => {
-    const pausing = {
-      holdTimeline: false,
-      pauseVideo: true,
-      holdStartedAtMs: null,
-      pauseStartedAtMs: 1000,
-    };
-    const midLead = (th.enterSec + th.exitSec) / 2;
-    const still = computePlaybackSyncState(
-      pausing,
-      [sample({ targetSec: 1, currentTimeSec: 1 + midLead, paused: true })],
-      th,
-      1100,
-    );
-    expect(still.pauseVideo).toBe(true);
-
-    const released = computePlaybackSyncState(
-      pausing,
-      [sample({ targetSec: 1, currentTimeSec: 1 + exit * 0.5, paused: true })],
-      th,
-      1100,
-    );
-    expect(released.pauseVideo).toBe(false);
-  });
-
-  it("does not oscillate pause on jitter around enter threshold", () => {
-    let state = initialPlaybackSyncState();
-    const justAbove = th.enterSec * 1.01;
-    const justBelow = th.enterSec * 0.99;
-    state = computePlaybackSyncState(
-      state,
-      [sample({ targetSec: 1, currentTimeSec: 1 + justAbove })],
-      th,
-      0,
-    );
-    expect(state.pauseVideo).toBe(true);
-    state = computePlaybackSyncState(
-      state,
-      [sample({ targetSec: 1, currentTimeSec: 1 + justBelow, paused: true })],
-      th,
-      16,
-    );
-    expect(state.pauseVideo).toBe(true);
-  });
-
-  it("force-releases pause after maxHoldSec", () => {
+  it("gives up after maxHoldSec and does not hold again until the video has caught up", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const pausing = {
-      holdTimeline: false,
-      pauseVideo: true,
-      holdStartedAtMs: null,
-      pauseStartedAtMs: 0,
-    };
-    const forced = computePlaybackSyncState(
-      pausing,
-      [sample({ targetSec: 1, currentTimeSec: 3, paused: true })],
-      th,
-      1000,
-    );
-    expect(forced.pauseVideo).toBe(false);
-    expect(warn).toHaveBeenCalled();
-    warn.mockRestore();
-  });
-
-  it("force-releases timeline hold after maxHoldSec", () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const holding = {
-      holdTimeline: true,
-      pauseVideo: false,
-      holdStartedAtMs: 0,
-      pauseStartedAtMs: null,
-    };
-    const forced = computePlaybackSyncState(
-      holding,
-      [sample({ targetSec: 3, currentTimeSec: 1 })],
-      th,
-      1000,
-    );
-    expect(forced.holdTimeline).toBe(false);
-    expect(warn).toHaveBeenCalled();
+    let state = computePlaybackSyncState(initialPlaybackSyncState(), lagging(1), th, 0);
+    state = computePlaybackSyncState(state, lagging(1), th, 1000);
+    expect(state).toMatchObject({ holdTimeline: false, holdGaveUp: true });
+    // 止め直すと 1 秒に 1 フレームしか進まなくなる。
+    state = computePlaybackSyncState(state, lagging(1), th, 1016);
+    expect(state.holdTimeline).toBe(false);
+    state = computePlaybackSyncState(state, lagging(0), th, 1032);
+    expect(computePlaybackSyncState(state, lagging(1), th, 1048).holdTimeline).toBe(true);
     warn.mockRestore();
   });
 });
@@ -252,6 +156,11 @@ describe("filterPrimaryVideoSamples", () => {
 });
 
 describe("isVideoReadyAtTarget", () => {
+  it("treats the last frame as ready when the target is past the end of the source", () => {
+    const video = { currentTime: 10 - videoSeekThresholdSec(30), seeking: false, readyState: 2, duration: 10 };
+    expect(isVideoReadyAtTarget(video, 14, 30)).toBe(true);
+  });
+
   it("is true when currentTime is within half-frame of seek target and data is ready", () => {
     const fps = 30;
     const targetSec = 1;

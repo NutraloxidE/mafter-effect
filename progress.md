@@ -3603,3 +3603,15 @@ GPT 5.6 指摘（ユーザー経由）を採用。`ImageAssetCache` の症状（
 - 検証: typecheck / build PASS。IndexedDB mock preload を付け .claude checkout を除いた全体テスト 155 files / 1486 tests 全 PASS。resourceFileKind の 13 ケースを追加。
 - 恒久 Playwright ハーネス verify-resource-drop.mjs を追加（MAFTER_TEST_URL、既定 localhost:5188、installed Chrome、成果物は OS temp）。実 SVG / canvas PNG / MediaRecorder WebM / PCM WAV の混在ドロップ、連続キュー、overlay enter/leave、順序と kind と寸法、保存再読込、読み込み失敗注入後の継続、非対応 file の表示、menu 複数選択、内部 MIME 非横取り、bin への内部移動を PASS。screenshot を目視。
 - Next: この変更を main に反映し、本番 Vercel deployment と本番 URL の D&D を確認する。Cloudflare Actions の既知 billing block は前項参照。
+
+### 2026-12-25 (Claude Code) - 動画レイヤーの再生が固まる・遅れる不具合の修正
+
+- ユーザー要請: 昔のプロジェクトの動画が「再生されない時がある」「シークでは動くが再生で固まる」「最初だけ一瞬再生される」「遅れる」。動画系を爆速に。
+- 原因（main で再現）: ① 音声マスター時、0.5 秒以上かかる追いつき seek を完了前にやり直し続け、絵が出ない。② 音声 decode 待ちの間に映像だけ先行し、その後タイムラインが追いつくまで pause。③ ソース尺を超えたレイヤーで毎フレーム seek。④ 先読みが新しい要素を温めず、同一素材で位置が飛ぶカットは対象外。⑤ 速度補正と pause が comp 全体に掛かり、1 本の遅れが全動画に波及。
+- 修正: spec §11.4 / §11.5 を先に方針化（INV / §5 / project.json 形式は不変）。`syncVideoElementPlayback` が動画ごとに判断。`playbackVideoSync.ts` は timeline hold だけに縮小。音声の準備は再生開始前に行い、未 decode の video 内蔵音声は待たない。player 再ビルド済み。
+- 計測（GPU なしクラウド、main → 本変更）: 音声 decode 4 秒の開始 4150→74ms・以後ずれっぱなし → 同期。4K 長 GOP へのカットの静止 4877（最後まで）→1201ms で復帰。尺超えのずれ 78→0%。3 本同時のずれ 16→0%。_pj17 の Comp 10 開始 823→144ms。
+- export: 尺超えを含む 18 フレームのピクセルハッシュが main と一致。速度は変わらない。
+- 検証: 全 1516 テスト PASS（既知の multiSelect 系 IndexedDB 未定義の未処理エラー 4 件は出る）、typecheck / build PASS。空だった `verify-video-playback-sync.mjs` を合成動画の回帰ゲートにした（main では slowAudio / cutJump / pastEnd が FAIL、本変更で 5 ケース PASS）。
+- main でも同じく不合格: verify-video-export / -export-monotonic / -audio-export / -audio-preview / packed-mixed-sync。verify-bundle-video-playback と verify-video-playback-warmup / -import / -import-edges / -quality-proxy は中身が空。
+- 未検証: HEVC（iPhone 動画。Comp 10 / 18 / 23 / 27 など。クラウドの Chromium は decode 不可）と実機 GPU。
+- Next: 4K の seek は 1 回約 0.3〜0.6 秒のまま（scrub は未改善）。短 GOP の軽いプロキシを自動で作るか、WebCodecs で scrub する案が候補。PR #83〜#85 とは `public/player.js`、#85 とは `DomRenderer.ts` も衝突するので、後からマージする側で解消して player を再ビルドする。

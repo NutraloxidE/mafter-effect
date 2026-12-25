@@ -40,7 +40,7 @@ import { canvasToRasterBuffer, rasterBufferToCanvas } from "./pixelSort";
 import { processRasterChainAsync } from "./rasterProcessAsync";
 import { applyFilterChainToBuffer } from "./effectRaster";
 import { resolveEffectChain } from "./effectChain";
-import { EXPORT_VIDEO_TARGET_ATTR, isSourceContinuousAcrossCut, primeVideoElement, syncVideoElementTime, waitForVideoFrame } from "./videoElementSync";
+import { clampToMediaEnd, EXPORT_VIDEO_TARGET_ATTR, isSourceContinuousAcrossCut, primeVideoElement, syncVideoElementTime, waitForVideoFrame } from "./videoElementSync";
 import {
   isVideoReadyAtTarget,
   type VideoClockSample,
@@ -121,6 +121,12 @@ import {
 // 子要素はフレーム毎に innerHTML で破棄せず **reconcile** する（<img> の再読み込み flicker 回避）。
 // component の型シグネチャが変わったときだけ作り直す。
 
+/** §11.4 カット・折り返しの何秒前から次の動画を頭出しするか。長 GOP / 4K の seek が収まる長さ。 */
+const LOOKAHEAD_SEC = 2;
+/** 同時に頭出しする動画の上限（表示中の動画のデコードを邪魔しないため）。 */
+const MAX_LOOKAHEAD_VIDEOS = 3;
+/** 表示していない <video> を残す上限。 */
+const MAX_IDLE_VIDEOS = 4;
 const BASE_Z = 10; // z-index はこの値を起点に zOrder*BASE_Z で割り当てる
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -345,9 +351,8 @@ export class DomRenderer implements Renderer {
   private previewVideoPlayback = false;
   /** export 中は video を play ステップで進め、毎フレーム seek を避ける。 */
   private exportVideoStep = false;
-  /** §11.4 映像先行ゲート: playback 中に video を pause（seek しない）。 */
-  private playbackPauseForSync = false;
-  private playbackRateForSync = 1;
+  /** §11.4 映像が遅れてもタイムラインが待たない（音声マスター・hold 断念後）。追いつき seek の補正に使う。 */
+  private timelineRunsFree = false;
   /** §11.7 bundle: true の間は playbackMode 中でも video を unmute しない（autoplay ポリシー回避）。 */
   private muteVideoPlayback = false;
   /**
@@ -371,6 +376,7 @@ export class DomRenderer implements Renderer {
     previewVideoPlayback?: boolean;
     exportVideoStep?: boolean;
     muteVideoPlayback?: boolean;
+    timelineRunsFree?: boolean;
     persistentlyMutedVideoIds?: ReadonlySet<string> | null;
     loop?: { enabled: boolean; loopStart: Frame; loopEnd: Frame };
   }): void {
@@ -391,12 +397,11 @@ export class DomRenderer implements Renderer {
     if (opts.exportCompositeMode !== undefined) this.exportCompositeMode = opts.exportCompositeMode;
     if (opts.exportVideoStep !== undefined) this.exportVideoStep = opts.exportVideoStep;
     if (opts.muteVideoPlayback !== undefined) this.muteVideoPlayback = opts.muteVideoPlayback;
+    if (opts.timelineRunsFree !== undefined) this.timelineRunsFree = opts.timelineRunsFree;
     if (opts.persistentlyMutedVideoIds !== undefined) this.persistentlyMutedVideoIds = opts.persistentlyMutedVideoIds;
     if (opts.loop !== undefined) this.previewLoop = opts.loop;
     if (opts.previewVideoPlayback !== undefined) {
       if (this.previewVideoPlayback && !opts.previewVideoPlayback) {
-        this.playbackPauseForSync = false;
-        this.playbackRateForSync = 1;
         this.pauseAllVideos();
         this.clearVideoLookaheadWarmups();
       }
@@ -418,34 +423,20 @@ export class DomRenderer implements Renderer {
   }
 
   /**
-   * §11.4 双方向同期 — 映像先行時にマウント video を即 pause / 解除で play 再開。
-   * seek はしない（旧 HW スタッタ対策 A）。
+   * §11.4 タイムラインの hold 中に呼ぶ。描画が止まっている間も、遅れていない動画が
+   * 先へ走らないようにする。
    */
-  setPlaybackPauseForSync(pause: boolean): void {
-    if (this.playbackPauseForSync === pause) return;
-    this.playbackPauseForSync = pause;
-    if (pause) {
-      this.forEachVideoElement((video) => {
-        try {
-          if (!video.paused) video.pause();
-        } catch {
-          /* best-effort */
-        }
-      });
-      return;
-    }
+  syncHeldVideos(fps: number): void {
     if (!this.previewVideoPlayback) return;
-    this.forEachVideoElement((video) => {
-      try {
-        void video.play();
-      } catch {
-        /* best-effort */
-      }
+    this.forEachVideoElement((video, objectId) => {
+      const targetSec = Number(video.dataset.mafterTargetSec);
+      if (!Number.isFinite(targetSec)) return;
+      syncVideoElementTime(video, targetSec, fps, {
+        playbackMode: true,
+        forceMuted: this.muteVideoPlayback || (this.persistentlyMutedVideoIds?.has(objectId) ?? false),
+        presentedSec: getPresentedMediaTimeSec(video) ?? undefined,
+      });
     });
-  }
-
-  setPlaybackRateForSync(rate: number): void {
-    this.playbackRateForSync = Number.isFinite(rate) ? Math.max(0.96, Math.min(1.04, rate)) : 1;
   }
 
   setTextQuality(mode: "draft" | "precise"): void {
@@ -656,6 +647,9 @@ export class DomRenderer implements Renderer {
 
     // §11.4 入場処理で再利用されずプールに残った <video> を静音（離脱クリップの音漏れ防止）。
     this.quiescePooledVideos();
+    // ブラウザは同時に持てるメディア数に上限があり、溜め込むと新しい動画が読み込めなくなる。
+    const warming = new Set(this.lookaheadVideos.values());
+    for (const el of this.videoPool.trim(MAX_IDLE_VIDEOS, (v) => warming.has(v))) this.teardownVideoElement(el);
 
     // §11.4 異なるアセット間カット境界 — 再生中のみ in 点が近い clip を offscreen で先読み prime しプールへ投入。
     this.scheduleVideoLookaheadWarmup(frame);
@@ -706,9 +700,21 @@ export class DomRenderer implements Renderer {
     }
   }
 
-  /** §11.4 同一アセットの空き `<video>` をプールから1つ取り出す（無ければ null）。 */
-  private acquireVideoFromPool(assetId: string): HTMLVideoElement | null {
-    const el = this.videoPool.acquire(assetId);
+  /**
+   * §11.4 同一アセットの空き `<video>` をプールから1つ取り出す（無ければ null）。
+   * 途切れず続く要素 → 読み出し位置が targetSec に近い要素（先読み済み）の順に選ぶ。
+   */
+  private acquireVideoFromPool(assetId: string, targetSec: number, frame: Frame, fps: number): HTMLVideoElement | null {
+    const el = this.videoPool.acquire(assetId, (v) => {
+      const prevSec = v.dataset.mafterTargetSec;
+      const prevFrame = v.dataset.mafterTargetFrame;
+      const continues = isSourceContinuousAcrossCut(
+        prevSec === undefined ? undefined : Number(prevSec),
+        prevFrame === undefined ? undefined : Number(prevFrame),
+        targetSec, frame, fps,
+      );
+      return continues ? -1 : Math.abs(v.currentTime - targetSec);
+    });
     if (!el) return null;
     for (const [objectId, tracked] of this.lookaheadVideos) {
       if (tracked === el) {
@@ -785,9 +791,10 @@ export class DomRenderer implements Renderer {
     if (!clips || clips.length === 0) return;
     const fps = this.currentComp?.fps ?? 30;
     const targets = computeVideoLookaheadWarmupTargets(frame, fps, clips, {
+      lookaheadFrames: Math.round(fps * LOOKAHEAD_SEC),
       activeAssetIds: this.getActiveVideoAssetIds(),
       loop: this.previewLoop,
-    });
+    }).slice(0, MAX_LOOKAHEAD_VIDEOS);
     const wanted = new Set(targets.map((t) => t.objectId));
 
     for (const objectId of [...this.lookaheadVideos.keys()]) {
@@ -805,7 +812,6 @@ export class DomRenderer implements Renderer {
     for (const t of targets) {
       if (t.reason !== "loop" && this.entries.has(t.objectId)) continue;
       if (this.lookaheadVideos.has(t.objectId)) continue;
-      if (this.videoPool.has(t.assetId)) continue;
 
       const clip = clips.find((c) => c.objectId === t.objectId);
       const quality = normalizeFootageQuality(clip?.footageQuality);
@@ -824,13 +830,22 @@ export class DomRenderer implements Renderer {
       const src = this.imageCache.getUrlForQuality(t.assetId, effQuality) ?? "";
       if (!src) continue;
 
-      const video = document.createElement("video");
-      video.controls = false;
-      video.style.cssText = "position:absolute;top:0;left:0;pointer-events:none";
-      video.muted = true;
-      video.playsInline = true;
-      video.preload = "auto";
-      video.src = src;
+      // 使い終わった同じ素材の要素があれば、読み込み直さずに頭出しだけする。
+      const warming = new Set(this.lookaheadVideos.values());
+      const idle = this.videoPool.acquire(t.assetId, (v) =>
+        warming.has(v) || v.getAttribute("src") !== src ? Infinity : Math.abs(v.currentTime - t.targetSec));
+      let video: HTMLVideoElement;
+      if (idle && !warming.has(idle) && idle.getAttribute("src") === src) {
+        video = idle;
+      } else {
+        if (idle) this.videoPool.stash(t.assetId, idle);
+        video = createComponentEl("video") as HTMLVideoElement;
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = "auto";
+        video.src = src;
+      }
+      delete video.dataset.mafterTargetFrame;
       video.dataset.mafterVideoAsset = t.assetId;
       video.dataset.mafterTargetSec = String(t.targetSec);
       video.dataset.mafterLookaheadObjectId = t.objectId;
@@ -838,14 +853,8 @@ export class DomRenderer implements Renderer {
       this.lookaheadVideos.set(t.objectId, video);
       this.videoPool.stash(t.assetId, video);
 
-      void ensureVideosPrimed([
-        {
-          assetId: t.assetId,
-          targetSec: t.targetSec,
-          fps,
-          prime: () => primeVideoElement(video, t.targetSec, fps),
-        },
-      ]).catch(() => {
+      // primed 記録（asset@frame）は使わない: 別の要素が前に頭出し済みでも、この要素はまだ。
+      void primeVideoElement(video, t.targetSec, fps).catch(() => {
         /* best-effort */
       });
     }
@@ -865,7 +874,7 @@ export class DomRenderer implements Renderer {
     if (!assetId) return null;
     const trimStart = (props["trimStart"] as number | undefined) ?? 0;
     const targetSec = Math.max(0, (frame - hostInPoint) / fps + trimStart / fps);
-    const candidate = this.acquireVideoFromPool(assetId);
+    const candidate = this.acquireVideoFromPool(assetId, targetSec, frame, fps);
     if (!candidate) return null;
     if (!isVideoReadyAtTarget(candidate, targetSec, fps)) {
       this.videoPool.stash(assetId, candidate);
@@ -874,16 +883,11 @@ export class DomRenderer implements Renderer {
       return null;
     }
 
-    try {
-      current.muted = true;
-      if (!current.paused) current.pause();
-    } catch {
-      /* pause best-effort */
-    }
     if (current.parentNode) current.parentNode.replaceChild(candidate, current);
     else entry.contentRoot.appendChild(candidate);
     entry.children[childIndex] = candidate;
-    this.teardownVideoElement(current);
+    // 次の折り返しで頭出しし直して使う（読み込み直さない）。音は quiescePooledVideos が止める。
+    this.videoPool.stash(assetId, current);
     return candidate;
   }
 
@@ -975,7 +979,7 @@ export class DomRenderer implements Renderer {
       // A layer whose asset never resolved to a URL has no source at all. It can never reach any
       // target, so treat it as a failure rather than waiting out the decode budget on it.
       if (!video.getAttribute("src")) return false;
-      const target = Number(raw);
+      const target = clampToMediaEnd(Number(raw), video.duration, fps);
       if (!Number.isFinite(target)) continue;
       if (Math.abs(video.currentTime - target) > tolerance) return false;
       // currentTime だけでは足りない: seek は反映されているのに復号済みフレームがまだ無い状態
@@ -1161,10 +1165,11 @@ export class DomRenderer implements Renderer {
       const targetSec = Number(rawT);
       if (!Number.isFinite(targetSec)) return;
       const duration = Number(video.duration);
+      // seek 中の currentTime は「行き先」で、絵はまだ出ていない。遅れとして数える。
       samples.push({
         targetSec,
-        currentTimeSec: video.currentTime,
-        presentedSec: getPresentedMediaTimeSec(video) ?? undefined,
+        currentTimeSec: video.seeking ? targetSec - 1 : video.currentTime,
+        presentedSec: video.seeking ? undefined : getPresentedMediaTimeSec(video) ?? undefined,
         paused: video.paused,
         ended: video.ended,
         error: video.error !== null,
@@ -1176,7 +1181,7 @@ export class DomRenderer implements Renderer {
       pushSample(video, "primary");
       // §16.2 split alpha: color と alpha は独立デコード（ビットレート差が大きい）ので個別に
       // サンプルするが、companion（見えない mask ストリーム）は role: "companion" として区別する。
-      // comp 全体の holdTimeline/pauseVideo 判定（呼び出し側で primary のみに絞る）からは除外し、
+      // comp 全体の holdTimeline 判定（呼び出し側で primary のみに絞る）からは除外し、
       // per-element の resync（syncVideoElementTime）にのみ委ねる。
       const alpha = findSplitAlphaVideo(video);
       if (alpha) pushSample(alpha, "companion");
@@ -1406,7 +1411,13 @@ export class DomRenderer implements Renderer {
         const assetId = c.type === "video" ? (c.props["asset"] as string | undefined) : undefined;
         const el =
           assetId && assetId !== ""
-            ? (this.acquireVideoFromPool(assetId) ?? createComponentEl("video"))
+            ? (this.acquireVideoFromPool(
+                assetId,
+                (frame - ((c.props["_hostInPoint"] as number | undefined) ?? 0)
+                  + ((c.props["trimStart"] as number | undefined) ?? 0)) / (this.currentComp?.fps ?? 30),
+                frame,
+                this.currentComp?.fps ?? 30,
+              ) ?? createComponentEl("video"))
             : createComponentEl(c.type);
         contentRoot.appendChild(el);
         return el;
@@ -1444,7 +1455,7 @@ export class DomRenderer implements Renderer {
           isHost: geom3dHostId === obj.id,
           clearedCanvases: this.geom3dClearedCanvases,
         };
-        updateComponentEl(el, c.type, c.props, this.textQuality, this.fontCache, this.imageCache, frame, hostInPoint, fps, this.previewVideoPlayback, this.exportVideoStep, forceSeek, this.playbackPauseForSync, this.muteVideoPlayback, this.playbackRateForSync, persistentlyMuted, geom3dCamera);
+        updateComponentEl(el, c.type, c.props, this.textQuality, this.fontCache, this.imageCache, frame, hostInPoint, fps, this.previewVideoPlayback, this.exportVideoStep, forceSeek, this.muteVideoPlayback, this.timelineRunsFree, persistentlyMuted, geom3dCamera);
       }
 
       // Plugin component: registry から ComponentDef.render を呼ぶ（組み込み型は未登録でスキップ）
@@ -2483,7 +2494,7 @@ export class DomRenderer implements Renderer {
             isHost: nestedHostId === obj.id,
             clearedCanvases: geom3dCleared,
           };
-          updateComponentEl(el, c.type, c.props, this.textQuality, this.fontCache, this.imageCache, childFrame, hostInPoint, childComp.fps, this.previewVideoPlayback, this.exportVideoStep, false, this.playbackPauseForSync, this.muteVideoPlayback, this.playbackRateForSync, nestedPersistentlyMuted, nestedGeom3dCamera);
+          updateComponentEl(el, c.type, c.props, this.textQuality, this.fontCache, this.imageCache, childFrame, hostInPoint, childComp.fps, this.previewVideoPlayback, this.exportVideoStep, false, this.muteVideoPlayback, this.timelineRunsFree, nestedPersistentlyMuted, nestedGeom3dCamera);
         }
       }
       // WP-2: このフレーム touch しなかった旧子要素を除去する（isAdj トグルで content div から
@@ -2763,9 +2774,8 @@ function updateComponentEl(
   previewVideoPlayback = false,
   exportVideoStep = false,
   forceSeek = false,
-  pauseForSync = false,
   muteVideoPlayback = false,
-  playbackRateForSync = 1,
+  timelineRunsFree = false,
   /** fix-plan-v2plus (bundle 専用): 音声抽出済み video は gesture unmute 後も常時ミュート維持。 */
   persistentlyMuted = false,
   /** §5.5f 3D-extrude text の実 MVP 投影に必要なカメラ/world/comp サイズ（text 以外は未使用）。 */
@@ -2926,9 +2936,9 @@ function updateComponentEl(
         playbackMode: previewVideoPlayback,
         exportStep: exportVideoStep,
         forceSeek: cutSeek,
-        pauseForSync: previewVideoPlayback && pauseForSync,
+        compensateSeek: timelineRunsFree,
         forceMuted: muteVideoPlayback || persistentlyMuted,
-        playbackRateForSync,
+        presentedSec: getPresentedMediaTimeSec(video) ?? undefined,
       });
       if (exportVideoStep) {
         video.setAttribute(EXPORT_VIDEO_TARGET_ATTR, String(t));
@@ -2965,14 +2975,13 @@ function updateComponentEl(
           playbackMode: previewVideoPlayback,
           exportStep: exportVideoStep,
           forceSeek: cutSeek,
-          pauseForSync: previewVideoPlayback && pauseForSync,
+          compensateSeek: timelineRunsFree,
           forceMuted: muteVideoPlayback || persistentlyMuted,
-          playbackRateForSync,
         });
-        // §16.2 genlock: 定常再生中（scrub/export/カット境界/映像先行pauseのいずれでもない）
+        // §16.2 genlock: 定常再生中（scrub/export/カット境界/pause のいずれでもない）
         // だけ、color の実 currentTime に合わせて alpha の playbackRate を穏やかに補正する。
         // それ以外（export の決定論 seek 等）は rate を必ず 1 に戻す（INV-2 非干渉）。
-        if (previewVideoPlayback && !cutSeek && !pauseForSync && !video.paused && !companion.alphaVideo.paused) {
+        if (previewVideoPlayback && !cutSeek && !video.paused && !companion.alphaVideo.paused) {
           applyAlphaGenlock(video, companion.alphaVideo);
         } else {
           resetAlphaGenlockRate(companion.alphaVideo);

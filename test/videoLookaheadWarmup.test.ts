@@ -54,12 +54,13 @@ describe("computeVideoLookaheadWarmupTargets", () => {
     ).toEqual([]);
   });
 
-  it("excludes upcoming clip with same assetId as currently active", () => {
-    expect(
-      computeVideoLookaheadWarmupTargets(50, 30, [clip("b", "assetA", 60)], {
-        activeAssetIds: new Set(["assetA"]),
-      }),
-    ).toEqual([]);
+  it("同じ asset から途切れず続くクリップは先読みせず、読み出し位置が飛ぶカットは先読みする", () => {
+    const prev = { ...clip("a", "assetA", 0), outPoint: 60 };
+    const activeAssetIds = new Set(["assetA"]);
+    const run = (trimStart: number) =>
+      computeVideoLookaheadWarmupTargets(50, 30, [prev, { ...clip("b", "assetA", 60), trimStart }], { activeAssetIds });
+    expect(run(60)).toEqual([]);
+    expect(run(300).map((t) => t.objectId)).toEqual(["b"]);
   });
 
   it("returns multiple different assets in inPoint order", () => {

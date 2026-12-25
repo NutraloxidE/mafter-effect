@@ -139,6 +139,8 @@ export class ImageAssetCache {
   private readonly byId = new Map<string, ImageEntry>();
   private readonly byPath = new Map<string, ImageEntry>();
   private readonly blobUrls = new Set<string>();
+  /** 読み込み中の cacheKey。並行ロードが別の blob URL を作ると、再生中の <video> の src が差し替わる。 */
+  private readonly loading = new Map<string, Promise<void>>();
   /** §16.2 split alpha 用 companion マスク video URL（assetId → url）。 */
   private readonly alphaUrlById = new Map<string, string>();
   /** §2.2 packed alpha レイアウト（assetId → layout・原本）。 */
@@ -254,6 +256,26 @@ export class ImageAssetCache {
 
   /** §Phase3: バッチ単位で読み込み（IndexedDbFs なら 1 tx の readBatch、他 FS は並列 fs.read）。 */
   private async loadAssetBatch(
+    batch: Project["assets"],
+    fs: FileSystem,
+    proxyMaxDim: number | undefined,
+    cacheKey: (path: string, kind: string) => string,
+  ): Promise<void> {
+    const keys = batch.map((asset) => cacheKey(asset.path, asset.kind));
+    for (let busy = keys.find((k) => this.loading.has(k)); busy; busy = keys.find((k) => this.loading.has(k))) {
+      await this.loading.get(busy);
+    }
+    const task = this.loadAssetBatchExclusive(batch, fs, proxyMaxDim, cacheKey);
+    const settled = task.then(() => {}, () => {});
+    for (const key of keys) this.loading.set(key, settled);
+    try {
+      await task;
+    } finally {
+      for (const key of keys) if (this.loading.get(key) === settled) this.loading.delete(key);
+    }
+  }
+
+  private async loadAssetBatchExclusive(
     batch: Project["assets"],
     fs: FileSystem,
     proxyMaxDim: number | undefined,

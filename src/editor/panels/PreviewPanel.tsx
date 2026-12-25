@@ -51,11 +51,9 @@ import { previewCacheService } from "../previewCacheService";
 import { precompRasterService } from "../precompRasterService";
 import { compNeedsAutoPreviewCache } from "../previewCompAnalysis";
 import { runPreviewFrameClock, runPreviewPlaybackLoop } from "../../runtime/previewPlaybackLoop";
-import { PreviewAudioClock, hasPreviewAudioCandidates } from "../previewAudioClock";
+import { PreviewAudioClock, hasPreviewAudioCandidates, previewAudioAssetIds } from "../previewAudioClock";
 import {
   computePlaybackSyncState,
-  computePlaybackRateForSync,
-  dominantVideoSyncErrorSec,
   filterPrimaryVideoSamples,
   holdThresholdsForFps,
   initialPlaybackSyncState,
@@ -656,8 +654,8 @@ export function PreviewPanel() {
         thresholds,
         performance.now(),
       );
-      renderer.setPlaybackRateForSync(computePlaybackRateForSync(dominantVideoSyncErrorSec(samples), cfg.fps));
-      renderer.setPlaybackPauseForSync(syncState.pauseVideo);
+      renderer.setPreviewRenderOptions({ timelineRunsFree: syncState.holdGaveUp });
+      if (syncState.holdTimeline) renderer.syncHeldVideos(cfg.fps);
       return syncState.holdTimeline;
     };
 
@@ -690,18 +688,10 @@ export function PreviewPanel() {
       });
     };
 
-    const startClock = (): void => {
-      if (cancelled) return;
-      // Phase B（doc/issue/static-noise-problem/after-v3-implement-report.md §4）: standalone audio
-      // だけでなく video 内蔵音声「候補」があれば PreviewAudioClock を試す（実際に音声トラックが
-      // あるかは prepareAudioLayers の decode 側で判定・無ければ start() が false を返し rAF へ
-      // フォールバックする）。
-      if (!project || !hasPreviewAudioCandidates(comp, project)) {
-        stop = startRafClock();
-        return;
-      }
-      let fallbackStop: (() => void) | null = null;
-      const clock = new PreviewAudioClock(project, comp, _previewFs, {
+    // §11.5 音声候補があれば音声マスター。実際に鳴らせる音声が無ければ prepare() が false → rAF。
+    const createAudioClock = (): PreviewAudioClock | null => {
+      if (!project || !hasPreviewAudioCandidates(comp, project)) return null;
+      return new PreviewAudioClock(project, comp, _previewFs, {
         fps: cfg.fps,
         loopStart: cfg.loopStart,
         loopEnd: cfg.loopEnd,
@@ -711,41 +701,25 @@ export function PreviewPanel() {
         onPlaybackEnd: () => setPlaying(false),
         renderFrame,
         getComp: () => renderCompRef.current ?? comp,
-        getVideoClockSamples: () =>
-          filterPrimaryVideoSamples(rendererRef.current?.sampleMountedVideoClocks() ?? []),
-        onPlaybackSyncState: (s) => {
-          const renderer = rendererRef.current;
-          const samples = filterPrimaryVideoSamples(renderer?.sampleMountedVideoClocks() ?? []);
-          renderer?.setPlaybackRateForSync(computePlaybackRateForSync(dominantVideoSyncErrorSec(samples), cfg.fps));
-          rendererRef.current?.setPlaybackPauseForSync(s.pauseVideo);
-        },
       });
-      void clock.start().then((ok) => {
-        if (cancelled) { clock.stop(); return; }
-        if (ok) {
-          // Phase B: このクロックが音声を抽出済みの video は表示 <video> を持続ミュートし、
-          // ネイティブ A/V 再生（§11.4 playbackMode の unmute）との二重発音を防ぐ。
-          rendererRef.current?.setPreviewRenderOptions({
-            persistentlyMutedVideoIds: clock.getMutedVideoObjectIds(),
-          });
-        } else {
-          fallbackStop = startRafClock();
-        }
-      });
-      stop = () => {
-        clock.stop();
-        fallbackStop?.();
-        rendererRef.current?.setPreviewRenderOptions({ persistentlyMutedVideoIds: null });
-      };
     };
 
     const startPlaybackSynced = async (): Promise<void> => {
       const renderer = rendererRef.current;
-      if (renderer) {
-        await renderer.syncMountedVideosForPlay(cfg.fps, PLAY_GATE_TIMEOUT_MS).catch(() => false);
+      const audioClock = createAudioClock();
+      stop = () => audioClock?.stop();
+      const [, audioReady] = await Promise.all([
+        renderer?.syncMountedVideosForPlay(cfg.fps, PLAY_GATE_TIMEOUT_MS).catch(() => false),
+        audioClock?.prepare().catch(() => false) ?? false,
+      ]);
+      if (cancelled) {
+        audioClock?.stop();
+        return;
       }
-      if (cancelled) return;
       renderer?.setPreviewRenderOptions({
+        // 音声を抽出済みの video は <video> を持続ミュートし、二重発音を防ぐ。
+        persistentlyMutedVideoIds: audioReady && audioClock ? audioClock.getMutedVideoObjectIds() : null,
+        timelineRunsFree: audioReady,
         previewVideoPlayback: true,
         holdLastRaster: true,
         loop: {
@@ -760,7 +734,8 @@ export function PreviewPanel() {
         /* best-effort: clock は開始する */
       });
       if (cancelled) return;
-      startClock();
+      if (audioReady && audioClock) audioClock.start();
+      else stop = startRafClock();
     };
 
     void startPlaybackSynced();
@@ -768,24 +743,25 @@ export function PreviewPanel() {
     return () => {
       cancelled = true;
       stop?.();
-      rendererRef.current?.setPlaybackPauseForSync(false);
+      rendererRef.current?.setPreviewRenderOptions({ persistentlyMutedVideoIds: null, timelineRunsFree: false });
     };
   }, [isPlaying, comp?.id, draftPlaybackActive, editingLive, setFrame, setPlaying, performPreviewRender, project]);
 
-  // §11.5: 編集中 comp に音声レイヤーがあれば decode 済みバッファをメモリ常駐させ、
-  // 再生ボタンを押した瞬間に decode 待ちなく発音できるようにする（プリロード）。
+  // §11.5: 編集中 comp の音声（audio レイヤー・動画の内蔵音声・ネスト comp 内）を decode して
+  // メモリ常駐させ、再生ボタンで decode 待ちなく発音できるようにする。1 本ずつ・再生中は始めない。
   useEffect(() => {
-    if (!project || !comp) return;
-    for (const obj of comp.objects) {
-      if (!obj.enabled) continue;
-      const cmp = obj.components.find((c) => c.type === "audio");
-      const assetId = cmp?.props["asset"];
-      if (typeof assetId !== "string" || peekAudioBuffer(assetId)) continue;
-      const asset = project.assets.find((a) => a.id === assetId);
-      if (!asset) continue;
-      void loadAudioBuffer(assetId, () => _previewFs.read(asset.path)).catch(() => { /* 失敗は再生時に再試行 */ });
-    }
-  }, [project, comp?.id, comp?.objects]);
+    if (!project || !comp || isPlaying) return;
+    let cancelled = false;
+    void (async () => {
+      for (const assetId of previewAudioAssetIds(comp, project)) {
+        if (cancelled) return;
+        const asset = project.assets.find((a) => a.id === assetId);
+        if (!asset || peekAudioBuffer(assetId)) continue;
+        await loadAudioBuffer(assetId, () => _previewFs.read(asset.path)).catch(() => { /* 失敗は再生時に再試行 */ });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [project, comp?.id, comp?.objects, isPlaying]);
 
   // §11.4: 編集中 comp に動画レイヤーがあれば、idle 中に <video> を現フレームへ seek + decode
   // まで warm-up しておく（音声プリロード §11.5 と対）。Play 直後の「動画だけ遅れて登場」を防ぐ。
