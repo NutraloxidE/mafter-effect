@@ -55,7 +55,9 @@ export interface PreparedGeom3DText {
   height: number;
 }
 
-const PREPARED_MAX_BYTES = 48 * 1024 * 1024; // ~48MB。runtime-only 予算（project.json 非関与）。
+// runtime-only 予算（project.json 非関与）。1 フレームに出る 3D text が収まらないと毎フレーム全再生成に
+// 戻る（LRU の総入れ替え）ため、数百レイヤーが収まる大きさにする。
+const PREPARED_MAX_BYTES = 192 * 1024 * 1024;
 const preparedCache = new Map<string, PreparedGeom3DText>();
 let preparedBytes = 0;
 let preparedBuildCount = 0;

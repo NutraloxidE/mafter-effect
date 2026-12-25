@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isTransparentToGeom3DChain, resolveGeom3DCanvasHosts, toGeom3DLayerInfo, type Geom3DLayerInfo } from "../../src/runtime/geom3d/geom3dCanvasGroup";
+import { isTransparentToGeom3DChain, planGeom3DRuns, resolveGeom3DCanvasHosts, toGeom3DLayerInfo, type Geom3DLayerInfo } from "../../src/runtime/geom3d/geom3dCanvasGroup";
 
 // zOrder 昇順 = 下→上（resolve.ts と同じ規約）。
 function webgl(id: string, zOrder: number, share: boolean): Geom3DLayerInfo {
@@ -88,5 +88,38 @@ describe("isTransparentToGeom3DChain", () => {
   });
   it("component 無しは透過しない（描画レイヤー扱い）", () => {
     expect(isTransparentToGeom3DChain(false, [])).toBe(false);
+  });
+});
+
+describe("planGeom3DRuns (§5.5f-2)", () => {
+  const plan = (layers: Geom3DLayerInfo[], notMergeable: string[] = []) =>
+    planGeom3DRuns(
+      layers.map((l) => ({ ...l, mergeable: l.webgl && !notMergeable.includes(l.id) })),
+      resolveGeom3DCanvasHosts(layers),
+    );
+
+  it("連続する 3D レイヤーを最上位の canvas にまとめ、入力順に依存しない", () => {
+    const { canvasHosts, merged } = plan([webgl("c", 2, false), webgl("a", 0, false), webgl("b", 1, false)]);
+    expect(Object.fromEntries(canvasHosts)).toEqual({ a: "c", b: "c", c: "c" });
+    expect([...merged]).toEqual(["c"]);
+  });
+
+  it("間に描画レイヤーがあれば切り、Null は無視する", () => {
+    const { canvasHosts } = plan([
+      webgl("a", 0, false), passthrough("null", 1), webgl("b", 2, false), plain("solid", 3), webgl("c", 4, false),
+    ]);
+    expect(Object.fromEntries(canvasHosts)).toEqual({ a: "b", b: "b", c: "c" });
+  });
+
+  it("effect 等を持つレイヤーは単独の canvas のまま、前後もまたがない", () => {
+    const { canvasHosts, merged } = plan([webgl("a", 0, false), webgl("fx", 1, false), webgl("b", 2, false)], ["fx"]);
+    expect(Object.fromEntries(canvasHosts)).toEqual({ a: "a", fx: "fx", b: "b" });
+    expect(merged.size).toBe(0);
+  });
+
+  it("depth 共有グループは割らない。1 人でもまとめられなければグループごと単独にする", () => {
+    const layers = [webgl("a", 0, false), webgl("s1", 1, true), webgl("s2", 2, false), webgl("b", 3, false)];
+    expect(Object.fromEntries(plan(layers).canvasHosts)).toEqual({ a: "b", s1: "b", s2: "b", b: "b" });
+    expect(Object.fromEntries(plan(layers, ["s1"]).canvasHosts)).toEqual({ a: "a", s1: "s2", s2: "s2", b: "b" });
   });
 });

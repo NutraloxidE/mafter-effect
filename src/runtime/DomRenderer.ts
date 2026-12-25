@@ -15,7 +15,16 @@ import { resolve, type ExpressionEvaluator } from "./resolve";
 import { resolveVideoGainForFrame } from "./videoGainOnly";
 import { applyTextEl, rgbaCss } from "./textRender";
 import { parseGeom3DParams } from "./geom3d/geom3dParams";
-import { applyGeom3DText, clearGeom3DCanvas, createGeom3DCanvas, GEOM3D_CANVAS_CLASS, type Geom3DCameraContext } from "./geom3d/geom3dDomApply";
+import {
+  applyGeom3DText,
+  clearGeom3DCanvas,
+  createGeom3DCanvas,
+  createGeom3DRun,
+  GEOM3D_CANVAS_CLASS,
+  prepareGeom3DText,
+  type Geom3DCameraContext,
+  type Geom3DRun,
+} from "./geom3d/geom3dDomApply";
 import { geom3DGlContextEpoch, releaseGeom3DGl } from "./geom3d/geom3dGl";
 import {
   canReuseNestedFrame,
@@ -30,7 +39,13 @@ import {
   type NestedRenderEpochs,
   type NestedRenderState,
 } from "./nestedFrameReuse";
-import { resolveGeom3DCanvasHosts, toGeom3DLayerInfo } from "./geom3d/geom3dCanvasGroup";
+import {
+  geom3dWebglComponentIndex,
+  planGeom3DRuns,
+  resolveGeom3DCanvasHosts,
+  toGeom3DLayerInfo,
+  type Geom3DRunLayer,
+} from "./geom3d/geom3dCanvasGroup";
 import { buildMultiRingPathD, buildShapePathD, type ResolvedShapeVertex } from "./shapePath";
 import { composeRings, multiPolygonToPathD } from "./shapePathBoolean";
 import type { Ring } from "polygon-clipping";
@@ -252,6 +267,25 @@ function directImageCaptureWithElement(entry: ObjectEntry): DirectImageCaptureSo
   return { ...descriptor, image };
 }
 
+/** 1 フレームぶんの 3D レイヤーの描き分け（§5.5f-1 / §5.5f-2）。 */
+interface Geom3DFramePlan {
+  /** WebGL レイヤー id → depth を共有するグループの id。 */
+  depthGroups: Map<string, string>;
+  /** WebGL レイヤー id → canvas を宿すレイヤー id。 */
+  canvasHosts: Map<string, string>;
+  /** canvas を宿すレイヤー id → 描画のまとまり。 */
+  runs: Map<string, Geom3DRun>;
+  /** GL の中で opacity を掛けるレイヤー id → opacity。DOM 側の opacity は 1 にする。 */
+  bakedOpacity: Map<string, number>;
+}
+
+const EMPTY_GEOM3D_PLAN: Geom3DFramePlan = {
+  depthGroups: new Map(),
+  canvasHosts: new Map(),
+  runs: new Map(),
+  bakedOpacity: new Map(),
+};
+
 export class DomRenderer implements Renderer {
   readonly kind = "dom" as const;
 
@@ -322,15 +356,24 @@ export class DomRenderer implements Renderer {
   private cameraPre: Mat4 | null = null;
   /** §5.5f 3D-extrude text の実 MVP 投影用。cameraPre と対の fov（度）。カメラなし時は null。 */
   private cameraFov: number | null = null;
-  /** §5.5f-1 WebGL レイヤー id → canvas を宿す host レイヤー id（毎フレーム純関数で解き直す）。 */
-  private geom3dHosts = new Map<string, string>();
-  /**
-   * §5.5f-1 host レイヤー id → group canvas。フレームをまたいで保持する（毎フレーム作り直すと
-   * GL context が枯渇する）。host でなくなったら renderFrame の GC で releaseGeom3DGl する。
-   */
+  /** §5.5f-1/-2 現フレームの 3D レイヤーの描き分け（毎フレーム純関数で解き直す）。 */
+  private geom3dPlan: Geom3DFramePlan = EMPTY_GEOM3D_PLAN;
+  /** host レイヤー id → canvas。フレームをまたいで保持し、host でなくなったら解放する。 */
   private geom3dGroupCanvases = new Map<string, HTMLCanvasElement>();
-  /** §5.5f-1 現フレームで既に clear 済みの group canvas（最初に描くメンバーだけが clear する）。 */
-  private geom3dClearedCanvases = new Set<HTMLCanvasElement>();
+  /** §5.5f-2 連続する 3D レイヤーを 1 枚の canvas にまとめるか（編集画面のプレビュー専用）。 */
+  private mergeGeom3DLayers = false;
+  /** §5.5f-2 トップレベルの 3D canvas の画素密度。null = devicePixelRatio。 */
+  private geom3dPixelScale: number | null = null;
+
+  /**
+   * §5.5f-2 編集画面のプレビュー用の描き方。連続する 3D レイヤーを 1 枚にまとめ、canvas を文字の範囲と
+   * 表示中の画素数まで小さくする。レイヤーを 1 枚ずつ取り出す書き出し経路では使わない。
+   */
+  setGeom3DPreviewMode(opts: { merge: boolean; pixelScale: number | null }): void {
+    if (opts.merge !== this.mergeGeom3DLayers) this.nestedModeEpoch++;
+    this.mergeGeom3DLayers = opts.merge;
+    this.geom3dPixelScale = opts.pixelScale;
+  }
   /** §27.12 hold-last raster（full displacement 用）。 */
   private holdLastRaster = false;
   /** §27.4 auto_raster_mp4 — mp4/png export 時に Live調整も comp 背面 capture へ回す
@@ -550,10 +593,6 @@ export class DomRenderer implements Renderer {
     // 離脱オブジェクトの削除は入場処理より前に行う。
     // §11.4 カット境界（離脱と入場が同一フレーム）で、入場レイヤーが子 <video> を生成する前に
     // 離脱レイヤーの <video> をプールへ退避しておかないと再利用できない（順序が肝）。
-    // §5.5f-1 canvas 共有: この frame の host 割り当てを先に解く（Inspector 表示と同じ純関数）。
-    this.geom3dHosts = resolveGeom3DCanvasHosts(scene.objects.map(toGeom3DLayerInfo));
-    this.geom3dClearedCanvases = new Set();
-
     for (const [id, entry] of this.entries) {
       if (!seen.has(id)) {
         this.restoreAdjustmentSuppression(id);
@@ -568,15 +607,7 @@ export class DomRenderer implements Renderer {
       }
     }
 
-    // §5.5f-1 host でなくなった group canvas の GL context を明示解放する（entry 削除ループの後に
-    // 置く＝離脱レイヤーは既に hosts から消えている）。canvas を DOM から外すだけでは解放されない。
-    const liveGeom3DHosts = new Set(this.geom3dHosts.values());
-    for (const [hostId, canvas] of this.geom3dGroupCanvases) {
-      if (liveGeom3DHosts.has(hostId)) continue;
-      releaseGeom3DGl(canvas);
-      canvas.remove();
-      this.geom3dGroupCanvases.delete(hostId);
-    }
+    this.geom3dPlan = this.planGeom3D(scene, this.geom3dGroupCanvases, this.geom3dPixelScale);
 
     const compW = scene.width;
     const compH = scene.height;
@@ -662,14 +693,105 @@ export class DomRenderer implements Renderer {
     this.lastRenderedFrame = frame;
   }
 
-  /** §5.5f-1 host レイヤーの group canvas を取得（無ければ作る）。GL context ごとフレーム間で持ち越す。 */
-  private ensureGeom3DGroupCanvas(hostId: string): HTMLCanvasElement {
-    let canvas = this.geom3dGroupCanvases.get(hostId);
-    if (!canvas) {
-      canvas = createGeom3DCanvas();
-      this.geom3dGroupCanvases.set(hostId, canvas);
+  /** §5.5f-1/-2 この scene の 3D レイヤーをどの canvas にどの順で描くかを決め、canvas を用意する。 */
+  private planGeom3D(
+    scene: ResolvedScene,
+    canvases: Map<string, HTMLCanvasElement>,
+    pixelScale: number | null,
+  ): Geom3DFramePlan {
+    const layers = scene.objects.map((obj) => this.toGeom3DRunLayer(obj));
+    const depthGroups = resolveGeom3DCanvasHosts(layers);
+    const groupSizes = new Map<string, number>();
+    for (const host of depthGroups.values()) groupSizes.set(host, (groupSizes.get(host) ?? 0) + 1);
+
+    const objects = new Map(scene.objects.map((obj) => [obj.id, obj]));
+    for (const layer of layers) {
+      const obj = objects.get(layer.id);
+      if (!layer.mergeable || !obj || obj.opacity >= 1) continue;
+      const grouped = (groupSizes.get(depthGroups.get(layer.id) ?? "") ?? 1) > 1;
+      // 共有グループの opacity は host の div にまとめて掛かるので、メンバー単位には置き換えられない。
+      // 厚み 0 は表と裏が同じ深度に重なり、半透明の描き方だと見える面が変わる。
+      if (grouped ? depthGroups.get(layer.id) === layer.id : parseGeom3DParams(obj.components[0]?.props ?? {}).depth <= 0) layer.mergeable = false;
     }
-    return canvas;
+
+    const { canvasHosts, merged } = planGeom3DRuns(layers, depthGroups);
+    const runs = new Map<string, Geom3DRun>();
+    const bakedOpacity = new Map<string, number>();
+    const mergeable = new Set(layers.filter((l) => l.mergeable).map((l) => l.id));
+    for (const [id, hostId] of canvasHosts) {
+      if (!runs.has(hostId)) {
+        let canvas = canvases.get(hostId);
+        if (!canvas) {
+          canvas = createGeom3DCanvas();
+          canvases.set(hostId, canvas);
+        }
+        runs.set(hostId, mergeable.has(hostId)
+          ? createGeom3DRun(canvas, true, pixelScale ?? undefined)
+          : createGeom3DRun(canvas));
+      }
+      if (!merged.has(hostId)) continue;
+      const grouped = (groupSizes.get(depthGroups.get(id) ?? "") ?? 1) > 1;
+      bakedOpacity.set(id, grouped ? 1 : (objects.get(id)?.opacity ?? 1));
+    }
+    for (const [hostId, canvas] of canvases) {
+      if (runs.has(hostId)) continue;
+      releaseGeom3DGl(canvas);
+      canvas.remove();
+      canvases.delete(hostId);
+    }
+    return { depthGroups, canvasHosts, runs, bakedOpacity };
+  }
+
+  private toGeom3DRunLayer(obj: ResolvedObject): Geom3DRunLayer {
+    const info = toGeom3DLayerInfo(obj);
+    if (info.webgl) {
+      // フォント未ロード等で 2D に落ちるレイヤーを host にすると、同じ canvas の他のレイヤーごと消える。
+      const props = obj.components[geom3dWebglComponentIndex(obj.components)]?.props ?? {};
+      info.webgl = obj.isNull !== true
+        && prepareGeom3DText(props, textComponentFont(props, this.fontCache), parseGeom3DParams(props)) !== null;
+    }
+    const color = obj.components[0]?.props["color"] as RGBA | undefined;
+    return {
+      ...info,
+      // camera は何も描かないので、まとまりを切る理由にならない。
+      transparentToChain: info.transparentToChain || obj.components.every((c) => c.type === "camera" || c.type === "audio"),
+      mergeable:
+        this.mergeGeom3DLayers
+        && info.webgl
+        && obj.components.length === 1
+        && obj.blendMode === "normal"
+        && obj.isAdjustment !== true
+        && obj.trackMatte === undefined
+        && obj.isTrackMatteSource !== true
+        && !(obj.effects ?? []).some((e) => e.enabled)
+        && (color?.a ?? 1) >= 1,
+    };
+  }
+
+  /** 3D レイヤー 1 つを描くための文脈。どの canvas に、どの depth グループで描くかを含む。 */
+  private geom3dContext(
+    plan: Geom3DFramePlan,
+    obj: ResolvedObject,
+    cameraPre: Mat4 | null,
+    fov: number | null,
+    compW: number,
+    compH: number,
+  ): Geom3DCameraContext {
+    // §6.5b: 2D 層（threeD=false）はカメラ免除 — CSS 側の objectWorldTransformWithCamera と同じ規約を
+    // GL の mvp にも適用する（でないと 3D OFF の extrude text だけカメラに捕まる）。
+    const use3D = obj.threeD === true;
+    const hostId = plan.canvasHosts.get(obj.id);
+    return {
+      cameraPre: use3D ? cameraPre : null,
+      fov: use3D ? fov : null,
+      world: obj.worldTransform,
+      compW,
+      compH,
+      run: hostId ? plan.runs.get(hostId) ?? null : null,
+      isHost: hostId === obj.id,
+      depthGroup: plan.depthGroups.get(obj.id),
+      opacity: plan.bakedOpacity.get(obj.id),
+    };
   }
 
   /**
@@ -683,7 +805,7 @@ export class DomRenderer implements Renderer {
     for (const canvas of root.querySelectorAll(`canvas.${PACKED_ALPHA_CANVAS_CLASS}`)) {
       if (canvas instanceof HTMLCanvasElement) releasePackedAlphaGlCompositor(canvas);
     }
-    // §5.5f geom3d — オブジェクト削除時に per-layer WebGL context を明示解放（リーク防止）。
+    // §5.5f geom3d — オブジェクト削除時に canvas の画素メモリを明示解放。
     for (const canvas of root.querySelectorAll(`canvas.${GEOM3D_CANVAS_CLASS}`)) {
       if (canvas instanceof HTMLCanvasElement) releaseGeom3DGl(canvas);
     }
@@ -1301,7 +1423,7 @@ export class DomRenderer implements Renderer {
     // §6.5b/§5.4b 3D 層（threeD）のみカメラ view を per-object で焼く（root perspective を受けて
     // dolly/zoom が効く）。2D 層は素の worldTransform = カメラ免除（AE 準拠, z=0 で perspective 無歪み）。
     const xform = objectWorldTransformWithCamera(this.cameraPre, obj);
-    const opacity = shouldForceOpaqueForDither(obj.effects, obj.opacity)
+    const opacity = this.geom3dPlan.bakedOpacity.has(obj.id) || shouldForceOpaqueForDither(obj.effects, obj.opacity)
       ? "1"
       : String(obj.opacity);
 
@@ -1427,23 +1549,7 @@ export class DomRenderer implements Renderer {
           forceSeek = true;
         }
         const persistentlyMuted = this.persistentlyMutedVideoIds?.has(obj.id) ?? false;
-        // §6.5b: 2D 層（threeD=false）はカメラ免除 — CSS 側の objectWorldTransformWithCamera と同じ規約を
-        // GL の mvp にも適用する（でないと 3D OFF の extrude text だけカメラに捕まる）。
-        const use3D = obj.threeD === true;
-        // §5.5f-1 canvas 共有: メンバーは host の canvas へ描く。host の el がまだ処理されていなくても
-        // （host は zOrder が上＝このループでは後）canvas は先に作れる — 描画に DOM 接続は要らず、
-        // host が自分の番で adopt するのでペイント前には必ず正しい z-index の div に載る。
-        const geom3dHostId = this.geom3dHosts.get(obj.id);
-        const geom3dCamera = {
-          cameraPre: use3D ? this.cameraPre : null,
-          fov: use3D ? this.cameraFov : null,
-          world: obj.worldTransform,
-          compW,
-          compH,
-          canvas: geom3dHostId ? this.ensureGeom3DGroupCanvas(geom3dHostId) : null,
-          isHost: geom3dHostId === obj.id,
-          clearedCanvases: this.geom3dClearedCanvases,
-        };
+        const geom3dCamera = this.geom3dContext(this.geom3dPlan, obj, this.cameraPre, this.cameraFov, compW, compH);
         updateComponentEl(el, c.type, c.props, this.textQuality, this.fontCache, this.imageCache, frame, hostInPoint, fps, this.previewVideoPlayback, this.exportVideoStep, forceSeek, this.playbackPauseForSync, this.muteVideoPlayback, this.playbackRateForSync, persistentlyMuted, geom3dCamera);
       }
 
@@ -2351,23 +2457,14 @@ export class DomRenderer implements Renderer {
       wrappers.delete(id);
     }
 
-    // §5.5f-1 canvas 共有はネストでも効かせる（トップレベルと同じ純関数で host を解く）。
-    // 効かせないと per-layer 1 context のままで、3D text を十数枚積んだ precomp を親から呼んだ瞬間に
-    // Chrome の同時 WebGL context 上限（~16）を超え、古い context から黙って破棄＝ちらつく。
-    const geom3dHosts = resolveGeom3DCanvasHosts(childScene.objects.map(toGeom3DLayerInfo));
+    // §5.5f-1/-2 canvas のまとめ方はネストでもトップレベルと同じ規則で決める。
     let geom3dGroups = this.nestedGeom3dGroups.get(container);
     if (!geom3dGroups) {
       geom3dGroups = new Map<string, HTMLCanvasElement>();
       this.nestedGeom3dGroups.set(container, geom3dGroups);
     }
-    const liveGeom3dHosts = new Set(geom3dHosts.values());
-    for (const [hostId, canvas] of geom3dGroups) {
-      if (liveGeom3dHosts.has(hostId)) continue;
-      releaseGeom3DGl(canvas);
-      canvas.remove();
-      geom3dGroups.delete(hostId);
-    }
-    const geom3dCleared = new Set<HTMLCanvasElement>();
+    // ネストは親で拡大されうるので、表示倍率に合わせた縮小はしない。
+    const geom3dPlan = this.planGeom3D(childScene, geom3dGroups, null);
     // §23.3d export — この comp（再帰的に）に調整レイヤーがあれば子座標系で1枚へ確定する必要がある。
     let needsComposite = false;
     let orderCursor: ChildNode | null = container.firstChild;
@@ -2388,7 +2485,7 @@ export class DomRenderer implements Renderer {
       const touchedChildren = new Set<ChildNode>();
       const xform = objectWorldTransformWithCamera(cameraPre, obj);
       const isAdj = obj.isAdjustment === true;
-      const nestedOpacity = shouldForceOpaqueForDither(obj.effects, obj.opacity)
+      const nestedOpacity = geom3dPlan.bakedOpacity.has(obj.id) || shouldForceOpaqueForDither(obj.effects, obj.opacity)
         ? "1"
         : String(obj.opacity);
       const transform = mat4ToCss(xform);
@@ -2467,22 +2564,9 @@ export class DomRenderer implements Renderer {
           // §5.5f/§23.3b: ネスト comp でも 3D-extrude text を実投影する。カメラ・comp 寸法は
           // 「子 comp のもの」を渡す — precomp 内の 3D は子の座標系で解決され、外側の変換は
           // container 側の CSS transform が担う（AE collapse OFF 相当）。
-          const nestedHostId = geom3dHosts.get(obj.id);
-          let nestedGroupCanvas: HTMLCanvasElement | null = null;
-          if (nestedHostId) {
-            nestedGroupCanvas = geom3dGroups.get(nestedHostId) ?? createGeom3DCanvas();
-            geom3dGroups.set(nestedHostId, nestedGroupCanvas);
-          }
-          const nestedGeom3dCamera = {
-            cameraPre: obj.threeD === true ? cameraPre : null,
-            fov: obj.threeD === true ? (childScene.camera?.fov ?? null) : null,
-            world: obj.worldTransform,
-            compW: childComp.width,
-            compH: childComp.height,
-            canvas: nestedGroupCanvas,
-            isHost: nestedHostId === obj.id,
-            clearedCanvases: geom3dCleared,
-          };
+          const nestedGeom3dCamera = this.geom3dContext(
+            geom3dPlan, obj, cameraPre, childScene.camera?.fov ?? null, childComp.width, childComp.height,
+          );
           updateComponentEl(el, c.type, c.props, this.textQuality, this.fontCache, this.imageCache, childFrame, hostInPoint, childComp.fps, this.previewVideoPlayback, this.exportVideoStep, false, this.playbackPauseForSync, this.muteVideoPlayback, this.playbackRateForSync, nestedPersistentlyMuted, nestedGeom3dCamera);
         }
       }
@@ -2750,6 +2834,13 @@ function clearAlphaRemnants(parent: ParentNode, keep: "split" | "packed" | "none
   }
 }
 
+/** text component が指定するフォントのアウトライン（system フォントや未ロード時は null）。 */
+function textComponentFont(props: Record<string, unknown>, fontCache: FontOutlineCache | null) {
+  const family = typeof props["font"] === "string" ? props["font"] : "sans-serif";
+  const weight = typeof props["weight"] === "number" ? props["weight"] : 400;
+  return fontCache?.getFont(family, weight) ?? null;
+}
+
 function updateComponentEl(
   el: HTMLElement,
   type: string,
@@ -2836,9 +2927,7 @@ function updateComponentEl(
       break;
     }
     case "text": {
-      const fontFamily = typeof props["font"] === "string" ? props["font"] : "sans-serif";
-      const fontWeight = typeof props["weight"] === "number" ? props["weight"] : 400;
-      const font = fontCache?.getFont(fontFamily, fontWeight) ?? null;
+      const font = textComponentFont(props, fontCache);
       // §5.5f 3D 押し出し（実 MVP 投影・非破壊トグル）。system フォント（アウトライン抽出不可）
       // またはメッシュ生成失敗、あるいは geom3dCamera 未提供のときは既存 2D 描画へフォールバック
       // する（§26.4.1 と同じ制約）。ネスト comp も §23.3b で子 comp のカメラを渡す＝3D のまま描く。
