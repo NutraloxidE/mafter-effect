@@ -41,6 +41,17 @@ describe("textRasterScale", () => {
     expect(textRasterScale(1.1, RECT)).toBe(4);
     expect(textRasterScale(0.3, RECT)).toBe(1);
   });
+  it("回転の丸め誤差では段が変わらない", () => {
+    for (const base of [1, 2]) {
+      const scales = Array.from({ length: 720 }, (_, i) => {
+        const c = base * Math.cos((i * Math.PI) / 360), s = base * Math.sin((i * Math.PI) / 360);
+        const m = [c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 300, 200, 0, 1];
+        return textPlacement(m, null, RECT, 640, 360)!.scale;
+      });
+      expect(scales.some((v) => v > base)).toBe(true); // 誤差が実際に出ている
+      expect(new Set(scales.map((v) => textRasterScale(v, RECT)))).toEqual(new Set([base * 2]));
+    }
+  });
   it("大きすぎれば下げ、等倍に届かなければ null", () => {
     expect(textRasterScale(10, RECT)).toBe(16);
     expect(textRasterScale(40, RECT)).toBeNull();

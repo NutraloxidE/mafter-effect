@@ -413,8 +413,14 @@ function quadOp(
 
 interface TextRaster { rect: TextRect; canvas: HTMLCanvasElement }
 
-// レイヤごとに直近 1 枚。key は見た目と倍率だけなので、動くだけの文字は描き直さない。
-const textRasterCache = new WeakMap<HTMLElement, { key: string; raster: Promise<TextRaster | null> }>();
+// レイヤごとに直近 2 枚（倍率が段の境目を行き来しても描き直さない）。key は見た目と倍率だけなので、動くだけの文字も描き直さない。
+const textRasterCache = new WeakMap<HTMLElement, { key: string; raster: Promise<TextRaster | null> }[]>();
+
+/** 計測用: 文字を画像化した回数。 */
+function recordTextRaster(): void {
+  const g = globalThis as { __mafterGpuTextRasters?: number };
+  g.__mafterGpuTextRasters = (g.__mafterGpuTextRasters ?? 0) + 1;
+}
 
 /** 縁の 1px に何か描かれていれば、余白が足りず字が切れている。 */
 function touchesBorder(canvas: HTMLCanvasElement): boolean {
@@ -427,7 +433,9 @@ function touchesBorder(canvas: HTMLCanvasElement): boolean {
 function textRect(element: HTMLElement, pad: number): TextRect {
   const px = (v: string): number => Number.parseFloat(v) || 0;
   const { left, top, width, height } = element.style;
-  return { x: px(left) - pad, y: px(top) - pad, w: px(width) + 2 * pad, h: px(height) + 2 * pad };
+  // 原点を整数にして、字の位置が画像化のときにだけ丸められるのを防ぐ。
+  const x = Math.floor(px(left) - pad), y = Math.floor(px(top) - pad);
+  return { x, y, w: Math.ceil(px(left) + px(width) + pad) - x, h: Math.ceil(px(top) + px(height) + pad) - y };
 }
 
 async function rasterizeText(element: HTMLElement, rect: TextRect, scale: number, native: boolean): Promise<TextRaster | null> {
@@ -471,11 +479,13 @@ function prepareText(
   if (scale === null) return null;
 
   const key = `${scale}|${source.contentKey}`;
-  let entry = textRasterCache.get(element);
-  if (entry?.key !== key) {
+  const recent = textRasterCache.get(element) ?? [];
+  let entry = recent.find((r) => r.key === key);
+  if (!entry) {
+    recordTextRaster();
     entry = { key, raster: rasterizeText(element, rect, scale, native).catch(() => null) };
-    textRasterCache.set(element, entry);
   }
+  textRasterCache.set(element, [entry, ...recent.filter((r) => r !== entry)].slice(0, 2));
   return entry.raster.then((raster) => {
     if (!raster) return null;
     // 画像は整数 px に切り上げているので、その実寸で置き直す。

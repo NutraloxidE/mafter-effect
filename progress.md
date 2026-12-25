@@ -5,7 +5,9 @@
 
 - **描き方の決定**: ユーザーの GTX 980 Ti で 5 方式を比較。200 文字で、大きめの画像を保持して縮小する方式が 0.32ms、毎フレーム描く従来相当が 11.07ms。輪郭方式は system font で使えず、msdf は形が崩れた。
 - **実装**: [gpuText.ts](src/runtime/compositor/gpuText.ts) / [directTextCapture.ts](src/runtime/directTextCapture.ts)（spec §27.4.1）。3D レイヤとカメラにも対応。§5 型 / INV / project.json 不変。
-- **画素差**: `bench-gpu-text-parity.mjs` PASS。回転・拡縮のない文字は、従来の縦位置の丸めが無くなるため最大 0.5px ずれる（掃引して -0.5px で最も一致することを確認）。
+- **画素差**: `bench-gpu-text-parity.mjs` PASS。4 倍で描いた正解との 5x5 平均の差は GPU 5〜20、従来 14〜37。従来経路は字の位置を整数 px に丸めるため、GPU とは縦横に最大 0.5px ほどずれる。GPU で文字を描く Chrome では `spin-2x` だけ 31（上限 30。約 0.25px のずれ）。
+- **修正（Iris Xe の実機ベンチで発見）**: 倍率 1 や 2 の文字を回転させると、丸め誤差で画像の倍率の段が毎フレーム変わり、描き直していた。段の判定に許容を入れ、直近 2 枚を保持。画像の原点が小数 px で字がずれる問題も直した。
+- **既知**: `test/projectBins.test.ts` の treeOrder の 1 件が時々失敗する（単独 9 回中 1 回。文字の変更とは別のコード）。
 - **速度（CPU で GL を動かすクラウド・`true` で強制）**: pj17 `camera wiggle expression` 約 400 → 230ms/フレーム。`Comp 8` は大きい文字で約 260 → 3500ms と遅くなるため、この環境では既定で従来経路。**アプリでの実 GPU は未計測**。
 - **Next steps**: 980 Ti で `__mafterGpuText` の false / 既定を比べる。次は blur 付きの文字、ネスト comp、3D の画像 / solid / 動画。
 

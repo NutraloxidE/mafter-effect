@@ -2994,12 +2994,12 @@ HTML（live）再生でディストーション 3 種（`wave` / `ripple` / `tur
   - **画素の基準**: CPU 経路と画面の内側で maxAbs 8 / mean 0.75 以内（`bench-gpu-filter-parity.mjs`）。`chromaSplit` のずれ量が整数でないとき、画面端の列だけはこれを超える差が残る。
   - **切り分け**: `globalThis.__mafterGpuFilters = false` で常に従来経路、`true` で環境によらず GPU（非直列化）。実行した effect 数は `globalThis.__mafterGpuFilterPasses`。
 - **文字を GPU で描く（WebGL2・2026-12-25）**: browser video export（webm / mp4・非透過）の GPU 合成で、文字レイヤを毎フレーム写し取らず、1 回だけ大きめに描いた画像を保持して、位置・回転・拡縮・3D・カメラの遠近・不透明度を GPU で掛ける（[`gpuText.ts`](../src/runtime/compositor/gpuText.ts)）。
-  - **画像の倍率**: そのフレームで使う倍率の 2〜4 倍（2 のべき乗）。直前のフレームに依存させない（どのフレームから書き出しても同じ画にする・INV-1 / INV-2）。文字の見た目か倍率の段が変わったフレームだけ描き直す。縮小は mipmap と 1 画素 4x4 点の平均。
+  - **画像の倍率**: そのフレームで使う倍率の 2〜4 倍（2 のべき乗）。直前のフレームに依存させない（どのフレームから書き出しても同じ画にする・INV-1 / INV-2）。段の判定では回転の丸め誤差（1e-6）を無視する。文字の見た目か倍率の段が変わったフレームだけ描き直し、直近 2 枚を保持する。画像の原点は整数 px に置く。縮小は mipmap と 1 画素 4x4 点の平均。
   - **対象**: `text` component 1 つだけの normal blend レイヤ（`threeD` + カメラを含む）。
   - **対象外（そのレイヤだけ従来の写し取り）**: 3D 押し出し、効いている effect、調整、トラックマットの塗りと源、非 normal blend、視点の近くまで来る面、画像が大きすぎて等倍にも届かない文字。ネスト comp 内・PNG 連番・透過書き出し・preview・bundle player・WebGPU backend・CPU で GL を実行する環境も従来どおり。
   - **root を 1 回で写し取れるフレーム**は、全レイヤを写し取り無しで描けるときだけ個別合成に切り替える。
-  - **画素の基準**: 縁の濃さは描き方で異なるため 1 画素ずつの一致は求めず、5x5 平均の差で位置・太さ・色を検査する（`bench-gpu-text-parity.mjs`）。従来は回転も拡縮もない文字の縦位置が整数 px に丸められるが、GPU では丸めない（最大 0.5px の差。ゆっくり動く文字の段つきは無くなる）。
-  - **切り分け**: `globalThis.__mafterGpuText = false` で常に従来経路、`true` で環境によらず GPU（非直列化）。描いたレイヤ数は `globalThis.__mafterGpuTextLayers`。
+  - **画素の基準**: 縁の濃さは描き方で異なるため 1 画素ずつの一致は求めない。同じ場面を 4 倍の大きさで描いて縮めた画を正解とし、5x5 平均の差で位置・太さ・色を検査する（`bench-gpu-text-parity.mjs`・上限 30）。従来経路は等倍で字の位置を整数 px に丸めるため正解にしない。このため従来とは縦横に最大 0.5px ほどずれる。
+  - **切り分け**: `globalThis.__mafterGpuText = false` で常に従来経路、`true` で環境によらず GPU（非直列化）。描いたレイヤ数は `globalThis.__mafterGpuTextLayers`、画像化した回数は `__mafterGpuTextRasters`。
 - **WebGPU compositor（#78 Phase 2・実験・既定 OFF・2026-12-13）**: GPU 合成対象フレーム（WebGL2 compositor と同じ eligibility）で、実行時フラグ `globalThis.__mafterWebGpuCompositor = true` のときだけ [`WebGpuCompositor.ts`](../src/runtime/compositor/WebGpuCompositor.ts) を WebGL2 より先に試す。**既定は WebGL2 のまま**（実 GPU 計測で WebGPU が全 fixture で遅かったため・既定化は parity と速度の実機確認後に判断）。backend 選択は `project.json` に保存しない。
   - **合成式**: WebGL2 blend shader の WGSL 移植（straight source・premultiplied accumulator・15 blend mode と mosaic）。normal は固定機能の premultiplied source-over（連続する normal は 1 render pass にまとめる）、それ以外は blend shader で流す。parity の基準は Canvas2D（CPU）で許容差は WebGL2 と同じ（maxAbs 3 / mean 0.5）。
   - **非分離 blend の ClipColor**: 分母（`l - n` / `x - l`）が 0 のときは補正しない（灰色 `l` のまま）。全チャネル同値の backdrop で `lum(c)` が丸めで範囲外に出ると 0/0=NaN になり、source alpha=0 の画素でも backdrop を黒く潰していた（WebGL2 と WGSL の両方に同じ guard。2026-12-13 実測・回帰 fixture `greyNonSep`）。
