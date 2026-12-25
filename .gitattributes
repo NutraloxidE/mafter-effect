@@ -1,2 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# ビルド成果物は LF 固定。Windows (core.autocrlf=true) で CRLF チェックアウトされると
+# playerBuildFreshness の「実ビルド（LF）と byte 一致」比較が必ず落ちる。
+public/player.js text eol=lf
+public/assets/* text eol=lf

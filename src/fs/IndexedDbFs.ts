@@ -39,15 +39,17 @@ function promisifyRequest<T>(req: IDBRequest<T>): Promise<T> {
 }
 
 export class IndexedDbFs implements FileSystem {
-  private dbPromise: Promise<IDBDatabase>;
+  // 遅延オープン（WaveformCacheDb と同じ）。構築だけで indexedDB を触ると、
+  // module scope で new する側（store.ts 等）が node/test 環境で unhandled rejection を出す。
+  private dbPromise: Promise<IDBDatabase> | null = null;
   private readonly dbName: string;
 
   constructor(dbName: string = DEFAULT_DB) {
     this.dbName = dbName;
-    this.dbPromise = openDb(dbName);
   }
 
   private async tx(mode: IDBTransactionMode): Promise<IDBObjectStore> {
+    if (!this.dbPromise) this.dbPromise = openDb(this.dbName);
     const db = await this.dbPromise;
     try {
       return db.transaction(STORE, mode).objectStore(STORE);

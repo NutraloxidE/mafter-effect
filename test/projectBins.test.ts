@@ -102,8 +102,10 @@ describe("project bins serialize", () => {
   });
 
   it("preserves treeOrder entry order (not id sorted)", () => {
-    const binId = newBinId();
-    const assetId = newAssetId();
+    // canonicalize は id 昇順と一致する treeOrder を省略する（§20.5 byte 等価）ので、
+    // ULID を使うと「たまたま [bin, asset] が既定順」になって落ちる。id は固定する。
+    const binId = "01BIN000000000000000000000";
+    const assetId = "01ASSET0000000000000000000";
     let p = createBinInProject(createProject(), binId, "Folder", null);
     p = {
       ...p,

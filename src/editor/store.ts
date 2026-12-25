@@ -428,6 +428,7 @@ function reportAutosaveFailure(e: unknown): void {
   console.error("autosave failed", e);
   if (autosaveFailureReported) return;
   autosaveFailureReported = true;
+  if (typeof alert !== "function") return; // 非ブラウザ（test / worker）では console.error で十分
   alert(`自動保存に失敗しました。編集内容が保存されていません。\nzip 書き出しでバックアップを取ってください。\n\n${String(e)}`);
 }
 
@@ -583,7 +584,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
           }),
         };
         set((s) => ({ project: next, projectRevision: s.projectRevision + 1 }));
-        void saveProject(fs, next);
+        void saveProject(fs, next).catch(reportAutosaveFailure);
       } catch {
         /* 再生成失敗は best-effort（次回参照で再試行） */
       }
@@ -617,7 +618,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       projectRevision: s.projectRevision + 1,
       previewOverride: null,
     }));
-    void saveProject(fs, result.project);
+    void saveProject(fs, result.project).catch(reportAutosaveFailure);
     // フィードバックループ G9: undo バースト検知は undo() のみをフックする（applyCommand は対象外）。
     feedbackCollector.onUndo();
   },
@@ -631,7 +632,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       projectRevision: s.projectRevision + 1,
       previewOverride: null,
     }));
-    void saveProject(fs, result.project);
+    void saveProject(fs, result.project).catch(reportAutosaveFailure);
     feedbackCollector.onRedo();
   },
 
@@ -1752,7 +1753,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       }),
     };
     set((s) => ({ project: next, projectRevision: s.projectRevision + 1 }));
-    void saveProject(fs, next);
+    void saveProject(fs, next).catch(reportAutosaveFailure);
     // 画質切替に伴う warm-up のズレを防ぐため primed 状態を破棄。
     evictVideoPrimed(assetId);
     return true;

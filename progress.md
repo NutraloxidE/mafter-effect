@@ -1,5 +1,15 @@
 # Progress
 
+### 2026-08-12（Claude Opus 5）— test: projectBins フレーク根治／autosave 失敗の握り潰し／Windows の player.js 鮮度テスト
+
+- **projectBins フレークの真因**: モジュール間の状態リークではなく **ULID の順序偶然**。`canonicalizeProject` は treeOrder が id 昇順の既定と一致すると省略する（§20.5 byte 等価・正しい挙動）。テストは `newBinId()` → `newAssetId()` → `createProject()` の順で ULID を採番するので、**移動後の [bin, asset, comp] が既定順と一致する確率が常にある**。実測 38/200（約 19%）。全体実行は 1 呼び出しごとに ms が跨りやすく発生率が上がるだけで、単体実行でも同条件。
+  - **修正**: [test/projectBins.test.ts](test/projectBins.test.ts) の該当テストで id を固定（`01ASSET…` < `01BIN…`）し、意図した順序が既定順と決して一致しないようにした。
+- **`indexedDB is not defined` の unhandled rejection 4 件**: `void saveProject(fs, …)` に **catch が付いていない箇所が 4 つ**あった（proxy 再生成 / undo / redo / 画質切替）。さらに catch がある `applyCommand` 経路も `alert` 未定義（node）で catch 内が再スローしていた。
+  - **修正**: [src/editor/store.ts](src/editor/store.ts) の 4 箇所に `.catch(reportAutosaveFailure)` を追加、`reportAutosaveFailure` は非ブラウザで `alert` を呼ばない。**ブラウザ側の実バグでもある**（undo/redo の自動保存失敗が今まで完全に無音だった）。
+  - [src/fs/IndexedDbFs.ts](src/fs/IndexedDbFs.ts) は `WaveformCacheDb` と同じ**遅延オープン**へ（構築だけで `indexedDB` を触らない）。
+- **`playerBuildFreshness` の Windows 失敗（既存・別件）**: `core.autocrlf=true` で `public/player.js` が CRLF チェックアウトされ、実ビルド（LF）との byte 比較が必ず落ちていた。`.gitattributes` でビルド成果物を `eol=lf` 固定。
+- **検証**: `npx vitest run` を 3 連続実行して **153 files / 1462 tests 全 PASS・unhandled rejection 0**。`npx tsc --noEmit` クリーン。`npm run build:player` 実行済み（出力は変化なし＝IndexedDbFs は player バンドル外）。
+
 ### 2026-08-12（Claude Opus 5）— swarm: 接続時にアセットを先送り＋差分更新
 
 - **依頼**: 「繋いだ時点で、ホストからワーカーに P2P でデータを送る、追加アセットがあったら逐一更新」。
