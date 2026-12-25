@@ -45,7 +45,8 @@ describe("textRasterScale", () => {
     for (const base of [1, 2]) {
       const scales = Array.from({ length: 720 }, (_, i) => {
         const c = base * Math.cos((i * Math.PI) / 360), s = base * Math.sin((i * Math.PI) / 360);
-        const m = [c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 300, 200, 0, 1];
+        // CSS の transform は有効 6 桁で読み戻される。
+        const m = [c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 300, 200, 0, 1].map((v) => Number(v.toPrecision(6)));
         return textPlacement(m, null, RECT, 640, 360)!.scale;
       });
       expect(scales.some((v) => v > base)).toBe(true); // 誤差が実際に出ている
