@@ -1,17 +1,17 @@
 import type { Mat4 } from "../mat4";
-import { isGpuMeshCacheEnabled } from "./geom3dCacheFlags";
 import { MeshBufferCache, type MeshBufferStats } from "./geom3dMeshBufferCache";
 import type { MeshData } from "./geom3dTypes";
 
 /**
- * §5.5f 案 B — per-layer 素の WebGL canvas（three.js 不使用）。canvas は「ピクセルを作る手段」でしかなく、
- * DOM のレイヤー構造・matrix3d・blend/filter・export のレイヤー列挙には一切関与しない
- * （webgl-video-layer-plan.md §1 の確立原則を踏襲。videoAlphaGl.ts と同じ WeakMap 登録パターン）。
+ * §5.5f 案 B — 素の WebGL（three.js 不使用）。§5.5f-2: **ページ全体で 1 context を共有する**。
  *
- * **実 MVP 投影（P2・再設計）**: comp のアクティブカメラ（§6.5）と Transform（回転含む）を
- * 呼び出し側（geom3dDomApply.ts）が `mvp = Proj·cameraPre·worldTransform` として合成し、
- * このモジュールは行列を掛けるだけの薄い GL レイヤーに徹する。camera 無し・回転無し・depth=0 のとき
- * mvp は既存 2D 描画とピクセル一致するよう呼び出し側で中立化される（このファイルはそれを仮定しない）。
+ * レイヤーごとの canvas は 2D canvas で、ここで描いた矩形を `drawImage` で受け取るだけ。
+ * per-layer に context を持つと Chrome の上限（~16）を超えた分が黙って破棄されるうえ、
+ * mesh の VBO も context ごとに持ち直しになる。1 context なら mesh の転送は最初の 1 回で済み、
+ * 以後のフレームは行列などの uniform だけを送る。
+ *
+ * 投影は呼び出し側（geom3dDomApply.ts）が `mvp = Proj·cameraPre·worldTransform` として合成し、
+ * このモジュールは行列を掛けるだけの薄い GL レイヤーに徹する。
  * ライティングは comp/world 空間の平行光（`uLightDirWorld`）を `uNormalMatrix`（= world の逆転置）で
  * 変換した法線と内積する＝オブジェクトを回転させると陰影が正しく面を横断する。
  */
@@ -24,12 +24,13 @@ uniform mat4 uNormalMatrix;
 uniform vec3 uLightDirWorld;
 uniform float uAmbient;
 uniform vec4 uBaseColor;
+uniform float uOpacity;
 varying vec4 vColor;
 void main() {
   vec3 nWorld = normalize((uNormalMatrix * vec4(aNormal, 0.0)).xyz);
   float ndotl = max(0.0, dot(nWorld, -normalize(uLightDirWorld)));
   float lighting = clamp(uAmbient + (1.0 - uAmbient) * ndotl, 0.0, 1.0);
-  vColor = vec4(uBaseColor.rgb * lighting, uBaseColor.a);
+  vColor = vec4(uBaseColor.rgb * lighting, uBaseColor.a) * uOpacity;
   gl_Position = uMVP * vec4(aPosition, 1.0);
 }
 `;
@@ -73,12 +74,10 @@ function linkProgram(gl: WebGLRenderingContext, vsSrc: string, fsSrc: string): W
   return program;
 }
 
-interface Geom3DGlState {
+interface Geom3DStage {
+  canvas: HTMLCanvasElement;
   gl: WebGLRenderingContext;
   program: WebGLProgram;
-  positionBuffer: WebGLBuffer;
-  normalBuffer: WebGLBuffer;
-  indexBuffer: WebGLBuffer;
   aPosition: number;
   aNormal: number;
   uMVP: WebGLUniformLocation | null;
@@ -86,28 +85,20 @@ interface Geom3DGlState {
   uLightDirWorld: WebGLUniformLocation | null;
   uAmbient: WebGLUniformLocation | null;
   uBaseColor: WebGLUniformLocation | null;
-  /**
-   * 直前にアップロードした mesh の参照。同一参照ならバッファ再アップロードをスキップ。
-   * ponytail: 1 canvas = 1 mesh 前提の 1 スロットキャッシュ。§5.5f-1 の共有 canvas に
-   * 複数レイヤーが描くとフレームごとに全メッシュを再アップロードする（グループを組んだときだけ
-   * 効かない）。__mafterGpuMeshCache ON のときは `meshCache`（複数 VBO 常駐）が担う（§8 Phase 3）。
-   */
-  lastMesh: MeshData | null;
-  /**
-   * §8 Phase 3: mesh identity ごとの GPU buffer 常駐 cache（flag ON のときのみ遅延生成）。
-   * flag OFF なら null のまま = 従来 1-slot 経路（挙動不変）。
-   */
-  meshCache: MeshBufferCache | null;
-  broken: boolean;
+  uOpacity: WebGLUniformLocation | null;
+  meshCache: MeshBufferCache;
+  /** 現在の backing より大幅に小さい描画が続いた回数（巨大 export 後に縮めるため）。 */
+  oversizedDraws: number;
 }
 
-// §8 Phase 3: per-context GPU buffer 予算（runtime-only）。text mesh は 1 文字あたり数千頂点になりうるため
-// 45 文字級でも収まるよう 64MB。超過時は LRU eviction で deleteBuffer。
-const GPU_MESH_BUDGET_BYTES = 64 * 1024 * 1024;
+// GPU buffer 予算（runtime-only）。全レイヤーで共有する 1 個の予算なので、1 フレームに出る mesh が
+// 収まらないと毎フレーム全転送に戻る（LRU の総入れ替え）。3D text 数百個が収まる大きさにする。
+const GPU_MESH_BUDGET_BYTES = 256 * 1024 * 1024;
 
 const glStats: MeshBufferStats = { bufferUploads: 0 };
+let drawPassCount = 0;
 
-/** 累積 `bufferData` 呼び出し回数（ON/OFF 両経路を計上）。op-count ゲート用（warm frame で増分 0）。 */
+/** 累積 `bufferData` 呼び出し回数。op-count ゲート用（warm frame で増分 0）。 */
 export function geom3DGlBufferUploadCount(): number {
   return glStats.bufferUploads;
 }
@@ -116,8 +107,12 @@ export function resetGeom3DGlBufferUploadCount(): void {
   glStats.bufferUploads = 0;
 }
 
-const statesByCanvas = new WeakMap<HTMLCanvasElement, Geom3DGlState>();
-const contextEpochCanvases = new WeakSet<HTMLCanvasElement>();
+/** 累積の canvas 描画回数（1 回 = 共有 context での描画 + 2D canvas への転写 1 回）。 */
+export function geom3DGlDrawPassCount(): number {
+  return drawPassCount;
+}
+
+let stage: Geom3DStage | null = null;
 let contextEpoch = 0;
 
 /** Nested same-frame reuse invalidation source for WebGL context loss/restore. */
@@ -125,54 +120,28 @@ export function geom3DGlContextEpoch(): number {
   return contextEpoch;
 }
 
-/**
- * **GL context 数の上限に注意（§5.5f 既知のリスク・2026-07-16）**
- *
- * Chrome の同時 WebGL context は **1 ドキュメント ~16** が上限。超えると
- * `Too many active WebGL contexts. Oldest context will be lost.` を出して**古い context から
- * 黙って破棄する**＝先に描いたレイヤーの絵が消える（例外は飛ばない）。**上限はページ全体で共有**で、
- * split/packed alpha 合成（`videoAlphaGl.ts`・`MAX_GL_ALPHA_CONTEXTS = 8` の予算あり）とも食い合う。
- *
- * ここは **per-layer に 1 context を予算なしで作る**（3D text レイヤーを積むほど無制限に増える）。
- * 大量の 3D text ＋ alpha 動画を併用すると上限に届きうる — 必要になったら
- * `shouldCreateGlAlphaCompositor()` と同型の予算ロジック＋2D フォールバックをここにも入れる。
- *
- * 使い終わった canvas は必ず `releaseGeom3DGl()`（DOM 配下一括なら
- * `DomRenderer.releaseAlphaGlCompositorsUnder()`）で明示解放する。**canvas を DOM から
- * 外すだけでは解放されない**（context は canvas 要素に紐づき GC 待ちになる）。毎フレーム
- * canvas を作り直す実装は数十フレームで上限に達する（§23.3e のネスト comp が実例）。
- */
-function createState(canvas: HTMLCanvasElement): Geom3DGlState | null {
-  if (!contextEpochCanvases.has(canvas)) {
-    canvas.addEventListener("webglcontextlost", () => { contextEpoch++; });
-    canvas.addEventListener("webglcontextrestored", () => { contextEpoch++; });
-    contextEpochCanvases.add(canvas);
-  }
+function createStage(): Geom3DStage | null {
+  const canvas = document.createElement("canvas");
   const gl = canvas.getContext("webgl", {
     alpha: true,
     premultipliedAlpha: true,
-    // export のフレームキャプチャは render 直後以外のタイミングで canvas を読むため必須
-    // （webgl-video-layer-plan.md §1.2 の教訓）。
-    preserveDrawingBuffer: true,
     antialias: true,
     depth: true,
+    stencil: true,
+    // 描画直後に同じタスク内で 2D canvas へ転写するので、描画結果を残す必要はない。
+    preserveDrawingBuffer: false,
   }) as WebGLRenderingContext | null;
   if (!gl) return null;
   // MeshData.indices は Uint32Array（text は数千頂点になりうるため 16bit の 65535 上限を超えうる）。
   // WebGL1 は既定で 16bit index のみなので拡張を要求する（主要ブラウザでほぼ標準対応）。
   if (!gl.getExtension("OES_element_index_uint")) return null;
+  canvas.addEventListener("webglcontextlost", () => { contextEpoch++; });
   try {
     const program = linkProgram(gl, VERTEX_SRC, FRAGMENT_SRC);
-    const positionBuffer = gl.createBuffer();
-    const normalBuffer = gl.createBuffer();
-    const indexBuffer = gl.createBuffer();
-    if (!positionBuffer || !normalBuffer || !indexBuffer) throw new Error("createBuffer failed");
     return {
+      canvas,
       gl,
       program,
-      positionBuffer,
-      normalBuffer,
-      indexBuffer,
       aPosition: gl.getAttribLocation(program, "aPosition"),
       aNormal: gl.getAttribLocation(program, "aNormal"),
       uMVP: gl.getUniformLocation(program, "uMVP"),
@@ -180,38 +149,54 @@ function createState(canvas: HTMLCanvasElement): Geom3DGlState | null {
       uLightDirWorld: gl.getUniformLocation(program, "uLightDirWorld"),
       uAmbient: gl.getUniformLocation(program, "uAmbient"),
       uBaseColor: gl.getUniformLocation(program, "uBaseColor"),
-      lastMesh: null,
-      meshCache: null,
-      broken: false,
+      uOpacity: gl.getUniformLocation(program, "uOpacity"),
+      meshCache: new MeshBufferCache(GPU_MESH_BUDGET_BYTES),
+      oversizedDraws: 0,
     };
   } catch {
     return null;
   }
 }
 
-function getOrCreateState(canvas: HTMLCanvasElement): Geom3DGlState | null {
-  let state = statesByCanvas.get(canvas);
-  if (state && !state.broken) return state;
-  const created = createState(canvas);
-  if (!created) return null;
-  statesByCanvas.set(canvas, created);
-  return created;
+function getStage(): Geom3DStage | null {
+  // 失われた context は復帰を待たず作り直す（他の WebGL 利用者が上限を超えて追い出した場合など）。
+  if (stage && stage.gl.isContextLost()) stage = null;
+  if (!stage) stage = createStage();
+  return stage;
 }
 
-/** 明示解放。レイヤー非表示化・3D トグル OFF・オブジェクト削除時に必ず呼ぶ。 */
+const SIZE_STEP = 64;
+const SHRINK_AFTER_DRAWS = 240;
+
+/** 作業 canvas を必要な大きさ以上に保つ。拡大は即時、縮小は小さい描画が続いたときだけ。 */
+function fitStage(s: Geom3DStage, w: number, h: number): void {
+  const needW = Math.ceil(w / SIZE_STEP) * SIZE_STEP;
+  const needH = Math.ceil(h / SIZE_STEP) * SIZE_STEP;
+  const { canvas } = s;
+  if (canvas.width < needW || canvas.height < needH) {
+    canvas.width = Math.max(canvas.width, needW);
+    canvas.height = Math.max(canvas.height, needH);
+    s.oversizedDraws = 0;
+    return;
+  }
+  if (needW * needH * 4 >= canvas.width * canvas.height) {
+    s.oversizedDraws = 0;
+    return;
+  }
+  if (++s.oversizedDraws < SHRINK_AFTER_DRAWS) return;
+  canvas.width = needW;
+  canvas.height = needH;
+  s.oversizedDraws = 0;
+}
+
+/** レイヤー canvas の画素メモリを手放す（要素の GC を待たない）。 */
 export function releaseGeom3DGl(canvas: HTMLCanvasElement): void {
-  const state = statesByCanvas.get(canvas);
-  if (!state) return;
-  const { gl } = state;
-  state.meshCache?.dispose(gl); // §8: 常駐 GPU buffer を全解放
-  gl.deleteBuffer(state.positionBuffer);
-  gl.deleteBuffer(state.normalBuffer);
-  gl.deleteBuffer(state.indexBuffer);
-  gl.deleteProgram(state.program);
-  statesByCanvas.delete(canvas);
+  canvas.width = 0;
+  canvas.height = 0;
 }
 
-export interface Geom3DRenderOptions {
+export interface Geom3DDraw {
+  mesh: MeshData;
   /** Proj · cameraPre · worldTransform（呼び出し側が中立性込みで合成済み）。 */
   mvp: Mat4;
   /** 法線を world 空間へ運ぶ行列（= normalMatrix(worldTransform)）。 */
@@ -220,84 +205,104 @@ export interface Geom3DRenderOptions {
   /** comp/world 空間の平行光方向（正規化は shader 側で行う）。 */
   lightDirWorld: readonly [number, number, number];
   ambient: number;
+  /** 下に描いたものへ重ねる不透明度。1 なら上書き。 */
+  opacity: number;
   /**
-   * §5.5f-1 canvas 共有: false なら color/depth を消さずに追記する。グループ内で**最初に描く
-   * （= 最下位の）メンバーだけ true** にすること。depth buffer を残すことで 3D レイヤー同士が
-   * 正しく相互貫入する。省略時は true（共有なしの従来 per-layer 挙動）。
+   * true = 直前までの depth を捨てて上に重ねる（別々の canvas を z 順に重ねたのと同じ結果）。
+   * false = depth を共有して相互貫入させる（§5.5f-1 の canvas 共有）。
    */
-  clear?: boolean;
+  clearDepth: boolean;
+}
+
+/** 描く順に並べた 1 レイヤー分と、それが写る範囲（region と同じ座標系。null なら写らない）。 */
+export interface Geom3DBoundedDraw {
+  draw: Geom3DDraw;
+  bounds: Geom3DRegion | null;
+}
+
+/** comp 全体を `fullW×fullH` px で描いたときの、実際に描く矩形（左上原点・整数 px）。 */
+export interface Geom3DRegion {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fullW: number;
+  fullH: number;
 }
 
 /**
- * mesh を canvas に描画する。canvas サイズ（width/height 属性）は呼び出し側が
- * 事前に設定済みであること（devicePixelRatio 等の解像度判断は呼び出し側の責務）。
- * 戻り値 false は GL 未対応/context lost（呼び出し側は 2D フォールバックを検討）。
+ * draws を順に描き、結果を target（2D canvas・サイズは呼び出し側が設定済み）の (dstX, dstY) へ転写する。
+ * target のそれ以外の画素は透明になる。region は写る範囲だけに絞って渡すこと — 転写のたびに作業 canvas
+ * 全体の MSAA 解決が走るので、1 枚でも全面で描くと同じフレームの小さい canvas まで全部重くなる。
+ * 戻り値 false は GL 未対応（呼び出し側は 2D フォールバックを検討）。
  */
-export function renderGeom3D(canvas: HTMLCanvasElement, mesh: MeshData, opts: Geom3DRenderOptions): boolean {
-  const state = getOrCreateState(canvas);
-  if (!state) return false;
-  const { gl } = state;
-  if (gl.isContextLost()) {
-    state.broken = true;
-    return false;
-  }
+export function renderGeom3D(target: HTMLCanvasElement, region: Geom3DRegion, dstX: number, dstY: number, draws: readonly Geom3DBoundedDraw[]): boolean {
+  const s = getStage();
+  if (!s) return false;
+  const ctx = target.getContext("2d");
+  if (!ctx) return false;
+  const { gl } = s;
+  fitStage(s, region.w, region.h);
 
-  gl.viewport(0, 0, canvas.width, canvas.height);
+  // 矩形を作業 canvas の左下へ寄せる。整数 px の平行移動なのでラスタ結果は全面描画と変わらない。
+  gl.viewport(-region.x, region.y + region.h - region.fullH, region.fullW, region.fullH);
+  gl.enable(gl.SCISSOR_TEST);
+  gl.scissor(0, 0, region.w, region.h);
   gl.enable(gl.DEPTH_TEST);
   gl.depthFunc(gl.LEQUAL);
   gl.disable(gl.CULL_FACE); // §5.3: 巻き方向の厳密な一貫性を仮定しない（安全側）
-  if (opts.clear !== false) {
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-  }
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(s.program);
+  gl.enableVertexAttribArray(s.aPosition);
+  gl.enableVertexAttribArray(s.aNormal);
 
-  if (mesh.triangleCount === 0) return true;
+  let first = true;
+  for (const { draw: d, bounds } of draws) {
+    if (!bounds) continue;
+    const buffers = s.meshCache.getOrUpload(gl, d.mesh, glStats);
+    if (!buffers) return false;
+    // 重ねるたびに全面の depth / stencil を消すと画素数×レイヤー数の仕事になるので、写る範囲だけに絞る。
+    gl.scissor(bounds.x - region.x, region.y + region.h - bounds.y - bounds.h, bounds.w, bounds.h);
+    if (d.clearDepth && !first) gl.clear(gl.DEPTH_BUFFER_BIT);
+    first = false;
 
-  gl.useProgram(state.program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffers.position);
+    gl.vertexAttribPointer(s.aPosition, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffers.normal);
+    gl.vertexAttribPointer(s.aNormal, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buffers.index);
+    gl.uniformMatrix4fv(s.uMVP, false, d.mvp);
+    gl.uniformMatrix4fv(s.uNormalMatrix, false, d.normalMatrix);
+    gl.uniform3f(s.uLightDirWorld, d.lightDirWorld[0], d.lightDirWorld[1], d.lightDirWorld[2]);
+    gl.uniform1f(s.uAmbient, d.ambient);
+    gl.uniform4f(s.uBaseColor, d.baseColor[0], d.baseColor[1], d.baseColor[2], d.baseColor[3]);
+    gl.uniform1f(s.uOpacity, d.opacity);
 
-  // 使う VBO を決める。§8 Phase 3 の常駐 cache（flag ON）か、従来 1-slot（flag OFF・挙動不変）か。
-  let positionBuffer: WebGLBuffer;
-  let normalBuffer: WebGLBuffer;
-  let indexBuffer: WebGLBuffer;
-  if (isGpuMeshCacheEnabled()) {
-    if (!state.meshCache) state.meshCache = new MeshBufferCache(GPU_MESH_BUDGET_BYTES);
-    const buffers = state.meshCache.getOrUpload(gl, mesh, glStats);
-    if (!buffers) return false; // 生成失敗 → 呼び出し側フォールバック（誤 hit を作らない）
-    positionBuffer = buffers.position;
-    normalBuffer = buffers.normal;
-    indexBuffer = buffers.index;
-  } else {
-    positionBuffer = state.positionBuffer;
-    normalBuffer = state.normalBuffer;
-    indexBuffer = state.indexBuffer;
-    if (state.lastMesh !== mesh) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, state.positionBuffer);
-      gl.bufferData(gl.ARRAY_BUFFER, mesh.positions, gl.DYNAMIC_DRAW);
-      gl.bindBuffer(gl.ARRAY_BUFFER, state.normalBuffer);
-      gl.bufferData(gl.ARRAY_BUFFER, mesh.normals, gl.DYNAMIC_DRAW);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, state.indexBuffer);
-      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.DYNAMIC_DRAW);
-      glStats.bufferUploads += 3;
-      state.lastMesh = mesh;
+    if (d.opacity >= 1) {
+      gl.drawElements(gl.TRIANGLES, buffers.indexCount, gl.UNSIGNED_INT, 0);
+      continue;
     }
+    // 半透明は「最前面だけ」を下の絵に重ねる（CSS opacity と同じく、文字の裏側は透けない）。
+    // 1 回目で depth を確定し、2 回目は最前面と同じ深度だけを 1 画素 1 回（stencil）で合成する。
+    gl.colorMask(false, false, false, false);
+    gl.drawElements(gl.TRIANGLES, buffers.indexCount, gl.UNSIGNED_INT, 0);
+    gl.colorMask(true, true, true, true);
+    gl.clear(gl.STENCIL_BUFFER_BIT);
+    gl.enable(gl.STENCIL_TEST);
+    gl.stencilFunc(gl.EQUAL, 0, 0xff);
+    gl.stencilOp(gl.KEEP, gl.KEEP, gl.INCR);
+    gl.depthFunc(gl.EQUAL);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.drawElements(gl.TRIANGLES, buffers.indexCount, gl.UNSIGNED_INT, 0);
+    gl.disable(gl.BLEND);
+    gl.depthFunc(gl.LEQUAL);
+    gl.disable(gl.STENCIL_TEST);
   }
 
-  gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
-  gl.enableVertexAttribArray(state.aPosition);
-  gl.vertexAttribPointer(state.aPosition, 3, gl.FLOAT, false, 0, 0);
-
-  gl.bindBuffer(gl.ARRAY_BUFFER, normalBuffer);
-  gl.enableVertexAttribArray(state.aNormal);
-  gl.vertexAttribPointer(state.aNormal, 3, gl.FLOAT, false, 0, 0);
-
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
-
-  gl.uniformMatrix4fv(state.uMVP, false, opts.mvp);
-  gl.uniformMatrix4fv(state.uNormalMatrix, false, opts.normalMatrix);
-  gl.uniform3f(state.uLightDirWorld, opts.lightDirWorld[0], opts.lightDirWorld[1], opts.lightDirWorld[2]);
-  gl.uniform1f(state.uAmbient, opts.ambient);
-  gl.uniform4f(state.uBaseColor, opts.baseColor[0], opts.baseColor[1], opts.baseColor[2], opts.baseColor[3]);
-
-  gl.drawElements(gl.TRIANGLES, mesh.indices.length, gl.UNSIGNED_INT, 0);
-  return true;
+  ctx.globalCompositeOperation = "copy";
+  ctx.drawImage(s.canvas, 0, s.canvas.height - region.h, region.w, region.h, dstX, dstY, region.w, region.h);
+  drawPassCount++;
+  return !gl.isContextLost();
 }
