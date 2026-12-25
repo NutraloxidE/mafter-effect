@@ -3,7 +3,7 @@
 
 ### 2026-12-25（Claude Code）— 実機 GPU ベンチをリンク 1 つで実行できるようにする
 
-- **実装**: `/?bench=gpu`（[gpuBench.ts](src/bench/gpuBench.ts)）。書き出しと同じ経路で、今までの描き方と新しい描き方の画素差・合成時間・webm / mp4 書き出し時間を測り、結果を JSON でコピーできる。引数は `layers=8 frames=60 runs=3 formats=webm,mp4`。`tests=filters,video` で PR #83 の新旧（調整レイヤーの filter の GPU 化・動画の空待ち）を比べる。
+- **実装**: `/?bench=gpu`（[gpuBench.ts](src/bench/gpuBench.ts)）。書き出しと同じ経路で、今までの描き方と新しい描き方の画素差・合成時間・webm / mp4 書き出し時間を測り、結果を JSON でコピーできる。引数は `layers=8 frames=60 runs=3 formats=webm,mp4`。`tests=filters,video` で PR #83 の新旧（調整レイヤーの filter の GPU 化・動画の空待ち）、`tests=text` で PR #84 の新旧（文字の GPU 描画。pj17 `Comp 8` 相当の巨大な文字を含む）を比べる。
 - **動画の「今まで」**: 修正に切り替えがないので、ベンチ側で seek 直前の `requestVideoFrameCallback` 登録を捨てて再現する（結果の `droppedVideoCallbacks` が 0 なら再現できていない）。
 - **テスト用の公開先**: Cloudflare Pages の `mafter-effect-gpu-bench`（本番とは別プロジェクト・手動デプロイ）。`npx vite build` の後 `npx wrangler pages deploy dist --project-name mafter-effect-gpu-bench --branch main`。
 - **Next steps**: GTX 980 Ti などの実機の結果を見て、取り込み 2 の縁の差と WebGPU の既定化を判断する。
