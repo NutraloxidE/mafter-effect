@@ -31,3 +31,9 @@ export function parseCompFrameFromKey(key: string): number | null {
   const m = /^comp:[^:]+:f(\d+):/.exec(key);
   return m ? Number(m[1]) : null;
 }
+
+/** comp キーから projectRevision を抽出。 */
+export function parseCompFrameKeyRevision(key: string): number | null {
+  const m = /^comp:[^:]+:f\d+:rev(\d+):/.exec(key);
+  return m ? Number(m[1]) : null;
+}

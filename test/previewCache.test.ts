@@ -1,7 +1,7 @@
 import { RamPreviewController } from "../src/editor/ramPreview";
 import { MemoryFs } from "../src/fs/MemoryFs";
 import { describe, expect, it, vi } from "vitest";
-import { buildCompFrameCacheKey, compFrameCachePrefix, parseCompFrameFromKey } from "../src/cache/compFrameKey";
+import { buildCompFrameCacheKey, compFrameCachePrefix, parseCompFrameFromKey, parseCompFrameKeyRevision } from "../src/cache/compFrameKey";
 import { MemoryCacheTier } from "../src/cache/memoryCacheTier";
 import { DefaultTieredCacheStore } from "../src/cache/tieredCacheStore";
 import { InMemoryDiskCacheTier } from "../src/fs/PreviewCacheDb";
@@ -61,6 +61,13 @@ describe("compFrameCacheKey", () => {
     });
     expect(key).toBe("comp:C1:f5:rev3:qdraft:proxyfull:w1920:h1080");
     expect(compFrameCachePrefix("C1")).toBe("comp:C1:");
+    expect(parseCompFrameFromKey(key)).toBe(5);
+    expect(parseCompFrameKeyRevision(key)).toBe(3);
+  });
+
+  it("parseCompFrameKeyRevision returns null for non-comp keys", () => {
+    expect(parseCompFrameKeyRevision("layer:O1:f3:hashabc")).toBeNull();
+    expect(parseCompFrameKeyRevision("comp:C1:f5:revX:qdraft")).toBeNull();
   });
 });
 
@@ -285,6 +292,104 @@ describe("RamPreviewController enabled toggle", () => {
     expect(ctrl.getDisplayStatus(false).kind).toBe("building");
     ctrl.updateSettings({ ...settings, enabled: false });
     expect(ctrl.getDisplayStatus(false)).toEqual({ kind: "off" });
+  });
+});
+
+describe("RamPreviewController comp switch and revision purge", () => {
+  const cacheKeyParams = {
+    quality: "draft" as const,
+    proxy: "full" as const,
+    width: 1920,
+    height: 1080,
+  };
+  const meta = { byteSize: 4, width: 1, height: 1, format: "png" as const };
+
+  function makeTwoCompProject() {
+    const compA = makeComp();
+    compA.id = "COMPA";
+    const compB = makeComp();
+    compB.id = "COMPB";
+    const project: Project = {
+      schemaVersion: 1,
+      meta: { name: "Test", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" },
+      assets: [],
+      compositions: [compA, compB],
+      rootComposition: compA.id,
+      pluginRefs: [],
+    };
+    return { compA, compB, project };
+  }
+
+  it("preserves cache for previous comp when switching comps", async () => {
+    const { compA, compB, project } = makeTwoCompProject();
+    const store = new DefaultTieredCacheStore({
+      maxRamBytes: 1024,
+      diskEnabled: false,
+      disk: new InMemoryDiskCacheTier(),
+    });
+    const ctrl = new RamPreviewController(store, new MemoryFs(), {
+      enabled: true,
+      maxRamMB: 256,
+      enableDiskCache: false,
+    });
+    const keyA = buildCompFrameCacheKey({
+      compId: compA.id,
+      frame: 0,
+      projectRevision: 1,
+      ...cacheKeyParams,
+    });
+    await store.put(keyA, new Uint8Array(4), meta);
+
+    const base = {
+      project,
+      projectRevision: 1,
+      quality: "draft" as const,
+      proxy: "full" as const,
+      proxyScale: 1,
+      workArea: { inPoint: 0, outPoint: compA.duration },
+    };
+    ctrl.updateConfig({ ...base, comp: compA });
+    ctrl.updateConfig({ ...base, comp: compB });
+    ctrl.updateConfig({ ...base, comp: compA });
+
+    expect(await store.get(keyA)).not.toBeNull();
+  });
+
+  it("purges only stale revision entries on projectRevision change", async () => {
+    const comp = makeComp();
+    const store = new DefaultTieredCacheStore({
+      maxRamBytes: 1024,
+      diskEnabled: false,
+      disk: new InMemoryDiskCacheTier(),
+    });
+    const ctrl = new RamPreviewController(store, new MemoryFs(), {
+      enabled: true,
+      maxRamMB: 256,
+      enableDiskCache: false,
+    });
+    const keyRev1 = buildCompFrameCacheKey({
+      compId: comp.id,
+      frame: 0,
+      projectRevision: 1,
+      ...cacheKeyParams,
+    });
+    const keyRev2 = buildCompFrameCacheKey({
+      compId: comp.id,
+      frame: 1,
+      projectRevision: 2,
+      ...cacheKeyParams,
+    });
+    await store.put(keyRev1, new Uint8Array(4), meta);
+    await store.put(keyRev2, new Uint8Array(4), meta);
+
+    const cfg1 = makeRamConfig(comp);
+    ctrl.updateConfig(cfg1);
+    ctrl.updateConfig({ ...cfg1, projectRevision: 2 });
+    await vi.waitFor(async () => {
+      expect(await store.get(keyRev1)).toBeNull();
+    });
+
+    expect(await store.get(keyRev2)).not.toBeNull();
   });
 });
 

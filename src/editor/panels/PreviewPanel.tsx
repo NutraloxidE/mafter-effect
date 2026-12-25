@@ -395,7 +395,7 @@ export function PreviewPanel() {
       r.dispose();
       rendererRef.current = null;
     };
-  }, [comp?.id, effectiveCacheEnabled]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [comp?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     rendererRef.current?.setFrameRenderCache(

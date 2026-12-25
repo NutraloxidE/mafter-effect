@@ -862,3 +862,10 @@ canvas 化結果は以降から見て通常の背面ピクセルと等価（zOrd
 - **実装**: [ditherReveal.ts](src/runtime/ditherReveal.ts)（純関数）、[effectSvg.ts](src/runtime/effectSvg.ts)（`bayerMaskSvg` / `ditherDissolveMask`）、[builtinEffects.ts](src/runtime/builtinEffects.ts)（`DITHER_DISSOLVE_EFFECT_DEF` category=ワイプ）、[plugin.ts](src/runtime/plugin.ts) / [effectChain.ts](src/runtime/effectChain.ts)（`layerOpacity`）、[DomRenderer.ts](src/runtime/DomRenderer.ts)（layerOpacity 注入 + opacity 強制）。spec §27.3 + §5.4d 移行注記。
 - **検証**: `npm run typecheck` / `npm test` 660 件 / `playerBuildFreshness` 緑。Playwright: [verify-dither-dissolve.mjs](verify-dither-dissolve.mjs) PASS（preview screenshot 計測・dither 純色ピクセル vs smooth opacity 中間色を対照）、[verify-blend-mode.mjs](verify-blend-mode.mjs) / [verify-missing-blend-mode.mjs](verify-missing-blend-mode.mjs) 無回帰 PASS。unit: [test/ditherReveal.test.ts](test/ditherReveal.test.ts)、[test/effects.test.ts](test/effects.test.ts)、[test/effectSvg.test.ts](test/effectSvg.test.ts)。
 - **(goal-cursor)** ditherDissolve live エフェクト実装・verify PASS まで完了。
+
+### 2026-07-02（Cursor 委任）— §28 Preview Cache バグ修正（Bug A/B）✅
+
+- **Bug A（Caching トグルでネスト comp が空）**: `PreviewPanel.tsx` の DomRenderer mount effect の deps から `effectiveCacheEnabled` を除去（`[comp?.id]` のみ）。Caching ON/OFF は既存の in-place `setFrameRenderCache` / `setNestedCompRasterizer` effect で配線。remount すると `setTimelineComps` 等が再注入されずネストが空になる回帰を修正。
+- **Bug B（comp 切替で RAM キャッシュ全消去）**: `RamPreviewController.updateConfig` の comp 切替時 `invalidateComp(prev)` を削除。代わりに `purgeStaleRevisionEntries` で対象 comp の旧 `rev` キーのみ掃除（`parseCompFrameKeyRevision` を `compFrameKey.ts` に追加）。`setCurrentComp` は `projectRevision` 不変のため A→B→A でキャッシュ保持。
+- **spec**: §28.4 に comp 切替保持・旧 rev 掃除・DomRenderer in-place 配線の散文追記（§5/INV 不変）。
+- **検証**: `npm run typecheck` / `npm test` 緑（`parseCompFrameKeyRevision` + comp 切替/rev purge の unit 追加）。Playwright: [verify-cache-remount.mjs](verify-cache-remount.mjs) PASS、[verify-cache-comp-switch.mjs](verify-cache-comp-switch.mjs) PASS、[verify-preview-cache.mjs](verify-preview-cache.mjs) 無回帰 PASS。

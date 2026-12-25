@@ -2458,6 +2458,10 @@ comp:{compId}:f{frame}:rev{projectRevision}:q{draft|precise}:proxy{full|half|qua
 | 再生中・リアルタイム可能 | live render + UI に `Realtime` 表示。バックグラウンド build は起動しない |
 | 再生中・リアルタイム不可 | キャッシュヒット時はキャッシュ bitmap 表示。ミス時は live + バックグラウンド build |
 
+**comp 切替とキャッシュ保持**: `setCurrentComp` は `projectRevision` を変えない。comp A → B → A と切り替えても、各 comp の RAM Preview キャッシュ（§28.3 キー空間）は保持される（正しさはキー内 `rev{projectRevision}` で担保）。`updateConfig` 時に `compChanged` または `revisionChanged` が起きたら、**対象 comp** の `comp:{compId}:` 配下から現行 revision と一致しないエントリのみ掃除する（編集による無効化は revision 変化で自然に旧 rev が stale 扱いになる）。
+
+**Preview DomRenderer と Caching トグル**: Caching チェックボックス（または Auto Cache セッション）の ON/OFF で `DomRenderer` を remount しない。`setFrameRenderCache` / `setNestedCompRasterizer` は既存 renderer に in-place で配線し直す（ネスト comp の `setTimelineComps` 等が remount なしで維持される）。
+
 **リアルタイム判定**（`settings.enabled === true` のときのみ §28.5 参照）: 直近 live render 時間の中央値 < `(1000/fps) * 0.85`。加えて **`compRequiresPreviewBake(comp) === true`**（enabled effect/component の `previewBakeRequired` 集約。旧「raster effect 推論」の明示フラグ化）、または `resolutionProxy !== "full"` ではリアルタイム不可（強制 non-realtime → キャッシュ優先）。`settings.enabled === false` のときは常に live（§28.5）。
 
 ### §28.5 設定（project.json 非汚染・§19.3）

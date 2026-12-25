@@ -1,4 +1,8 @@
-import { buildCompFrameCacheKey, compFrameCachePrefix } from "../cache/compFrameKey";
+import {
+  buildCompFrameCacheKey,
+  compFrameCachePrefix,
+  parseCompFrameKeyRevision,
+} from "../cache/compFrameKey";
 import { FrameCacheQueue } from "../cache/frameCacheQueue";
 import type { TieredCacheStore } from "../cache/types";
 import { DefaultTieredCacheStore } from "../cache/tieredCacheStore";
@@ -96,12 +100,10 @@ export class RamPreviewController {
       || merged.workArea.inPoint !== prev.workArea.inPoint
       || merged.workArea.outPoint !== prev.workArea.outPoint;
 
-    if (compChanged && prev) {
-      void this.invalidateComp(prev.comp.id);
+    if ((compChanged || revisionChanged) && prev) {
+      void this.purgeStaleRevisionEntries(merged.comp.id, merged.projectRevision);
     }
-    if (revisionChanged && prev && merged.comp.id === prev.comp.id) {
-      void this.invalidateComp(merged.comp.id);
-      this.revokeBlobUrls();
+    if (revisionChanged && prev) {
       this.abortBuild();
     }
 
@@ -263,6 +265,25 @@ export class RamPreviewController {
     for (const key of [...this.blobUrlCache.keys()]) {
       if (key.startsWith(compFrameCachePrefix(compId))) {
         URL.revokeObjectURL(this.blobUrlCache.get(key)!);
+        this.blobUrlCache.delete(key);
+      }
+    }
+  }
+
+  /** 対象 comp のうち projectRevision が現行と一致しないエントリのみ削除。 */
+  private async purgeStaleRevisionEntries(
+    compId: string,
+    currentRevision: number,
+  ): Promise<void> {
+    const prefix = compFrameCachePrefix(compId);
+    const keys = await this.store.listKeys(prefix);
+    for (const key of keys) {
+      const rev = parseCompFrameKeyRevision(key);
+      if (rev === null || rev === currentRevision) continue;
+      await this.store.delete(key);
+      const blobUrl = this.blobUrlCache.get(key);
+      if (blobUrl) {
+        URL.revokeObjectURL(blobUrl);
         this.blobUrlCache.delete(key);
       }
     }
