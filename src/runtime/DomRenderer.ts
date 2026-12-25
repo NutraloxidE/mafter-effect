@@ -102,6 +102,7 @@ import {
   type DirectVideoCaptureDescriptor,
   type DirectVideoCaptureSource,
 } from "./directVideoCapture";
+import { directTextContentKey, type DirectTextCaptureSource } from "./directTextCapture";
 import { directSolidCaptureDescriptor, type DirectSolidCaptureDescriptor } from "./directSolidCapture";
 import {
   directImageCaptureDescriptor,
@@ -208,6 +209,8 @@ interface ObjectEntry {
   directSolidCapture: DirectSolidCaptureDescriptor | null;
   /** browser video exportでforeignObjectを省ける単純2D image。対象外はnull。 */
   directImageCapture: DirectImageCaptureDescriptor | null;
+  /** browser video exportでGPUに描かせる文字の見た目signature。対象外はnull。 */
+  directTextKey: string | null;
   /**
    * 通常経路（非 matte・非 matte-source）ホスト transform/opacity の同値書込抑制用 last-value。
    * matte/matte-source/childrenRebuilt に入るフレームで null 化し、通常経路へ戻った初回に
@@ -232,6 +235,14 @@ function directVideoCaptureWithElement(entry: ObjectEntry): DirectVideoCaptureSo
   const video = videos[0];
   if (!(video instanceof HTMLVideoElement)) return null;
   return { ...descriptor, video };
+}
+
+function directTextCapture(entry: ObjectEntry): DirectTextCaptureSource | null {
+  const element = entry.children[0];
+  if (entry.directTextKey === null || entry.children.length !== 1 || !element) return null;
+  if (element.querySelector("canvas, video, img")) return null;
+  const opacity = Number(entry.div.style.opacity || "1");
+  return { element, contentKey: entry.directTextKey, transform: entry.div.style.transform, opacity };
 }
 
 function directImageCaptureWithElement(entry: ObjectEntry): DirectImageCaptureSource | null {
@@ -620,6 +631,7 @@ export class DomRenderer implements Renderer {
           directVideoCapture: null,
           directSolidCapture: null,
           directImageCapture: null,
+          directTextKey: null,
           lastTransform: null,
           lastOpacity: null,
         };
@@ -632,6 +644,7 @@ export class DomRenderer implements Renderer {
       entry.directVideoCapture = directVideoCaptureDescriptor(obj);
       entry.directSolidCapture = directSolidCaptureDescriptor(obj);
       entry.directImageCapture = directImageCaptureDescriptor(obj);
+      entry.directTextKey = directTextContentKey(obj);
 
       // §5.4f: 塗りを先に host 化し、マット源は fillHost の子（destination-in/out）。
       if (obj.trackMatte) {
@@ -1582,10 +1595,11 @@ export class DomRenderer implements Renderer {
         directVideoCapture: directVideoCaptureWithElement(e),
         directSolidCapture: e.directSolidCapture,
         directImageCapture: directImageCaptureWithElement(e),
+        directTextCapture: directTextCapture(e),
         z: Number(e.div.style.zIndex) || 0,
       }));
     layers.sort((a, b) => a.z - b.z);
-    return layers.map(({ div, blendMode, isAdjustment, exportChain, captureCacheKey, directVideoCapture, directSolidCapture, directImageCapture }) => ({
+    return layers.map(({ div, blendMode, isAdjustment, exportChain, captureCacheKey, directVideoCapture, directSolidCapture, directImageCapture, directTextCapture }) => ({
       div,
       blendMode,
       isAdjustment,
@@ -1594,6 +1608,7 @@ export class DomRenderer implements Renderer {
       directVideoCapture,
       directSolidCapture,
       directImageCapture,
+      directTextCapture,
     }));
   }
 

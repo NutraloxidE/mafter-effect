@@ -779,6 +779,7 @@ async function runWorkerVideo(
         directVideoCaptures: !alpha && isDirectVideoCaptureEnabled(),
         directSolidCaptures: !alpha && isDirectSolidCaptureEnabled(),
         directImageCaptures: !alpha && isDirectImageCaptureEnabled(),
+        directTextCaptures: !alpha,
       });
       const videoFrame = new VideoFrame(canvas, {
         timestamp: fi * usDuration,
@@ -871,6 +872,7 @@ async function encodeVideoFrames(
       directVideoCaptures: enableGpuCompositor && isDirectVideoCaptureEnabled(),
       directSolidCaptures: enableGpuCompositor && isDirectSolidCaptureEnabled(),
       directImageCaptures: enableGpuCompositor && isDirectImageCaptureEnabled(),
+      directTextCaptures: enableGpuCompositor,
     });
     const vf = new VideoFrame(canvas, {
       timestamp: fi * usDuration,

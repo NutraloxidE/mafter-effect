@@ -23,10 +23,11 @@
 import { captureElementToCanvas, flattenShadow, inlineExportMedia, svgToDataUrl } from "./rasterCapture";
 import { type FilterRegion } from "./effectRaster";
 import { Canvas2DCompositor } from "./compositor/Canvas2DCompositor";
-import { WebGl2Compositor, canUseGpuFilters, canUseWebGl2Compositor } from "./compositor/WebGL2Compositor";
+import { WebGl2Compositor, canUseGpuFilters, canUseGpuText, canUseWebGl2Compositor } from "./compositor/WebGL2Compositor";
 import { isGpuCompositorEnabled } from "./compositor/gpuCompositorFlag";
 import { isGpuEffectSupported } from "./compositor/gpuEffectRegistry";
 import { gpuFilterOps } from "./compositor/gpuFilters";
+import { textInverse, textPlacement, textRasterScale, type GpuTextQuad, type TextRect } from "./compositor/gpuText";
 import { imageQuad, isGpuQuadsEnabled, solidQuad, type GpuQuad } from "./compositor/gpuQuad";
 import { globalPluginRegistry } from "./pluginRegistry";
 import type { ResolvedEffect } from "./resolved";
@@ -35,6 +36,7 @@ import { videoDrawRect, type DirectVideoCaptureSource } from "./directVideoCaptu
 import type { DirectSolidCaptureDescriptor } from "./directSolidCapture";
 import { rgbaCss } from "./textRender";
 import type { DirectImageCaptureSource } from "./directImageCapture";
+import type { DirectTextCaptureSource } from "./directTextCapture";
 import {
   captureElementNative,
   captureElementNativeSource,
@@ -91,6 +93,8 @@ export interface ExportLayer {
   directSolidCapture?: DirectSolidCaptureDescriptor | null;
   /** browser mp4/webm専用: 読込済み単純2D imageを直接canvasへ描ける場合のsource。 */
   directImageCapture?: DirectImageCaptureSource | null;
+  /** browser mp4/webm専用: 1回だけ画像化してGPUで変形できる文字のsource。 */
+  directTextCapture?: DirectTextCaptureSource | null;
 }
 
 /** §23.3d ネスト comp コンテナのメタ（renderNestedComp が export 時に付与）。 */
@@ -136,6 +140,8 @@ export interface ExportCompositeOptions {
   directSolidCaptures?: boolean;
   /** 読込済み単純2D imageをforeignObjectを介さず直接captureする。 */
   directImageCaptures?: boolean;
+  /** 文字を保持textureからGPUで描く（WebGL2合成のフレームだけ）。 */
+  directTextCaptures?: boolean;
   /**
    * #78 Phase 1: root 一括 / per-layer capture に HTML-in-Canvas（drawElementImage）を使う。
    * 既定 true（対応ブラウザでのみ実際に使われ、失敗時は foreignObject へ fallback）。
@@ -405,6 +411,91 @@ function quadOp(
   return null;
 }
 
+interface TextRaster { rect: TextRect; canvas: HTMLCanvasElement }
+
+// レイヤごとに直近 2 枚（倍率が段の境目を行き来しても描き直さない）。key は見た目と倍率だけなので、動くだけの文字も描き直さない。
+const textRasterCache = new WeakMap<HTMLElement, { key: string; raster: Promise<TextRaster | null> }[]>();
+
+/** 計測用: 文字を画像化した回数。 */
+function recordTextRaster(): void {
+  const g = globalThis as { __mafterGpuTextRasters?: number };
+  g.__mafterGpuTextRasters = (g.__mafterGpuTextRasters ?? 0) + 1;
+}
+
+/** 縁の 1px に何か描かれていれば、余白が足りず字が切れている。 */
+function touchesBorder(canvas: HTMLCanvasElement): boolean {
+  const ctx = canvas.getContext("2d")!;
+  const { width: w, height: h } = canvas;
+  return ([[0, 0, w, 1], [0, h - 1, w, 1], [0, 0, 1, h], [w - 1, 0, 1, h]] as const)
+    .some(([x, y, rw, rh]) => ctx.getImageData(x, y, rw, rh).data.some((v, i) => i % 4 === 3 && v > 0));
+}
+
+function textRect(element: HTMLElement, pad: number): TextRect {
+  const px = (v: string): number => Number.parseFloat(v) || 0;
+  const { left, top, width, height } = element.style;
+  // 原点を整数にして、字の位置が画像化のときにだけ丸められるのを防ぐ。
+  const x = Math.floor(px(left) - pad), y = Math.floor(px(top) - pad);
+  return { x, y, w: Math.ceil(px(left) + px(width) + pad) - x, h: Math.ceil(px(top) + px(height) + pad) - y };
+}
+
+async function rasterizeText(element: HTMLElement, rect: TextRect, scale: number, native: boolean): Promise<TextRaster | null> {
+  const w = Math.max(1, Math.ceil(rect.w * scale));
+  const h = Math.max(1, Math.ceil(rect.h * scale));
+  const holder = document.createElement("div");
+  holder.style.cssText = `position:absolute;left:0;top:0;transform-origin:0 0;`
+    + `transform:scale(${scale}) translate(${-rect.x}px,${-rect.y}px)`;
+  holder.appendChild(element.cloneNode(true));
+  const { canvas } = await captureLayerPreferNative(holder, "", "50% 50%", w, h, native);
+  if (touchesBorder(canvas)) return null;
+  return { rect: { ...rect, w: w / scale, h: h / scale }, canvas };
+}
+
+/**
+ * 文字レイヤの GPU 描画を準備する。`null` = 対象外（従来経路）、`"hidden"` = 画面に出ない。
+ * 画像化は同期で始めるので、同じ task の他レイヤと 1 回の描画更新にまとまる。
+ */
+function prepareText(
+  source: DirectTextCaptureSource,
+  perspective: string,
+  nw: number,
+  nh: number,
+  native: boolean,
+): Promise<GpuTextQuad | null> | "hidden" | null {
+  if (!(source.opacity > 0)) return "hidden";
+  const { element } = source;
+  let matrix: number[];
+  try {
+    matrix = [...new DOMMatrix(source.transform || undefined).toFloat64Array()];
+  } catch {
+    return null;
+  }
+  const depth = perspective ? Number.parseFloat(perspective) : null;
+  // 字の実寸は箱からはみ出しうる（飾り文字・縁取り）。足りなければ rasterizeText が検出する。
+  const rect = textRect(element, 0.5 * (Number.parseFloat(element.style.height) || 0) + 8);
+  const placement = textPlacement(matrix, depth, rect, nw, nh);
+  if (!placement) return null;
+  if (!placement.bounds) return "hidden";
+  const scale = textRasterScale(placement.scale, rect);
+  if (scale === null) return null;
+
+  const key = `${scale}|${source.contentKey}`;
+  const recent = textRasterCache.get(element) ?? [];
+  let entry = recent.find((r) => r.key === key);
+  if (!entry) {
+    recordTextRaster();
+    entry = { key, raster: rasterizeText(element, rect, scale, native).catch(() => null) };
+  }
+  textRasterCache.set(element, [entry, ...recent.filter((r) => r !== entry)].slice(0, 2));
+  return entry.raster.then((raster) => {
+    if (!raster) return null;
+    // 画像は整数 px に切り上げているので、その実寸で置き直す。
+    const exact = textPlacement(matrix, depth, raster.rect, nw, nh);
+    const inverse = exact?.bounds ? textInverse(exact.forward, raster.rect) : null;
+    if (!exact?.bounds || !inverse) return null;
+    return { canvas: raster.canvas, inverse, bounds: exact.bounds, opacity: Math.min(1, source.opacity) };
+  });
+}
+
 function captureDirectImageLayer(
   source: DirectImageCaptureSource,
   nw: number,
@@ -518,6 +609,18 @@ export async function compositeExportFrame(
     && layers.some((layer) => layer.directSolidCapture != null);
   const useDirectImage = options.directImageCaptures === true
     && layers.some((layer) => layer.directImageCapture != null);
+  const wantsText = options.directTextCaptures === true
+    && options.enableGpuCompositor === true
+    && layers.some((layer) => layer.directTextCapture != null && layer.blendMode === "normal")
+    && !isWebGpuCompositorEnabled() // WebGPU backend は文字の pass を持たない。
+    && canUseGpuText();
+  // root 一括で済むフレームは、全レイヤが写し取り無しで描けるときだけ個別合成に切り替える。
+  const allLayersOnGpu = wantsText && layers.every((layer) => (
+    layer.directTextCapture
+    || (useDirectVideo && layer.directVideoCapture)
+    || (useDirectSolid && layer.directSolidCapture)
+    || (useDirectImage && layer.directImageCapture)
+  ));
 
   // 高速経路: 調整 / blend / 再帰合成 / threeD が無いフレームは root を 1 枚 capture。
   // threeD は per-layer perspective capture が必要（root 一括 foreignObject は 3D を潰す）。
@@ -529,6 +632,7 @@ export async function compositeExportFrame(
     && !useDirectVideo
     && !useDirectSolid
     && !useDirectImage
+    && !allLayersOnGpu
   ) {
     if (wantsNativeCapture(options)) {
       const r = await captureElementNative(root, { nw, nh, bg, kind: "root" });
@@ -575,11 +679,15 @@ export async function compositeExportFrame(
   const quadOps = gpuEligible
     ? layers.map((layer) => quadOp(layer, nw, nh, useDirectSolid, useDirectImage))
     : null;
+  const texts = layers.map((layer) => (
+    gpuEligible && wantsText && layer.directTextCapture && layer.blendMode === "normal"
+      ? prepareText(layer.directTextCapture, perspective, nw, nh, nativeEnabled)
+      : null));
   // native 時は全レイヤの capture を同じ task で開始する。clone の接続が 1 回の rendering update に
   // 揃うため、paint 待ちがレイヤ数に比例しない。合成順は下の z 昇順ループで従来どおり。
   // 直接入力時は GPU 分岐側が element source と canvas capture を同じ task でまとめて開始する。
   const preCaptured = nativeEnabled && !directElementInput
-    ? layers.map((layer, index) => (layer.isAdjustment || quadOps?.[index] ? null : captureLayer(layer)))
+    ? layers.map((layer, index) => (layer.isAdjustment || quadOps?.[index] || texts[index] ? null : captureLayer(layer)))
     : null;
   // 失敗した capture の unhandled rejection を防ぐ（エラーは下の await で従来どおり伝播）。
   preCaptured?.forEach((p) => p?.catch(() => undefined));
@@ -600,7 +708,7 @@ export async function compositeExportFrame(
       : null;
     // 直接入力しない層の canvas capture も同じ task で開始する（1 rendering update に揃える）。
     const canvasCaptures = layers.map((layer, index) => (
-      layer.isAdjustment || quadOps?.[index] || elementSources?.[index] ? null : layerCanvas(layer, index)));
+      layer.isAdjustment || quadOps?.[index] || texts[index] || elementSources?.[index] ? null : layerCanvas(layer, index)));
     canvasCaptures.forEach((p) => p?.catch(() => undefined));
     const ops: GpuOp[] = [];
     try {
@@ -612,6 +720,15 @@ export async function compositeExportFrame(
         const quad = quadOps?.[index];
         if (quad) {
           ops.push(quad);
+          continue;
+        }
+        const text = texts[index];
+        if (text === "hidden") continue;
+        if (text) {
+          const ready = await text;
+          ops.push(ready
+            ? { kind: "draw", text: ready, recapture: () => captureLayer(layer), blendMode: "normal" }
+            : { kind: "draw", canvas: await captureLayer(layer), blendMode: "normal" });
           continue;
         }
         const pending = elementSources?.[index];
@@ -668,6 +785,9 @@ type GpuOp =
     /** 素材 + 座標（gpuQuad.ts）。使えない backend では `replay` で canvas に描く。 */
     quad?: GpuQuad;
     replay?: () => HTMLCanvasElement | null;
+    /** 保持 texture で描く文字（gpuText.ts）。使えないときは `recapture` で従来どおり写し取る。 */
+    text?: GpuTextQuad;
+    recapture?: () => Promise<HTMLCanvasElement>;
     blendMode: BlendMode;
   }
   | { kind: "adjust"; chain: ExportChain };
@@ -685,6 +805,11 @@ function wantsElementSource(
   if (useDirectImage && layer.directImageCapture) return false;
   if (options.cacheStaticLayerCaptures === true && layer.captureCacheKey) return false;
   return outermostComposites(layer.div).length === 0;
+}
+
+/** GPU で描けなかった文字を従来の写し取りで canvas にしておく。 */
+async function ensureTextCanvas(o: Extract<GpuOp, { kind: "draw" }>): Promise<void> {
+  if (o.text && !o.canvas && o.recapture) o.canvas = await o.recapture();
 }
 
 /** GPU op の canvas（element source なら同じ snapshot を replay して canvas 化・1 回だけ）。 */
@@ -763,12 +888,17 @@ async function compositeGpuOps(
     if (allNormalDraw) {
       for (const o of ops) {
         if (o.kind !== "draw" || (o.quad && gl.drawQuad(o.quad, false))) continue;
+        if (o.text && gl.drawText(o.text, false)) continue;
+        await ensureTextCanvas(o);
         gl.drawLayer(opCanvas(o), "normal");
       }
     } else {
       for (const o of ops) {
         if (o.kind === "adjust") await gl.applyAdjustment(o.chain, nw, nh);
-        else if (!o.quad || !gl.drawQuad(o.quad, true)) gl.drawLayerBlend(opCanvas(o), o.blendMode);
+        else if (o.text ? !gl.drawText(o.text, true) : !o.quad || !gl.drawQuad(o.quad, true)) {
+          await ensureTextCanvas(o);
+          gl.drawLayerBlend(opCanvas(o), o.blendMode);
+        }
       }
     }
     return gl.finish(!directSurface);
@@ -776,8 +906,10 @@ async function compositeGpuOps(
     WebGl2Compositor.releaseLock();
     const cpu = new Canvas2DCompositor(nw, nh, bg);
     for (const o of ops) {
-      if (o.kind === "draw") cpu.drawLayer(opCanvas(o), o.blendMode);
-      else await cpu.applyAdjustment(o.chain, nw, nh);
+      if (o.kind === "draw") {
+        await ensureTextCanvas(o);
+        cpu.drawLayer(opCanvas(o), o.blendMode);
+      } else await cpu.applyAdjustment(o.chain, nw, nh);
     }
     return cpu.finish();
   }
