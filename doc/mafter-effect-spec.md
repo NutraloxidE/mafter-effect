@@ -851,6 +851,10 @@ interface FileSystem {
 - `NodeFs`（アプリ版）: 実 FS。
 - **INV-4**: 両者は同一フォルダ構成を生成。`exportZip()` は FS を走査し同一パスで zip 化（JSZip）。`importZip()` は逆。
 - アセット blob は IDB に格納。**容量制限/eviction は実害になり得る**ため注記。大規模アセットは OPFS への移行を §16 で検討。
+- **大きい動画の再生用キャッシュ（OPFS・非直列化）**: IndexedDB のバイト列を Blob にすると Chrome の Blob 容量の上限に数えられ、数百 MB の動画は空きしだいで `net::ERR_BLOB_OUT_OF_MEMORY` になる。32MB 以上の動画（`assets/` 配下）は、`IndexedDbFs.readMedia()` が OPFS に写しを作り、ディスク上の `File` を `<video>` へ渡す。2 回目以降は正本を読まずに開ける。
+  - **正本は IndexedDB のまま**。写しは FS の `list` / zip に現れず（INV-4 不変）、いつ消えてもよい。`write` / `delete` は正本を変える前に古い写しを捨てる（同じ中身の書き直しでは残す）。作成と破棄は Web Locks で直列化する。
+  - OPFS が使えない、または空きが素材の 2 倍に満たないときは、従来どおり Blob で渡す。Blob は作った直後に読めるかを確かめ、読めなければ読み込み失敗として扱う。
+  - **読み込めない動画は黙って飛ばさない**: プレビュー上部に、レイヤー名と理由、「読み込み直す」を出す。ブラウザが対応しない形式で `<video>` がエラーになった場合も同じ。書き出しは、使っている動画が容量不足で読めなければ、絵を抜いたまま完成させずエラーで止める。
 - **preview 起動最適化（2026-07, preview-rendering-pipeline-optimization-plan）**: `ImageAssetCache` の動画デコード（`decodeVideoEntry`）は非同期で、Blob 構築を Web Worker（`videoBlobDecode.ts` / `videoBlob.worker.ts`）へオフロードする。`URL.createObjectURL` は worker 発行の `blob:` URL が `<video>` から参照できないため必ずメインスレッドで呼ぶ。`url`/`size` の中身・戻り値の意味は不変（INV-2）。`IndexedDbFs` に `readBatch(paths): Promise<Map<string, Uint8Array>>`（単一 readonly トランザクションで一括取得、IndexedDbFs 固有・`FileSystem` インターフェース非拡張）を追加。`ImageAssetCache.loadFromProject` は起動時 comp が参照する asset を先に読む `priorityAssetIds` オプションと、N 件ずつのバッチ + バッチ間 `requestAnimationFrame` yield でロードする（ロード順序のみの変更、`byId`/`byPath` の最終内容・project.json 直列化とは無関係）。`deserializeProject`（serialize.ts）は `Uint8Array | string` を受理し、`Uint8Array` はモジュールスコープの `TextDecoder` で直接デコードする（`readText` の中間 string を経由しない）。`serializeProject` の出力形式は不変。
 
 ### SVG 画像の読み込み（2026-10-21）
