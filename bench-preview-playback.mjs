@@ -56,7 +56,13 @@ try {
     const s = window.__mafterEditorStore.getState();
     s.setCurrentComp(s.project.compositions.find((c) => c.name === name).id);
   }, compName);
+  // 動画の写しを作っている間は重く、動画も出ていない。表示が 2 秒続けて消えるまで待つ。
   await page.waitForTimeout(8000);
+  await page.waitForFunction(() => {
+    if (document.querySelector("[data-testid=media-loading]")) window.__benchIdleSince = null;
+    else window.__benchIdleSince ??= performance.now();
+    return window.__benchIdleSince !== null && performance.now() - window.__benchIdleSince > 2000;
+  }, null, { timeout: 180000, polling: 200 });
   // 別のコンプや、動画の欠けた画面を測ると、軽いぶん速く見える。
   const wrong = await page.evaluate((name) => {
     const s = window.__mafterEditorStore.getState();

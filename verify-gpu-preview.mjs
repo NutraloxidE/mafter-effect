@@ -22,7 +22,10 @@ const browser = await chromium.launch({
 const page = await browser.newPage({ viewport: { width: 2200, height: 1400 }, ignoreHTTPSErrors: true });
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message));
-page.on("console", (m) => { if (/WebGL|GL_INVALID/.test(m.text())) errors.push(m.text()); });
+// 速さの注意（Performance）は、この検査が画素を読み戻すために出る。描画の誤りではない。
+page.on("console", (m) => {
+  if (/WebGL|GL_INVALID/.test(m.text()) && !/OpenGL, Performance/.test(m.text())) errors.push(m.text());
+});
 await page.addInitScript(() => { window.__mafterGpuPreview = true; });
 await page.goto(URL_);
 await page.waitForFunction(() => window.__mafterEditorStore?.getState().project);
