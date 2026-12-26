@@ -30,6 +30,8 @@ export interface ImageLoadOptions {
    * 最終内容・project.json 直列化とは無関係（INV 非影響）。
    */
   priorityAssetIds?: ReadonlySet<string>;
+  /** 動画が 1 本読めるたびに呼ぶ。大きい動画の後ろに並んだ素材を待たずに表示できる。 */
+  onVideoReady?: () => void;
 }
 
 /** IndexedDbFs 固有の一括読み込み（他 FS には存在しない、duck-typed optional method）。 */
@@ -278,7 +280,7 @@ export class ImageAssetCache {
 
     for (let i = 0; i < ordered.length; i += LOAD_BATCH_SIZE) {
       const batch = ordered.slice(i, i + LOAD_BATCH_SIZE);
-      await this.loadAssetBatch(batch, fs, proxyMaxDim, cacheKey);
+      await this.loadAssetBatch(batch, fs, proxyMaxDim, cacheKey, options?.onVideoReady);
       // 最終バッチの後は無駄な yield をしない。
       if (i + LOAD_BATCH_SIZE < ordered.length) await yieldToFrame();
     }
@@ -290,12 +292,13 @@ export class ImageAssetCache {
     fs: FileSystem,
     proxyMaxDim: number | undefined,
     cacheKey: (path: string, kind: string) => string,
+    onVideoReady?: () => void,
   ): Promise<void> {
     const keys = batch.map((asset) => cacheKey(asset.path, asset.kind));
     for (let busy = keys.find((k) => this.loading.has(k)); busy; busy = keys.find((k) => this.loading.has(k))) {
       await this.loading.get(busy);
     }
-    const task = this.loadAssetBatchExclusive(batch, fs, proxyMaxDim, cacheKey);
+    const task = this.loadAssetBatchExclusive(batch, fs, proxyMaxDim, cacheKey, onVideoReady);
     const settled = task.then(() => {}, () => {});
     for (const key of keys) this.loading.set(key, settled);
     try {
@@ -310,6 +313,7 @@ export class ImageAssetCache {
     fs: FileSystem,
     proxyMaxDim: number | undefined,
     cacheKey: (path: string, kind: string) => string,
+    onVideoReady?: () => void,
   ): Promise<void> {
     const toRead: { asset: Project["assets"][number]; ck: string }[] = [];
     for (const asset of batch) {
@@ -374,6 +378,7 @@ export class ImageAssetCache {
       // §11.4b video プロキシ（meta.proxies）も FS から読み込み proxyById に登録。
       if (asset.kind === "video") {
         await this.loadProxiesFromFs(asset.id, asset.meta, fs);
+        onVideoReady?.();
       }
     }
   }

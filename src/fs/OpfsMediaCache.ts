@@ -6,8 +6,34 @@
 //
 // 正本は IndexedDB のまま。ここは捨ててよい写しで、FS の list / zip には現れない（INV-4）。
 
+import type { MediaCacheRequest, MediaCacheResponse } from "./mediaCache.worker";
+
 const ROOT_DIR = "media-cache";
 const WRITE_CHUNK = 8 * 1024 * 1024;
+
+let worker: Worker | null = null;
+let nextId = 0;
+const pending = new Map<number, (res: MediaCacheResponse) => void>();
+
+function ensureWorker(): Worker | null {
+  if (worker || typeof Worker === "undefined") return worker;
+  try {
+    worker = new Worker(new URL("./mediaCache.worker.ts", import.meta.url), { type: "module" });
+  } catch {
+    return null;
+  }
+  worker.onmessage = (ev: MessageEvent<MediaCacheResponse>) => {
+    pending.get(ev.data.id)?.(ev.data);
+    pending.delete(ev.data.id);
+  };
+  worker.onerror = (e) => {
+    for (const [id, resolve] of pending) resolve({ id, error: e.message || "media cache worker failed" });
+    pending.clear();
+    worker?.terminate();
+    worker = null;
+  };
+  return worker;
+}
 
 export class OpfsMediaCache {
   constructor(private readonly namespace: string) {}
@@ -21,6 +47,26 @@ export class OpfsMediaCache {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * 正本を Worker で読み、大きければ写して File を返す。小さい・空きが無いなどで写さなければバイト列、
+   * 素材が無ければ null。Worker が使えなければ undefined（呼び出し側がメインスレッドで行う）。
+   */
+  async load(source: { dbName: string; storeName: string; key: string; minBytes: number }): Promise<File | Uint8Array | null | undefined> {
+    const w = ensureWorker();
+    if (!w) return undefined;
+    const id = nextId++;
+    const res = await new Promise<MediaCacheResponse>((resolve) => {
+      pending.set(id, resolve);
+      const req: MediaCacheRequest = {
+        ...source, id, dirs: [ROOT_DIR, encodeURIComponent(this.namespace)], fileName: encodeURIComponent(source.key),
+      };
+      w.postMessage(req);
+    });
+    if (res.error !== undefined) return undefined;
+    if (res.stored) return (await this.open(source.key)) ?? undefined;
+    return res.bytes ?? null;
   }
 
   /** 写しを作って File を返す。OPFS が無い・空きが足りないなどで作れなければ null。 */

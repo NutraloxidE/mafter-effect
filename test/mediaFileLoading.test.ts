@@ -34,6 +34,17 @@ class FakeDir {
           abort: async () => {},
         };
       },
+      createSyncAccessHandle: async () => {
+        if (failWrites) throw new DOMException("busy", "NoModificationAllowedError");
+        const parts: BlobPart[] = [];
+        return {
+          truncate: () => {},
+          write: (part: Uint8Array<ArrayBuffer>) => { parts.push(part.slice()); return part.byteLength; },
+          flush: () => {},
+          close: () => { this.files.set(name, new File(parts, name)); },
+        };
+      },
+      move: async (to: string) => { this.files.set(to, this.files.get(name)!); this.files.delete(name); },
     };
   }
   async removeEntry(name: string) { this.files.delete(name); }
@@ -41,6 +52,7 @@ class FakeDir {
 
 let root: FakeDir;
 let quota: number;
+let failWrites = false;
 let dbSeq = 0;
 
 function big(fill: number): Uint8Array {
@@ -55,6 +67,7 @@ function projectWithVideo(): Project {
 beforeEach(() => {
   root = new FakeDir();
   quota = 1024 ** 3;
+  failWrites = false;
   vi.stubGlobal("navigator", {
     storage: { getDirectory: async () => root, estimate: async () => ({ quota, usage: 0 }) },
   });
@@ -103,6 +116,53 @@ describe("IndexedDbFs.readMedia（§11.1）", () => {
     await fs.write(PATH, big(1));
     await fs.readMedia(PATH);
     expect(await fs.list("")).toEqual([PATH]);
+  });
+});
+
+describe("写しを Worker で作る（§11.1）", () => {
+  /** 本物の Worker のコードを同じスレッドで動かす。 */
+  async function useWorker(): Promise<void> {
+    vi.resetModules();
+    const scope: { onmessage?: (ev: { data: unknown }) => void; postMessage?: (data: unknown) => void } = {};
+    vi.stubGlobal("self", scope);
+    await import("../src/fs/mediaCache.worker");
+    vi.stubGlobal("Worker", class {
+      onmessage?: (ev: { data: unknown }) => void;
+      constructor() { scope.postMessage = (data) => this.onmessage?.({ data }); }
+      postMessage(data: unknown) { scope.onmessage?.({ data }); }
+      terminate() {}
+    });
+  }
+  async function openFs(): Promise<IndexedDbFs> {
+    const mod = await import("../src/fs/IndexedDbFs");
+    return new mod.IndexedDbFs(`media-${dbSeq++}`);
+  }
+
+  it("メインスレッドで正本を読まずに File を返し、書きかけの写しを残さない", async () => {
+    await useWorker();
+    const fs = await openFs();
+    await fs.write(PATH, big(3));
+    const read = vi.spyOn(fs, "read");
+    const file = (await fs.readMedia(PATH)) as File;
+    expect(file.size).toBe(BIG);
+    expect(new Uint8Array(await file.slice(BIG - 1).arrayBuffer())[0]).toBe(3);
+    expect(read).not.toHaveBeenCalled();
+    const names = [...[...root.dirs.get("media-cache")!.dirs.values()][0]!.files.keys()];
+    expect(names).toEqual([encodeURIComponent(PATH)]);
+  });
+
+  it("小さい・空きが無い・書けないときはバイト列、無い素材は null", async () => {
+    await useWorker();
+    const fs = await openFs();
+    await fs.write("assets/small.mp4", new Uint8Array([1, 2]));
+    expect(await fs.readMedia("assets/small.mp4")).toEqual(new Uint8Array([1, 2]));
+    expect(await fs.readMedia("assets/none.mp4")).toBeNull();
+    await fs.write(PATH, big(1));
+    failWrites = true;
+    expect(((await fs.readMedia(PATH)) as Uint8Array).byteLength).toBe(BIG);
+    failWrites = false;
+    quota = BIG;
+    expect(((await fs.readMedia(PATH)) as Uint8Array).byteLength).toBe(BIG);
   });
 });
 
