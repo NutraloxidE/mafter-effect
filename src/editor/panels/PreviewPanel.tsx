@@ -64,7 +64,7 @@ import { loadAudioBuffer, peekAudioBuffer } from "../audioBufferCache";
 import { loadWorkArea } from "../workAreaStorage";
 import { currentTimelineComp, selectedObjects, useEditorStore } from "../store";
 import { CHECKERBOARD_STYLE } from "../checkerboardStyle";
-import type { HtmlComposition, SceneObject, TimelineComposition, Transform } from "../../core/schema";
+import type { HtmlComposition, Project, SceneObject, TimelineComposition, Transform } from "../../core/schema";
 import { PreviewViewerOverlay } from "./PreviewViewerOverlay";
 
 /** §11.4 play gate: 動画 warm-up 未完了時に再生開始前へ許す最大待ち（best-effort 上限）。 */
@@ -107,6 +107,16 @@ function gpuPreviewMode(): unknown {
   return (globalThis as { __mafterGpuPreview?: unknown }).__mafterGpuPreview;
 }
 
+/** asset は名前を持たないので、使っているレイヤーの名前で示す。 */
+function videoAssetLabel(project: Project, asset: { id: string; path: string }): string {
+  for (const c of project.compositions) {
+    if (c.kind !== "timeline") continue;
+    const layer = c.objects.find((o) => o.components.some((x) => x.type === "video" && x.props["asset"] === asset.id));
+    if (layer) return layer.name;
+  }
+  return asset.path.split("/").pop() ?? asset.path;
+}
+
 export function PreviewPanel() {
   const project = useEditorStore((s) => s.project);
   const compId = useEditorStore((s) => s.currentCompId);
@@ -140,6 +150,9 @@ export function PreviewPanel() {
   const rendererRef = useRef<DomRenderer | null>(null);
   const fontCacheRef = useRef(new FontOutlineCache());
   const imageCacheRef = useRef(new ImageAssetCache());
+  const [loadFailures, setLoadFailures] = useState<ReadonlyMap<string, string>>(new Map());
+  const [playbackFailures, setPlaybackFailures] = useState<ReadonlyMap<string, string>>(new Map());
+  const [mediaRetry, setMediaRetry] = useState(0);
 
   useEffect(() => {
     registerPreviewImageCache(imageCacheRef.current);
@@ -554,10 +567,46 @@ export function PreviewPanel() {
       fontCacheRef.current.loadFromProject(project, _previewFs),
       imageCacheRef.current.loadFromProject(project, _previewFs, { proxyMaxDim, priorityAssetIds }),
     ]).then(() => {
+      setLoadFailures(new Map(imageCacheRef.current.getVideoFailures()));
       rendererRef.current?.invalidateNestedResources();
       setRenderTick((t) => t + 1);
     });
-  }, [project, comp?.width, comp?.height]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [project, comp?.width, comp?.height, mediaRetry]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // §11.4 読み込めても再生できない動画（ブラウザが対応しない形式など）。error は bubble しないので capture で受ける。
+  useEffect(() => {
+    const root = containerRef.current;
+    if (!root) return;
+    const onError = (e: Event) => {
+      const video = e.target;
+      if (!(video instanceof HTMLVideoElement) || !video.error || !video.getAttribute("src")) return;
+      const assetId = video.dataset.mafterVideoAsset;
+      if (!assetId) return;
+      setPlaybackFailures((prev) => prev.has(assetId) ? prev : new Map(prev).set(assetId, "このブラウザで再生できない形式か、読み込みに失敗しました"));
+    };
+    const onLoaded = (e: Event) => {
+      const assetId = e.target instanceof HTMLVideoElement ? e.target.dataset.mafterVideoAsset : undefined;
+      if (!assetId) return;
+      setPlaybackFailures((prev) => prev.has(assetId) ? new Map([...prev].filter(([id]) => id !== assetId)) : prev);
+    };
+    root.addEventListener("error", onError, true);
+    root.addEventListener("loadeddata", onLoaded, true);
+    return () => {
+      root.removeEventListener("error", onError, true);
+      root.removeEventListener("loadeddata", onLoaded, true);
+    };
+  }, [comp?.id]);
+
+  const mediaFailures = useMemo(() => (project?.assets ?? []).flatMap((a) => {
+    const reason = loadFailures.get(a.id) ?? playbackFailures.get(a.id);
+    return a.kind === "video" && reason ? [{ id: a.id, name: videoAssetLabel(project!, a), reason }] : [];
+  }), [project, loadFailures, playbackFailures]);
+
+  const retryFailedMedia = () => {
+    for (const f of mediaFailures) imageCacheRef.current.evictAsset(f.id);
+    setPlaybackFailures(new Map());
+    setMediaRetry((n) => n + 1);
+  };
 
   // §11.4c GPU 描画の準備。shader の生成と画像の転送を、再生前の手が空いているときに済ませる。
   // renderTick は、評価器・フォント・画像の読み込みが終わるたびに進む。
@@ -1133,6 +1182,15 @@ export function PreviewPanel() {
           );
         })}
       </div>
+
+      {mediaFailures.length > 0 && (
+        <div role="alert" data-testid="media-failures" style={{ display: "flex", alignItems: "center", gap: 8, padding: "4px 8px", background: "#4a2020", color: "#ffd0d0", fontSize: 11, flexShrink: 0 }}>
+          <span style={{ flex: 1 }}>
+            表示できない動画があります: {mediaFailures.map((f) => `${f.name}（${f.reason}）`).join("、")}
+          </span>
+          <button onClick={retryFailedMedia} style={btnStyle}>読み込み直す</button>
+        </div>
+      )}
 
       {/* §25.1 / §25.6 toolbar */}
       <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 8px", background: "#222", borderBottom: "1px solid #333", flexShrink: 0, flexWrap: "wrap" }}>

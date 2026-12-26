@@ -57,6 +57,14 @@ try {
     s.setCurrentComp(s.project.compositions.find((c) => c.name === name).id);
   }, compName);
   await page.waitForTimeout(8000);
+  // 別のコンプや、動画の欠けた画面を測ると、軽いぶん速く見える。
+  const wrong = await page.evaluate((name) => {
+    const s = window.__mafterEditorStore.getState();
+    const open = s.project.compositions.find((c) => c.id === s.currentCompId)?.name;
+    if (open !== name) return `開いているコンプが ${name} ではなく ${open} です`;
+    return document.querySelector("[data-testid=media-failures]")?.textContent ?? null;
+  }, compName);
+  if (wrong) throw new Error(`測れません: ${wrong}`);
   await page.mouse.click(5, 5);
   console.log("GPU:", await page.evaluate(() => {
     const gl = document.createElement("canvas").getContext("webgl2");
@@ -78,7 +86,7 @@ try {
       const s = () => window.__mafterEditorStore.getState();
       const from = s().currentFrame;
       const t0 = performance.now();
-      let last = from, at = 0, startMs = null, offs = 0, checks = 0;
+      let last = from, at = 0, startMs = null, offs = 0, checks = 0, unreadable = 0;
       const gaps = [];
       const stalled = [];
       const worstOff = {};
@@ -100,6 +108,7 @@ try {
           last = frame;
         }
         for (const v of document.querySelectorAll("[data-object-id] video")) {
+          if (v.error || !v.getAttribute("src")) unreadable++;
           const want = Number(v.dataset.mafterTargetSec);
           if (!(want < v.duration - 0.1)) continue;
           checks++;
@@ -127,6 +136,7 @@ try {
         })),
         drawnByGpu, startMs: Math.round(startMs ?? -1), fps: Number(((gaps.length * 1000) / total).toFixed(1)),
         p50: at_(0.5), p95: at_(0.95), max: at_(1), "動画のずれ%": Math.round((100 * offs) / Math.max(1, checks)),
+        "読めない動画": unreadable,
         "動画の最大ずれ(秒)": Object.entries(worstOff).map(([w, sec]) => `${w}:${sec}`).join(" "),
       };
     }, { seconds, stallMs: STALL_MS });
@@ -135,6 +145,7 @@ try {
   }
   console.table(rows);
   if (stalls.length > 0) console.log("止まった所:\n" + stalls.map((x) => JSON.stringify(x)).join("\n"));
+  if (rows.some((r) => r["読めない動画"] > 0)) console.log("注意: 読めていない動画がある区間を含みます。この結果は比較に使えません。");
   if (rows.some((r) => (r.mode === "gpu") !== r.drawnByGpu)) {
     console.log("注意: gpu の行が GPU で描かれていないか、dom の行が GPU で描かれています。この結果は比較に使えません。");
   }

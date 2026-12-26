@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { WorkspaceLayout } from "./editor/WorkspaceLayout";
 import { ContextMenuHost } from "./editor/contextMenu/ContextMenuHost";
 import { defaultWorkspace, ensureEasePanelVisible, ensurePipelinePanelVisible, type LayoutNode, type WorkspaceState } from "./editor/layout";
@@ -77,7 +77,11 @@ function EditorApp() {
   const splitSelected = useEditorStore((s) => s.splitSelected);
 
   // 起動時に FS から読み込む
+  // StrictMode の 2 回目の effect で読み直すと、先に開いたコンプの選択が最初のコンプへ戻る。
+  const bootedRef = useRef(false);
   useEffect(() => {
+    if (bootedRef.current) return;
+    bootedRef.current = true;
     void loadFromFs();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
