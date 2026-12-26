@@ -109,6 +109,8 @@ export class IndexedDbFs implements FileSystem {
       if (!(await this.exists(key))) return null;
       const cached = await this.media.open(key);
       if (cached) return cached;
+      const loaded = await this.media.load({ dbName: this.dbName, storeName: STORE, key, minBytes: MEDIA_FILE_MIN_BYTES });
+      if (loaded !== undefined) return loaded;
       const bytes = await this.read(key);
       if (bytes.byteLength < MEDIA_FILE_MIN_BYTES) return bytes;
       return (await this.media.store(key, bytes)) ?? bytes;

@@ -107,6 +107,8 @@ function gpuPreviewMode(): unknown {
   return (globalThis as { __mafterGpuPreview?: unknown }).__mafterGpuPreview;
 }
 
+const MEDIA_LOADING_NOTICE_MS = 500;
+
 /** asset は名前を持たないので、使っているレイヤーの名前で示す。 */
 function videoAssetLabel(project: Project, asset: { id: string; path: string }): string {
   for (const c of project.compositions) {
@@ -153,6 +155,8 @@ export function PreviewPanel() {
   const [loadFailures, setLoadFailures] = useState<ReadonlyMap<string, string>>(new Map());
   const [playbackFailures, setPlaybackFailures] = useState<ReadonlyMap<string, string>>(new Map());
   const [mediaRetry, setMediaRetry] = useState(0);
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const mediaLoadIdRef = useRef(0);
 
   useEffect(() => {
     registerPreviewImageCache(imageCacheRef.current);
@@ -563,10 +567,20 @@ export function PreviewPanel() {
     const proxyMaxDim = comp ? Math.max(comp.width, comp.height) : undefined;
     // §Phase3: 現在表示中の comp が参照する asset を優先ロード（起動時の初期表示前倒し）。
     const priorityAssetIds = comp ? collectReferencedAssetIds(project, comp.id) : undefined;
+    const showLoaded = () => {
+      rendererRef.current?.invalidateNestedResources();
+      setRenderTick((t) => t + 1);
+    };
+    const loadId = ++mediaLoadIdRef.current;
+    // 編集のたびに通るので、すぐ終わる読み込みでは表示しない。
+    const notice = window.setTimeout(() => setMediaLoading(true), MEDIA_LOADING_NOTICE_MS);
     void Promise.all([
       fontCacheRef.current.loadFromProject(project, _previewFs),
-      imageCacheRef.current.loadFromProject(project, _previewFs, { proxyMaxDim, priorityAssetIds }),
-    ]).then(() => {
+      imageCacheRef.current.loadFromProject(project, _previewFs, { proxyMaxDim, priorityAssetIds, onVideoReady: showLoaded }),
+    ]).finally(() => {
+      window.clearTimeout(notice);
+      if (loadId === mediaLoadIdRef.current) setMediaLoading(false);
+    }).then(() => {
       setLoadFailures(new Map(imageCacheRef.current.getVideoFailures()));
       rendererRef.current?.invalidateNestedResources();
       setRenderTick((t) => t + 1);
@@ -1206,6 +1220,10 @@ export function PreviewPanel() {
         >
           🔁
         </button>
+
+        {mediaLoading && (
+          <span data-testid="media-loading" style={{ fontSize: 11, color: "#cc6" }}>動画を読み込み中…</span>
+        )}
 
         {editingFrame ? (
           <input
