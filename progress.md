@@ -3603,3 +3603,36 @@ GPT 5.6 指摘（ユーザー経由）を採用。`ImageAssetCache` の症状（
 - 検証: typecheck / build PASS。IndexedDB mock preload を付け .claude checkout を除いた全体テスト 155 files / 1486 tests 全 PASS。resourceFileKind の 13 ケースを追加。
 - 恒久 Playwright ハーネス verify-resource-drop.mjs を追加（MAFTER_TEST_URL、既定 localhost:5188、installed Chrome、成果物は OS temp）。実 SVG / canvas PNG / MediaRecorder WebM / PCM WAV の混在ドロップ、連続キュー、overlay enter/leave、順序と kind と寸法、保存再読込、読み込み失敗注入後の継続、非対応 file の表示、menu 複数選択、内部 MIME 非横取り、bin への内部移動を PASS。screenshot を目視。
 - Next: この変更を main に反映し、本番 Vercel deployment と本番 URL の D&D を確認する。Cloudflare Actions の既知 billing block は前項参照。
+
+### 2026-12-25 (Claude Code) - 動画レイヤーの再生が固まる・遅れる不具合の修正
+
+- ユーザー要請: 昔のプロジェクトの動画が「再生されない時がある」「シークでは動くが再生で固まる」「最初だけ一瞬再生される」「遅れる」。動画系を爆速に。
+- 原因（main で再現）: ① 音声マスター時、0.5 秒以上かかる追いつき seek を完了前にやり直し続け、絵が出ない。② 音声 decode 待ちの間に映像だけ先行し、その後タイムラインが追いつくまで pause。③ ソース尺を超えたレイヤーで毎フレーム seek。④ 先読みが新しい要素を温めず、同一素材で位置が飛ぶカットは対象外。⑤ 速度補正と pause が comp 全体に掛かり、1 本の遅れが全動画に波及。
+- 修正: spec §11.4 / §11.5 を先に方針化（INV / §5 / project.json 形式は不変）。`syncVideoElementPlayback` が動画ごとに判断。`playbackVideoSync.ts` は timeline hold だけに縮小。音声の準備は再生開始前に行い、未 decode の video 内蔵音声は待たない。player 再ビルド済み。
+- 計測（GPU なしクラウド、main → 本変更）: 音声 decode 4 秒の開始 4150→74ms・以後ずれっぱなし → 同期。4K 長 GOP へのカットの静止 4877（最後まで）→1201ms で復帰。尺超えのずれ 78→0%。3 本同時のずれ 16→0%。_pj17 の Comp 10 開始 823→144ms。
+- export: 尺超えを含む 18 フレームのピクセルハッシュが main と一致。速度は変わらない。
+- 検証: 全 1516 テスト PASS（既知の multiSelect 系 IndexedDB 未定義の未処理エラー 4 件は出る）、typecheck / build PASS。空だった `verify-video-playback-sync.mjs` を合成動画の回帰ゲートにした（main では slowAudio / cutJump / pastEnd が FAIL、本変更で 5 ケース PASS）。
+- main でも同じく不合格: verify-video-export / -export-monotonic / -audio-export / -audio-preview / packed-mixed-sync。verify-bundle-video-playback と verify-video-playback-warmup / -import / -import-edges / -quality-proxy は中身が空。
+- 未検証: HEVC（iPhone 動画。Comp 10 / 18 / 23 / 27 など。クラウドの Chromium は decode 不可）と実機 GPU。
+- Next: 4K の seek は 1 回約 0.3〜0.6 秒のまま（scrub は未改善）。短 GOP の軽いプロキシを自動で作るか、WebCodecs で scrub する案が候補。PR #83〜#85 とは `public/player.js`、#85 とは `DomRenderer.ts` も衝突するので、後からマージする側で解消して player を再ビルドする。
+
+### 2026-12-25 (Claude Opus 5.6) - ネスト comp 内の動画が切り替わりで遅れる不具合の修正
+
+- 実機（Iris Xe）で実プロジェクトを再生すると、4K 動画が入る所（Master 540 / 1100 付近）だけ動画がずれた。
+- 原因: 先読みの対象が表示中の comp の直下だけで、ネスト comp の動画は入場してから読み込んでいた。離脱した要素も再利用されなかった。
+- 修正: spec §11.4 に追記し、`collectVideoClipsFromComp` がネストをたどり、`renderNestedComp` もプールを使う。書き出し（`exportVideoStep`）では使わない。§5 / INV / project.json は不変。
+- 検証: `verify-video-playback-sync.mjs nested`（クラウド）で、2 コマ超のずれ 44% → 0%、最長静止 2132 → 49ms。
+- Next: 実機で 540 / 1100 を測り直す。1950 付近の約 0.4 秒の停止は動画の切り替わりではなく、原因は未特定（クラウドでは再現しない）。
+
+### 2026-12-26 (Claude Opus 5.6) - 大きな動画が読めないまま再生される不具合の修正
+
+- 実機報告: 546MB の MKV を含むプロジェクトで `net::ERR_BLOB_OUT_OF_MEMORY` が頻発し、動画が無言で出なくなる。
+- 対応: spec §11.1 に追記し、32MB 以上の動画は OPFS の写しを `File` で渡す（`src/fs/OpfsMediaCache.ts`、`IndexedDbFs.readMedia`）。読めない動画はプレビュー上部に名前と理由を出す。§5 / INV / project.json は不変。
+- 起動直後に開いたコンプが最初のコンプへ戻る不具合も修正。React StrictMode（開発用サーバーだけ）で `loadFromFs` が 2 回走っていた。実機ベンチで「4K 動画の要素が無い」回があったのは、別のコンプを測っていたため（クラウドで 1 回再現し、開いているレイヤー数で確認）。
+- 検証: 実プロジェクト（546MB）で、開き直してから表示まで 5.1 → 1.3 秒（クラウド、各 1 回）。新規 → 同じ zip の再読み込み、上書き読み込み、壊れた動画、容量不足の表示と再試行をブラウザで確認。
+- 書き出しでも同じ不具合を再現した: 従来の Blob 渡しだと、実プロジェクトの録画動画が真っ黒のまま PNG 連番が完成した（クラウド）。File 渡しでは正しく出て、6 枚で 28 → 8 秒。Blob も読めないときはエラーで止める。
+- 未確認: 実機のプレビューで `ERR_BLOB_OUT_OF_MEMORY` が出なくなるか（クラウドのプレビューでは再現しない）。ディスクは大きい動画の分だけ余分に使う。
+- 残り: 内蔵音声の decode は今もファイル全体をメモリに読む。
+- 実機（Iris Xe）の結果: `ERR_BLOB_OUT_OF_MEMORY` は 0 回。ただし写しの途中で再生が始まると重い回があった。
+- 追加対応: 写しを Worker（`src/fs/mediaCache.worker.ts`）に移し、動画は 1 本ずつ出す。読み込み中はプレビューに表示する。クラウドで写しの無い状態から開いてすぐ再生すると、変更前は 14 秒たっても動画が 1 本も出ず、変更後は録画が 4.7 秒、4K が 12.6 秒で出た（各 1 回）。
+- 未確認: Worker 化したあとの実機。実機で遅かった回は PC の混み具合（CPU 73〜100%）も疑われ、写しだけが原因とは言えない。

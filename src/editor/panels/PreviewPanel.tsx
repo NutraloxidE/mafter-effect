@@ -51,11 +51,9 @@ import { previewCacheService } from "../previewCacheService";
 import { precompRasterService } from "../precompRasterService";
 import { compNeedsAutoPreviewCache } from "../previewCompAnalysis";
 import { runPreviewFrameClock, runPreviewPlaybackLoop } from "../../runtime/previewPlaybackLoop";
-import { PreviewAudioClock, hasPreviewAudioCandidates } from "../previewAudioClock";
+import { PreviewAudioClock, hasPreviewAudioCandidates, previewAudioAssetIds } from "../previewAudioClock";
 import {
   computePlaybackSyncState,
-  computePlaybackRateForSync,
-  dominantVideoSyncErrorSec,
   filterPrimaryVideoSamples,
   holdThresholdsForFps,
   initialPlaybackSyncState,
@@ -64,7 +62,7 @@ import { loadAudioBuffer, peekAudioBuffer } from "../audioBufferCache";
 import { loadWorkArea } from "../workAreaStorage";
 import { currentTimelineComp, selectedObjects, useEditorStore } from "../store";
 import { CHECKERBOARD_STYLE } from "../checkerboardStyle";
-import type { HtmlComposition, SceneObject, TimelineComposition, Transform } from "../../core/schema";
+import type { HtmlComposition, Project, SceneObject, TimelineComposition, Transform } from "../../core/schema";
 import { PreviewViewerOverlay } from "./PreviewViewerOverlay";
 
 /** §11.4 play gate: 動画 warm-up 未完了時に再生開始前へ許す最大待ち（best-effort 上限）。 */
@@ -96,6 +94,18 @@ const ZOOM_PRESETS: { label: string; mode: ZoomMode; zoom?: number }[] = [
   { label: "200%", mode: "manual", zoom: 2 },
   { label: "400%", mode: "manual", zoom: 4 },
 ];
+
+const MEDIA_LOADING_NOTICE_MS = 500;
+
+/** asset は名前を持たないので、使っているレイヤーの名前で示す。 */
+function videoAssetLabel(project: Project, asset: { id: string; path: string }): string {
+  for (const c of project.compositions) {
+    if (c.kind !== "timeline") continue;
+    const layer = c.objects.find((o) => o.components.some((x) => x.type === "video" && x.props["asset"] === asset.id));
+    if (layer) return layer.name;
+  }
+  return asset.path.split("/").pop() ?? asset.path;
+}
 
 export function PreviewPanel() {
   const project = useEditorStore((s) => s.project);
@@ -130,6 +140,11 @@ export function PreviewPanel() {
   const rendererRef = useRef<DomRenderer | null>(null);
   const fontCacheRef = useRef(new FontOutlineCache());
   const imageCacheRef = useRef(new ImageAssetCache());
+  const [loadFailures, setLoadFailures] = useState<ReadonlyMap<string, string>>(new Map());
+  const [playbackFailures, setPlaybackFailures] = useState<ReadonlyMap<string, string>>(new Map());
+  const [mediaRetry, setMediaRetry] = useState(0);
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const mediaLoadIdRef = useRef(0);
 
   useEffect(() => {
     registerPreviewImageCache(imageCacheRef.current);
@@ -488,8 +503,10 @@ export function PreviewPanel() {
 
   // §11.4 異なるアセット間カット境界の先読み warm-up — comp 内 video クリップ一覧を DomRenderer へ。
   useEffect(() => {
-    rendererRef.current?.setVideoLookaheadClips(comp ? collectVideoClipsFromComp(comp) : null);
-  }, [comp?.id, comp?.objects]);
+    const resolveComp = (id: string) =>
+      project?.compositions.find((c): c is TimelineComposition => c.kind === "timeline" && c.id === id);
+    rendererRef.current?.setVideoLookaheadClips(comp ? collectVideoClipsFromComp(comp, resolveComp) : null);
+  }, [comp, project?.compositions]);
 
   useEffect(() => {
     setRenderTick((t) => t + 1);
@@ -502,14 +519,60 @@ export function PreviewPanel() {
     const proxyMaxDim = comp ? Math.max(comp.width, comp.height) : undefined;
     // §Phase3: 現在表示中の comp が参照する asset を優先ロード（起動時の初期表示前倒し）。
     const priorityAssetIds = comp ? collectReferencedAssetIds(project, comp.id) : undefined;
+    const showLoaded = () => {
+      rendererRef.current?.invalidateNestedResources();
+      setRenderTick((t) => t + 1);
+    };
+    const loadId = ++mediaLoadIdRef.current;
+    // 編集のたびに通るので、すぐ終わる読み込みでは表示しない。
+    const notice = window.setTimeout(() => setMediaLoading(true), MEDIA_LOADING_NOTICE_MS);
     void Promise.all([
       fontCacheRef.current.loadFromProject(project, _previewFs),
-      imageCacheRef.current.loadFromProject(project, _previewFs, { proxyMaxDim, priorityAssetIds }),
-    ]).then(() => {
+      imageCacheRef.current.loadFromProject(project, _previewFs, { proxyMaxDim, priorityAssetIds, onVideoReady: showLoaded }),
+    ]).finally(() => {
+      window.clearTimeout(notice);
+      if (loadId === mediaLoadIdRef.current) setMediaLoading(false);
+    }).then(() => {
+      setLoadFailures(new Map(imageCacheRef.current.getVideoFailures()));
       rendererRef.current?.invalidateNestedResources();
       setRenderTick((t) => t + 1);
     });
-  }, [project, comp?.width, comp?.height]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [project, comp?.width, comp?.height, mediaRetry]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // §11.4 読み込めても再生できない動画（ブラウザが対応しない形式など）。error は bubble しないので capture で受ける。
+  useEffect(() => {
+    const root = containerRef.current;
+    if (!root) return;
+    const onError = (e: Event) => {
+      const video = e.target;
+      if (!(video instanceof HTMLVideoElement) || !video.error || !video.getAttribute("src")) return;
+      const assetId = video.dataset.mafterVideoAsset;
+      if (!assetId) return;
+      setPlaybackFailures((prev) => prev.has(assetId) ? prev : new Map(prev).set(assetId, "このブラウザで再生できない形式か、読み込みに失敗しました"));
+    };
+    const onLoaded = (e: Event) => {
+      const assetId = e.target instanceof HTMLVideoElement ? e.target.dataset.mafterVideoAsset : undefined;
+      if (!assetId) return;
+      setPlaybackFailures((prev) => prev.has(assetId) ? new Map([...prev].filter(([id]) => id !== assetId)) : prev);
+    };
+    root.addEventListener("error", onError, true);
+    root.addEventListener("loadeddata", onLoaded, true);
+    return () => {
+      root.removeEventListener("error", onError, true);
+      root.removeEventListener("loadeddata", onLoaded, true);
+    };
+  }, [comp?.id]);
+
+  const mediaFailures = useMemo(() => (project?.assets ?? []).flatMap((a) => {
+    const reason = loadFailures.get(a.id) ?? playbackFailures.get(a.id);
+    return a.kind === "video" && reason ? [{ id: a.id, name: videoAssetLabel(project!, a), reason }] : [];
+  }), [project, loadFailures, playbackFailures]);
+
+  const retryFailedMedia = () => {
+    for (const f of mediaFailures) imageCacheRef.current.evictAsset(f.id);
+    setPlaybackFailures(new Map());
+    setMediaRetry((n) => n + 1);
+  };
 
   textQualityRef.current = effectiveTextQuality;
   useEffect(() => {
@@ -656,8 +719,8 @@ export function PreviewPanel() {
         thresholds,
         performance.now(),
       );
-      renderer.setPlaybackRateForSync(computePlaybackRateForSync(dominantVideoSyncErrorSec(samples), cfg.fps));
-      renderer.setPlaybackPauseForSync(syncState.pauseVideo);
+      renderer.setPreviewRenderOptions({ timelineRunsFree: syncState.holdGaveUp });
+      if (syncState.holdTimeline) renderer.syncHeldVideos(cfg.fps);
       return syncState.holdTimeline;
     };
 
@@ -690,18 +753,10 @@ export function PreviewPanel() {
       });
     };
 
-    const startClock = (): void => {
-      if (cancelled) return;
-      // Phase B（doc/issue/static-noise-problem/after-v3-implement-report.md §4）: standalone audio
-      // だけでなく video 内蔵音声「候補」があれば PreviewAudioClock を試す（実際に音声トラックが
-      // あるかは prepareAudioLayers の decode 側で判定・無ければ start() が false を返し rAF へ
-      // フォールバックする）。
-      if (!project || !hasPreviewAudioCandidates(comp, project)) {
-        stop = startRafClock();
-        return;
-      }
-      let fallbackStop: (() => void) | null = null;
-      const clock = new PreviewAudioClock(project, comp, _previewFs, {
+    // §11.5 音声候補があれば音声マスター。実際に鳴らせる音声が無ければ prepare() が false → rAF。
+    const createAudioClock = (): PreviewAudioClock | null => {
+      if (!project || !hasPreviewAudioCandidates(comp, project)) return null;
+      return new PreviewAudioClock(project, comp, _previewFs, {
         fps: cfg.fps,
         loopStart: cfg.loopStart,
         loopEnd: cfg.loopEnd,
@@ -711,41 +766,25 @@ export function PreviewPanel() {
         onPlaybackEnd: () => setPlaying(false),
         renderFrame,
         getComp: () => renderCompRef.current ?? comp,
-        getVideoClockSamples: () =>
-          filterPrimaryVideoSamples(rendererRef.current?.sampleMountedVideoClocks() ?? []),
-        onPlaybackSyncState: (s) => {
-          const renderer = rendererRef.current;
-          const samples = filterPrimaryVideoSamples(renderer?.sampleMountedVideoClocks() ?? []);
-          renderer?.setPlaybackRateForSync(computePlaybackRateForSync(dominantVideoSyncErrorSec(samples), cfg.fps));
-          rendererRef.current?.setPlaybackPauseForSync(s.pauseVideo);
-        },
       });
-      void clock.start().then((ok) => {
-        if (cancelled) { clock.stop(); return; }
-        if (ok) {
-          // Phase B: このクロックが音声を抽出済みの video は表示 <video> を持続ミュートし、
-          // ネイティブ A/V 再生（§11.4 playbackMode の unmute）との二重発音を防ぐ。
-          rendererRef.current?.setPreviewRenderOptions({
-            persistentlyMutedVideoIds: clock.getMutedVideoObjectIds(),
-          });
-        } else {
-          fallbackStop = startRafClock();
-        }
-      });
-      stop = () => {
-        clock.stop();
-        fallbackStop?.();
-        rendererRef.current?.setPreviewRenderOptions({ persistentlyMutedVideoIds: null });
-      };
     };
 
     const startPlaybackSynced = async (): Promise<void> => {
       const renderer = rendererRef.current;
-      if (renderer) {
-        await renderer.syncMountedVideosForPlay(cfg.fps, PLAY_GATE_TIMEOUT_MS).catch(() => false);
+      const audioClock = createAudioClock();
+      stop = () => audioClock?.stop();
+      const [, audioReady] = await Promise.all([
+        renderer?.syncMountedVideosForPlay(cfg.fps, PLAY_GATE_TIMEOUT_MS).catch(() => false),
+        audioClock?.prepare().catch(() => false) ?? false,
+      ]);
+      if (cancelled) {
+        audioClock?.stop();
+        return;
       }
-      if (cancelled) return;
       renderer?.setPreviewRenderOptions({
+        // 音声を抽出済みの video は <video> を持続ミュートし、二重発音を防ぐ。
+        persistentlyMutedVideoIds: audioReady && audioClock ? audioClock.getMutedVideoObjectIds() : null,
+        timelineRunsFree: audioReady,
         previewVideoPlayback: true,
         holdLastRaster: true,
         loop: {
@@ -760,7 +799,8 @@ export function PreviewPanel() {
         /* best-effort: clock は開始する */
       });
       if (cancelled) return;
-      startClock();
+      if (audioReady && audioClock) audioClock.start();
+      else stop = startRafClock();
     };
 
     void startPlaybackSynced();
@@ -768,24 +808,25 @@ export function PreviewPanel() {
     return () => {
       cancelled = true;
       stop?.();
-      rendererRef.current?.setPlaybackPauseForSync(false);
+      rendererRef.current?.setPreviewRenderOptions({ persistentlyMutedVideoIds: null, timelineRunsFree: false });
     };
   }, [isPlaying, comp?.id, draftPlaybackActive, editingLive, setFrame, setPlaying, performPreviewRender, project]);
 
-  // §11.5: 編集中 comp に音声レイヤーがあれば decode 済みバッファをメモリ常駐させ、
-  // 再生ボタンを押した瞬間に decode 待ちなく発音できるようにする（プリロード）。
+  // §11.5: 編集中 comp の音声（audio レイヤー・動画の内蔵音声・ネスト comp 内）を decode して
+  // メモリ常駐させ、再生ボタンで decode 待ちなく発音できるようにする。1 本ずつ・再生中は始めない。
   useEffect(() => {
-    if (!project || !comp) return;
-    for (const obj of comp.objects) {
-      if (!obj.enabled) continue;
-      const cmp = obj.components.find((c) => c.type === "audio");
-      const assetId = cmp?.props["asset"];
-      if (typeof assetId !== "string" || peekAudioBuffer(assetId)) continue;
-      const asset = project.assets.find((a) => a.id === assetId);
-      if (!asset) continue;
-      void loadAudioBuffer(assetId, () => _previewFs.read(asset.path)).catch(() => { /* 失敗は再生時に再試行 */ });
-    }
-  }, [project, comp?.id, comp?.objects]);
+    if (!project || !comp || isPlaying) return;
+    let cancelled = false;
+    void (async () => {
+      for (const assetId of previewAudioAssetIds(comp, project)) {
+        if (cancelled) return;
+        const asset = project.assets.find((a) => a.id === assetId);
+        if (!asset || peekAudioBuffer(assetId)) continue;
+        await loadAudioBuffer(assetId, () => _previewFs.read(asset.path)).catch(() => { /* 失敗は再生時に再試行 */ });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [project, comp?.id, comp?.objects, isPlaying]);
 
   // §11.4: 編集中 comp に動画レイヤーがあれば、idle 中に <video> を現フレームへ seek + decode
   // まで warm-up しておく（音声プリロード §11.5 と対）。Play 直後の「動画だけ遅れて登場」を防ぐ。
@@ -1067,6 +1108,15 @@ export function PreviewPanel() {
         })}
       </div>
 
+      {mediaFailures.length > 0 && (
+        <div role="alert" data-testid="media-failures" style={{ display: "flex", alignItems: "center", gap: 8, padding: "4px 8px", background: "#4a2020", color: "#ffd0d0", fontSize: 11, flexShrink: 0 }}>
+          <span style={{ flex: 1 }}>
+            表示できない動画があります: {mediaFailures.map((f) => `${f.name}（${f.reason}）`).join("、")}
+          </span>
+          <button onClick={retryFailedMedia} style={btnStyle}>読み込み直す</button>
+        </div>
+      )}
+
       {/* §25.1 / §25.6 toolbar */}
       <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 8px", background: "#222", borderBottom: "1px solid #333", flexShrink: 0, flexWrap: "wrap" }}>
         <button onClick={handleTogglePlay} style={btnStyle} title="再生/停止">{isPlaying ? "⏸" : "▶"}</button>
@@ -1081,6 +1131,10 @@ export function PreviewPanel() {
         >
           🔁
         </button>
+
+        {mediaLoading && (
+          <span data-testid="media-loading" style={{ fontSize: 11, color: "#cc6" }}>動画を読み込み中…</span>
+        )}
 
         {editingFrame ? (
           <input
