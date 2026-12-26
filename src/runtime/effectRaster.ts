@@ -5,6 +5,8 @@
 import { canvasToRasterBuffer, rasterBufferToCanvas } from "./pixelSort";
 import { svgDisplaceFilterMarkup } from "./effectSvg";
 import { rasterizeFilteredImage } from "./rasterCapture";
+import { applyEffectsOnGpu } from "./compositor/gpuFilterBuffer";
+import type { ResolvedEffect } from "./resolved";
 
 export type RasterBuffer = { data: Uint8ClampedArray; width: number; height: number };
 
@@ -20,6 +22,7 @@ export interface FilterRegion {
  * `filterStr`（CSS filter token + `url(#id)` 参照の順序付き chain）と `svgFilters`（SVG `<filter>` 定義）を
  * buffer に適用して新しい buffer を返す。displacement（`feDisplacementMap`）は region でクランプした
  * filter region を組む（§27.12: layer bounds に固定し定数変位による素矩形露出を防ぐ）。
+ * `effects` は chain の元の effect（同順）。すべて GPU 版があれば GPU で掛ける（§27.14）。
  */
 export async function applyFilterChainToBuffer(
   buffer: RasterBuffer,
@@ -28,7 +31,10 @@ export async function applyFilterChainToBuffer(
   filterStr: string,
   svgFilters: { id: string; primitives: string }[],
   region: FilterRegion,
+  effects: { list: readonly ResolvedEffect[]; frame: number; layerOpacity?: number },
 ): Promise<RasterBuffer> {
+  const onGpu = applyEffectsOnGpu(buffer, effects.list, { w, h, frame: effects.frame, layerOpacity: effects.layerOpacity });
+  if (onGpu) return onGpu;
   const sourceCanvas = rasterBufferToCanvas(buffer);
   const dataUrl = sourceCanvas.toDataURL("image/png");
   const filtersMarkup = svgFilters

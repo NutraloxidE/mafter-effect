@@ -1894,7 +1894,9 @@ export class DomRenderer implements Renderer {
         fxMaxDisplaceScale: entry.fxMaxDisplaceScale,
         fxUseBackdropDisplace: false,
       };
-      buffer = await applyFilterChainToBuffer(buffer, w, h, filterStr, svgFilters, filterEntry);
+      buffer = await applyFilterChainToBuffer(buffer, w, h, filterStr, svgFilters, filterEntry, {
+        list: obj.effects ?? [], frame: ctx.frame, layerOpacity: obj.opacity,
+      });
 
       if (entry.rasterRunKey !== rasterRunKey) return;
       if (!this.bufferHasVisiblePixels(buffer)) {
@@ -1961,7 +1963,9 @@ export class DomRenderer implements Renderer {
         fxMaxDisplaceScale: entry.fxMaxDisplaceScale,
         fxUseBackdropDisplace: false,
       };
-      buffer = await applyFilterChainToBuffer(buffer, w, h, filterStr, svgFilters, filterEntry);
+      buffer = await applyFilterChainToBuffer(buffer, w, h, filterStr, svgFilters, filterEntry, {
+        list: obj.effects ?? [], frame: ctx.frame, layerOpacity: obj.opacity,
+      });
 
       if (entry.rasterRunKey !== rasterRunKey) return;
       if (!this.bufferHasVisiblePixels(buffer)) {
