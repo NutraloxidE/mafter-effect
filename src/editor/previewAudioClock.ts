@@ -8,13 +8,6 @@ import type { AnimatedProp, Frame, Project, TimelineComposition } from "../core/
 import { loadAudioBuffer, peekAudioBuffer } from "./audioBufferCache";
 import { collectFootageAudioSources, sampleGain } from "../runtime/footageAudio";
 import { collectFadeClips, computeFadeSuppression, fadeSec, isAutoFadeEnabled, scheduleDeclickRamps, type FadeSuppression } from "../runtime/footageAutoFade";
-import {
-  computePlaybackSyncState,
-  holdThresholdsForFps,
-  initialPlaybackSyncState,
-  type PlaybackSyncState,
-  type VideoClockSample,
-} from "../runtime/playbackVideoSync";
 
 export interface PreparedLayer {
   objectId: string;
@@ -32,6 +25,13 @@ export interface PreparedLayer {
   /** §11.5.2 カット端 declick（既定 ON）。 */
   autoFade: boolean;
   suppression: FadeSuppression;
+}
+
+/** 再生ボタンの前に decode しておく音声 asset の id（audio 優先・video 内蔵音声・ネスト comp 内も含む）。 */
+export function previewAudioAssetIds(comp: TimelineComposition, project: Project): string[] {
+  const sources = collectFootageAudioSources(comp, makeCompResolver(project));
+  const byKind = (kind: "audio" | "video") => sources.filter((s) => s.componentType === kind).map((s) => s.assetId);
+  return [...new Set([...byKind("audio"), ...byKind("video")])];
 }
 
 /** project の comp id → TimelineComposition 解決関数（ネスト precomp 探索用）。 */
@@ -79,10 +79,6 @@ export interface PreviewAudioClockOptions {
    * 各 tick で gain を再評価し、編集中の Volume スライダーを再生中に反映する。未指定なら schedule 時のスナップショット。
    */
   getComp?: () => TimelineComposition;
-  /** §11.4 playback hold — マウント video の時計サンプル。未指定なら hold 無効。 */
-  getVideoClockSamples?: () => VideoClockSample[];
-  /** §11.4 双方向同期 — pauseVideo 等を renderer へ伝える。 */
-  onPlaybackSyncState?: (state: PlaybackSyncState) => void;
 }
 
 /**
@@ -92,11 +88,15 @@ export interface PreviewAudioClockOptions {
  * video レイヤーは asset に音声トラックが無い場合 decodeAudioData が失敗し loadAudioBuffer が null を
  * 返す — その video はここで静かにスキップする（video-only-no-audio comp を壊さない。Phase B —
  * doc/issue/static-noise-problem/after-v3-implement-report.md §4）。
+ *
+ * deferVideos: 未 decode の video は待たずに外し（<video> 自身の音で鳴らす）、裏で decode を始める。
+ * 長い動画の全音声 decode は数秒かかり、待つと再生開始がそのぶん遅れる。
  */
 export async function prepareAudioLayers(
   project: Project,
   comp: TimelineComposition,
   fs: FileSystem,
+  opts?: { deferVideos?: boolean },
 ): Promise<PreparedLayer[]> {
   const layers: PreparedLayer[] = [];
   const suppression = computeFadeSuppression(collectFadeClips(comp)); // §11.5.2 シームレス境界の二重フェード抑制
@@ -104,7 +104,12 @@ export async function prepareAudioLayers(
     const asset = project.assets.find((a) => a.id === source.assetId);
     if (!asset) continue;
     // プリロード済みの共有バッファを使う（再生レイテンシ回避）。未デコードならここで decode。
-    const buffer = peekAudioBuffer(source.assetId) ?? (await loadAudioBuffer(source.assetId, () => fs.read(asset.path)));
+    let buffer: AudioBuffer | null | undefined = peekAudioBuffer(source.assetId);
+    if (!buffer) {
+      const loading = loadAudioBuffer(source.assetId, () => fs.read(asset.path));
+      if (opts?.deferVideos && source.componentType === "video") continue;
+      buffer = await loading;
+    }
     if (!buffer) continue;
     const cmp = source.obj.components.find((c) => c.type === source.componentType);
     layers.push({
@@ -124,9 +129,9 @@ export async function prepareAudioLayers(
 
 /**
  * 音声マスタークロックの再生制御。
- * - new → start() で AudioContext.resume + デコード + スケジュール + rAF ループ開始。
+ * - prepare() で AudioContext.resume + デコード、start() でスケジュール + rAF ループ開始。
  * - stop() で全ノード停止・rAF 解除（同期）。
- * 音声レイヤーが 0 の場合 start() は false を返し、呼び出し側は通常の rAF クロックへフォールバックする。
+ * 音声レイヤーが 0 の場合 prepare() は false を返し、呼び出し側は通常の rAF クロックへフォールバックする。
  */
 export class PreviewAudioClock {
   private ctx: AudioContext | null = null;
@@ -136,7 +141,6 @@ export class PreviewAudioClock {
   private rafId: number | null = null;
   private originCtxTime = 0;
   private originFrame = 0;
-  private syncState: PlaybackSyncState = initialPlaybackSyncState();
 
   constructor(
     private readonly project: Project,
@@ -145,7 +149,11 @@ export class PreviewAudioClock {
     private readonly opts: PreviewAudioClockOptions,
   ) {}
 
-  async start(): Promise<boolean> {
+  /**
+   * 音声の準備（decode 待ちを含む）。映像を動かし始める前に終わらせる: 先に映像を play() すると
+   * 待ち時間ぶん先行し、タイムラインが追いつくまで固まる。false = 音声レイヤー無し。
+   */
+  async prepare(): Promise<boolean> {
     const Ctor = window.AudioContext;
     if (!Ctor) return false;
     const ctx = new Ctor();
@@ -155,16 +163,21 @@ export class PreviewAudioClock {
     } catch {
       /* ジェスチャ無しでも一応続行 */
     }
-    this.layers = await prepareAudioLayers(this.project, this.comp, this.fs);
+    this.layers = await prepareAudioLayers(this.project, this.comp, this.fs, { deferVideos: true });
     if (this.layers.length === 0) {
       void ctx.close();
       this.ctx = null;
       return false;
     }
+    return true;
+  }
+
+  /** prepare() が true を返した後に呼ぶ。 */
+  start(): void {
+    if (!this.ctx) return;
     this.playing = true;
     this.schedule(this.opts.initialFrame);
     this.rafId = requestAnimationFrame(this.tick);
-    return true;
   }
 
   /** fromFrame から各レイヤーをスケジュールする（loop wrap 時も再呼び出し）。 */
@@ -212,7 +225,7 @@ export class PreviewAudioClock {
   /**
    * Phase B: 音声を抽出済みの video レイヤーの objectId 集合。呼び出し側（PreviewPanel）が
    * renderer.setPreviewRenderOptions({ persistentlyMutedVideoIds }) に渡し、表示 <video> の
-   * 二重再生（ネイティブ音声 + このクロック）を防ぐ。start() が false のとき、または video 内蔵
+   * 二重再生（ネイティブ音声 + このクロック）を防ぐ。prepare() が false のとき、または video 内蔵
    * 音声レイヤーが 0 のときは空集合。
    */
   getMutedVideoObjectIds(): ReadonlySet<string> {
@@ -226,18 +239,7 @@ export class PreviewAudioClock {
     // この tick が末尾の requestAnimationFrame(this.tick) 再スケジュールに届かず、再生が二度と
     // 進まない恒久フリーズになる（bundle 側 BundleAudioClock/previewPlaybackLoop と同型の自己修復）。
     try {
-      // §11.4 双方向同期: holdTimeline（映像遅れ）は pauseVideo 判定の副産物として算出・報告する
-      // だけで、AudioContext の suspend/resume や frame 進行の凍結には使わない（audio-master、
-      // doc/issue/static-noise-problem/after-v3-implement-report.md Phase A）。
-      const samples = this.opts.getVideoClockSamples?.() ?? [];
-      this.syncState = computePlaybackSyncState(
-        this.syncState,
-        samples,
-        holdThresholdsForFps(this.opts.fps),
-        performance.now(),
-      );
-      this.opts.onPlaybackSyncState?.(this.syncState);
-
+      // 音声が正準の時計（§11.5）。映像の遅れ・先行は動画ごとに syncVideoElementTime が直す。
       const elapsedSec = this.ctx.currentTime - this.originCtxTime;
       const frame = this.originFrame + Math.floor(elapsedSec * this.opts.fps);
       const { loopStart, loopEnd, loop } = this.opts;
@@ -297,8 +299,6 @@ export class PreviewAudioClock {
 
   stop(): void {
     this.playing = false;
-    this.syncState = initialPlaybackSyncState();
-    this.opts.onPlaybackSyncState?.(this.syncState);
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
     this.rafId = null;
     this.stopNodes();

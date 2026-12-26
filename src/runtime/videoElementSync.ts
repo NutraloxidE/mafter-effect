@@ -1,3 +1,5 @@
+import { computePlaybackRateForSync } from "./playbackRate";
+
 /** preview 再生と scrub/export で video 要素の時刻同期方針を切り替える。 */
 
 export const EXPORT_VIDEO_TARGET_ATTR = "data-mafter-export-video-target";
@@ -14,6 +16,44 @@ type VideoWithRvf = HTMLVideoElement & {
 
 /** target フレームを実際に present し終えるまでの最大待ち（rVFC 未発火時のフォールバック）。 */
 const PRESENT_WAIT_MS = 300;
+
+/**
+ * export の seek ごとに、目的フレームの提示を記録する。提示は `seeked` より先に来ることが多く、
+ * seeked 後に rVFC を登録すると取り逃して PRESENT_WAIT_MS いっぱい待ってしまう。
+ */
+interface ExportSeek { seekTo: number; frameSec: number; presented: boolean }
+const exportSeeks = new WeakMap<HTMLVideoElement, ExportSeek>();
+
+function trackExportSeek(video: HTMLVideoElement, seekTo: number, fps: number): void {
+  const rvf = (video as VideoWithRvf).requestVideoFrameCallback;
+  if (typeof rvf !== "function") return;
+  const frameSec = 1 / Math.max(1, fps);
+  const seek: ExportSeek = { seekTo, frameSec, presented: false };
+  exportSeeks.set(video, seek);
+  // seek 先は comp フレームの中央。そこから 1 フレーム以内に始まる提示だけを目的フレームとみなす。
+  // 直前フレームの遅れた提示は必ず範囲外になる（素材が低 fps で範囲外なら従来の待ちに任せる）。
+  const onFrame = (_now: number, meta: RvfMeta): void => {
+    if (exportSeeks.get(video) !== seek) return;
+    const mt = meta?.mediaTime;
+    if (typeof mt === "number" && mt <= seekTo && mt > seekTo - frameSec) {
+      seek.presented = true;
+      return;
+    }
+    rvf.call(video, onFrame);
+  };
+  rvf.call(video, onFrame);
+}
+
+/** いま止まっている位置への export seek で、目的フレームが提示済みか。 */
+function isExportSeekPresented(video: HTMLVideoElement, targetSec: number | undefined): boolean {
+  const seek = exportSeeks.get(video);
+  return targetSec !== undefined
+    && seek?.presented === true
+    && !video.seeking
+    && Math.abs(video.currentTime - seek.seekTo) < 1e-3
+    && targetSec <= seek.seekTo
+    && seek.seekTo - targetSec <= seek.frameSec + 1e-6;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -76,6 +116,11 @@ async function waitVideoDataReady(video: HTMLVideoElement, deadline: number): Pr
       await Promise.race([onceEvent(video, "seeked"), sleep(50)]);
       continue;
     }
+    if (video.currentTime >= video.duration) {
+      // 終端ちょうどは readyState が HAVE_METADATA に落ち、drawImage も空になる。最終フレームへ戻す。
+      video.currentTime = Math.max(0, video.duration - videoSeekThresholdSec(30));
+      continue;
+    }
     if (video.readyState < HAVE_CURRENT_DATA || video.videoWidth <= 0) {
       await Promise.race([
         onceEvent(video, "loadeddata"),
@@ -103,6 +148,8 @@ export async function waitForVideoFrame(
 
   // 1. seek / decode の完了を待つ（currentTime が target に乗り data が揃うまで）。
   await waitVideoDataReady(video, deadline);
+
+  if (isExportSeekPresented(video, targetSec)) return;
 
   // 2. target フレームが compositor に present されるまで待つ（drawImage が新フレームを得る）。
   const presentBudget = Math.min(PRESENT_WAIT_MS, Math.max(0, deadline - performance.now()));
@@ -150,12 +197,13 @@ export interface VideoElementSyncOptions {
    * ケースで seek が抜けるのを防ぐ（真に連続するカットは半フレーム以内なら無音継続を維持）。
    */
   forceSeek?: boolean;
+  /** 実際に画面へ出た最新フレームの時刻（rVFC mediaTime）。無ければ currentTime で測る。 */
+  presentedSec?: number;
   /**
-   * true = 映像がタイムラインより先行しているので pause して待つ（seek しない）。
-   * playbackMode 中のみ意味を持つ。旧 HW seek 連鎖を避けつつ双方向同期する。
+   * true = seek 中もタイムラインが進む（音声マスター等）。追いつき seek の先を、
+   * その動画の seek 所要時間ぶん未来にして、終わった時点で同期するようにする。
    */
-  pauseForSync?: boolean;
-  playbackRateForSync?: number;
+  compensateSeek?: boolean;
   /**
    * §11.7 bundle: true の間は playbackMode 中でも unmute しない（muted のまま再生を進める）。
    * ページロード直後（ユーザー操作前）の unmute 付き play() はブラウザの autoplay ポリシーで
@@ -166,8 +214,16 @@ export interface VideoElementSyncOptions {
   forceMuted?: boolean;
 }
 
-function setVideoPlaybackRate(video: HTMLVideoElement, rate: number): void {
-  const next = Number.isFinite(rate) ? Math.max(0.96, Math.min(1.04, rate)) : 1;
+/**
+ * ソース尺を超えた target を最終フレームの開始時刻に丸める（尺不明なら素通し）。
+ * 終端を超えて play()/seek すると、先頭からの再生し直しや毎フレームの seek になる。
+ */
+export function clampToMediaEnd(targetSec: number, durationSec: number, fps: number): number {
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return targetSec;
+  return Math.min(targetSec, Math.max(0, durationSec - 1 / Math.max(1, fps)));
+}
+
+function setVideoPlaybackRate(video: HTMLVideoElement, next: number): void {
   if (Math.abs(video.playbackRate - next) <= 0.001) return;
   try {
     video.playbackRate = next;
@@ -240,9 +296,10 @@ export function videoSeekTargetSec(frameAlignedSec: number, fps: number): number
  */
 function syncVideoElementExportStep(
   video: HTMLVideoElement,
-  targetSec: number,
+  rawTargetSec: number,
   fps: number,
 ): void {
+  const targetSec = clampToMediaEnd(rawTargetSec, video.duration, fps);
   const halfFrame = videoSeekThresholdSec(fps);
   const seekTo = videoSeekTargetSec(targetSec, fps);
   setVideoPlaybackRate(video, 1);
@@ -250,11 +307,129 @@ function syncVideoElementExportStep(
     video.muted = true;
     if (!video.paused) video.pause();
     if (Math.abs(video.currentTime - seekTo) > halfFrame) {
+      trackExportSeek(video, seekTo, fps);
       video.currentTime = seekTo;
     }
   } catch {
     /* pause/seek best-effort */
   }
+}
+
+/** 映像先行がこのフレーム数を超えたら、その動画だけ pause してタイムラインを待つ。 */
+const LEAD_GATE_FRAMES = 5;
+/** 追いつき seek の最短間隔。デコードが間に合わない動画を seek で止め続けないため。 */
+const CATCH_UP_COOLDOWN_MS = 1000;
+const MAX_SEEK_COMPENSATION_SEC = 3;
+
+interface PlaybackSyncRecord {
+  /** 進行中の seek を最初に観測した時刻。 */
+  seekStartedMs: number | null;
+  /** 直近の seek の所要時間。 */
+  seekLatencySec: number;
+  nextCatchUpMs: number;
+  leadGated: boolean;
+  lastTargetSec: number | null;
+  lastCallMs: number;
+}
+const playbackSyncRecords = new WeakMap<HTMLVideoElement, PlaybackSyncRecord>();
+
+function startPlaying(video: HTMLVideoElement): void {
+  if (!video.paused) return;
+  // pause/src 差し替えで reject されるのは正常系（次の sync で再試行する）。
+  void Promise.resolve(video.play()).catch(() => {});
+}
+
+/**
+ * 再生中の 1 動画の同期。要素ごとに独立して判断する（他の動画の遅れに巻き込まない）。
+ *
+ * 要点は「進行中の seek を同じ目的でやり直さない」こと。タイムラインは seek 中も進むので、
+ * 差だけ見て seek し直すと、seek が PLAYBACK_RESYNC_THRESHOLD_SEC より長い動画（長 GOP / 4K）は
+ * 永久に完了せず映像が固まる。
+ */
+function syncVideoElementPlayback(
+  video: HTMLVideoElement,
+  rawTargetSec: number,
+  fps: number,
+  options: VideoElementSyncOptions,
+): void {
+  const now = performance.now();
+  const frameSec = 1 / Math.max(1, fps);
+  const targetSec = clampToMediaEnd(rawTargetSec, video.duration, fps);
+  let rec = playbackSyncRecords.get(video);
+  if (!rec) {
+    rec = {
+      seekStartedMs: null, seekLatencySec: 0, nextCatchUpMs: 0,
+      leadGated: false, lastTargetSec: null, lastCallMs: now,
+    };
+    playbackSyncRecords.set(video, rec);
+  }
+  // ループ復帰・playhead 移動。壁時計ぶんの前進（描画落ち）は不連続ではない。
+  const jumped = rec.lastTargetSec !== null && (
+    targetSec < rec.lastTargetSec - frameSec ||
+    targetSec > rec.lastTargetSec + (now - rec.lastCallMs) / 1000 + PLAYBACK_RESYNC_THRESHOLD_SEC
+  );
+  rec.lastTargetSec = targetSec;
+  rec.lastCallMs = now;
+
+  // §11.4 video 内蔵音声: 再生中のみアンミュート（§11.7 forceMuted 中は autoplay ポリシー回避のため保留）。
+  video.muted = options.forceMuted === true;
+
+  const seekTo = (sec: number): void => {
+    video.currentTime = sec;
+    rec.seekStartedMs = now;
+    rec.leadGated = false;
+  };
+
+  if (video.seeking) {
+    rec.seekStartedMs ??= now;
+    // seeking 中の currentTime は行き先。大きく外れた行き先（別クリップ・ループ前）だけやり直す。
+    const wrongDestination = Math.abs(video.currentTime - targetSec) > PLAYBACK_RESYNC_THRESHOLD_SEC;
+    if (wrongDestination && (jumped || options.forceSeek)) seekTo(targetSec);
+    startPlaying(video);
+    return;
+  }
+  if (rec.seekStartedMs !== null) {
+    rec.seekLatencySec = (now - rec.seekStartedMs) / 1000;
+    rec.nextCatchUpMs = now + Math.max(CATCH_UP_COOLDOWN_MS, rec.seekLatencySec * 3000);
+    rec.seekStartedMs = null;
+  }
+
+  // ソース終端: 最終フレームで静止（play() し直すと先頭へ戻る）。
+  if (rawTargetSec > targetSec && video.currentTime >= targetSec) return;
+
+  // rVFC の値は seek 直後や長い非表示の後に古いままのことがある。離れすぎていたら信用しない。
+  const presented = options.presentedSec;
+  const clockSec = presented !== undefined &&
+    Math.abs(presented - video.currentTime) <= PLAYBACK_RESYNC_THRESHOLD_SEC
+    ? presented
+    : video.currentTime;
+  const lagSec = targetSec - clockSec;
+
+  if (options.forceSeek && Math.abs(video.currentTime - targetSec) > videoSeekThresholdSec(fps)) {
+    seekTo(targetSec);
+    startPlaying(video);
+    return;
+  }
+  if (Math.abs(lagSec) > PLAYBACK_RESYNC_THRESHOLD_SEC && (jumped || now >= rec.nextCatchUpMs)) {
+    const compensation = options.compensateSeek && !jumped
+      ? Math.min(MAX_SEEK_COMPENSATION_SEC, rec.seekLatencySec)
+      : 0;
+    seekTo(clampToMediaEnd(targetSec + compensation, video.duration, fps));
+    startPlaying(video);
+    return;
+  }
+
+  // 映像先行: seek せず、この動画だけ止めてタイムラインを待つ。
+  if (rec.leadGated ? -lagSec > 0.5 * frameSec : -lagSec > LEAD_GATE_FRAMES * frameSec) {
+    rec.leadGated = true;
+    if (!video.paused) video.pause();
+    return;
+  }
+  rec.leadGated = false;
+
+  setVideoPlaybackRate(video, computePlaybackRateForSync(lagSec, fps, video.muted));
+  if (video.paused && Math.abs(lagSec) > 1.5 * frameSec) seekTo(targetSec);
+  startPlaying(video);
 }
 
 export function syncVideoElementTime(
@@ -274,53 +449,15 @@ export function syncVideoElementTime(
   const seekThreshold = videoSeekThresholdSec(fps);
 
   if (options.playbackMode) {
-    setVideoPlaybackRate(video, options.playbackRateForSync ?? 1);
-    // §11.4 video 内蔵音声: 再生中のみアンミュートしてネイティブ A/V 同期に委ねる。
-    // §11.7 forceMuted 中は autoplay ポリシー回避のため unmute を保留する。
     try {
-      video.muted = options.forceMuted ? true : false;
+      syncVideoElementPlayback(video, targetSec, fps, options);
     } catch {
-      /* muted best-effort */
-    }
-    // 映像先行ゲート: pause のみ（seek しない＝旧 HW スタッタ対策 A を維持）。
-    if (options.pauseForSync) {
-      setVideoPlaybackRate(video, 1);
-      if (!video.paused) {
-        try {
-          video.pause();
-        } catch {
-          /* pause best-effort */
-        }
-      }
-      return;
-    }
-    if (video.paused) {
-      try {
-        if (Math.abs(video.currentTime - targetSec) > seekThreshold) {
-          video.currentTime = targetSec;
-        }
-        void video.play();
-      } catch {
-        /* play/seek best-effort */
-      }
-      return;
-    }
-    // 再生中は drift 矯正 seek をしない。本当の不連続（ループ復帰・大ジャンプ）でのみ
-    // 再同期し、通常の decode lag drift はネイティブ play() の追従に任せる（旧 HW の
-    // 自己増殖 seek ループ＝映像ガクつきを断つ）。
-    // forceSeek（カット境界でプールから再取得した直後）は緩い閾値だと trim-in のズレを
-    // 見逃すため、半フレーム精度で判定する。
-    const resyncThreshold = options.forceSeek ? seekThreshold : PLAYBACK_RESYNC_THRESHOLD_SEC;
-    if (Math.abs(video.currentTime - targetSec) > resyncThreshold) {
-      try {
-        video.currentTime = targetSec;
-      } catch {
-        /* seek best-effort */
-      }
+      /* play/seek best-effort */
     }
     return;
   }
 
+  playbackSyncRecords.delete(video);
   setVideoPlaybackRate(video, 1);
   // §11.4 video 内蔵音声: スクラブ・停止・warm-up は決定論のため常にミュート。
   try {
@@ -336,7 +473,7 @@ export function syncVideoElementTime(
     }
   }
   // scrub も export と同じフレーム中央へ seek（preview↔export で同一フレーム表示・INV-2）。
-  const scrubTo = videoSeekTargetSec(targetSec, fps);
+  const scrubTo = videoSeekTargetSec(clampToMediaEnd(targetSec, video.duration, fps), fps);
   if (Math.abs(video.currentTime - scrubTo) <= seekThreshold) {
     return;
   }

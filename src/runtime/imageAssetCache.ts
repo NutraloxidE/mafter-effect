@@ -3,7 +3,7 @@ import { normalizePath, type FileSystem } from "../fs/FileSystem";
 import { videoMimeFromPath } from "./videoAssetProbe";
 import type { FootageQuality } from "./footageQuality";
 import { isProxyTier } from "./footageQuality";
-import { decodeVideoBlobUrl } from "./videoBlobDecode";
+import { decodeVideoBlob } from "./videoBlobDecode";
 
 export interface ImageSize {
   width: number;
@@ -13,6 +13,8 @@ export interface ImageSize {
 interface ImageEntry {
   url: string;
   size: ImageSize;
+  /** 動画の blob: URL の中身。ディスク上の File は、元が消えると読めなくなるので確かめ直す。 */
+  blob?: Blob;
 }
 
 export interface ImageLoadOptions {
@@ -28,6 +30,8 @@ export interface ImageLoadOptions {
    * 最終内容・project.json 直列化とは無関係（INV 非影響）。
    */
   priorityAssetIds?: ReadonlySet<string>;
+  /** 動画が 1 本読めるたびに呼ぶ。大きい動画の後ろに並んだ素材を待たずに表示できる。 */
+  onVideoReady?: () => void;
 }
 
 /** IndexedDbFs 固有の一括読み込み（他 FS には存在しない、duck-typed optional method）。 */
@@ -37,6 +41,21 @@ interface FsWithReadBatch {
 
 function hasReadBatch(fs: FileSystem): fs is FileSystem & FsWithReadBatch {
   return typeof (fs as Partial<FsWithReadBatch>).readBatch === "function";
+}
+
+/** IndexedDbFs 固有: 大きい素材をディスク上の File で渡す（§11.1）。 */
+interface FsWithReadMedia {
+  readMedia(path: string): Promise<File | Uint8Array | null>;
+}
+
+function hasReadMedia(fs: FileSystem): fs is FileSystem & FsWithReadMedia {
+  return typeof (fs as Partial<FsWithReadMedia>).readMedia === "function";
+}
+
+async function readMedia(fs: FileSystem, path: string): Promise<File | Uint8Array> {
+  const media = hasReadMedia(fs) ? await fs.readMedia(path) : await fs.read(path);
+  if (!media) throw new Error("ファイルが見つかりません");
+  return media;
 }
 
 /** §Phase3: メインスレッドに Layout/Paint の隙間を与える（起動フリーズ防止）。 */
@@ -139,6 +158,8 @@ export class ImageAssetCache {
   private readonly byId = new Map<string, ImageEntry>();
   private readonly byPath = new Map<string, ImageEntry>();
   private readonly blobUrls = new Set<string>();
+  /** 読み込み中の cacheKey。並行ロードが別の blob URL を作ると、再生中の <video> の src が差し替わる。 */
+  private readonly loading = new Map<string, Promise<void>>();
   /** §16.2 split alpha 用 companion マスク video URL（assetId → url）。 */
   private readonly alphaUrlById = new Map<string, string>();
   /** §2.2 packed alpha レイアウト（assetId → layout・原本）。 */
@@ -151,6 +172,19 @@ export class ImageAssetCache {
    * （getUrlForQuality と対で getPackedAlphaLayoutForQuality を使うこと）。
    */
   private readonly packedProxyLayoutById = new Map<string, Map<string, { contentHeight: number; gutterPx: number }>>();
+
+  /** 読み込めなかった動画（assetId → 理由）。黙って飛ばすと、絵が出ないまま再生が進む。 */
+  private readonly videoFailures = new Map<string, string>();
+  private readonly unreadable = new Set<string>();
+
+  getVideoFailures(): ReadonlyMap<string, string> {
+    return this.videoFailures;
+  }
+
+  /** ファイルはあるのに、容量不足で中身を保持できなかった動画。 */
+  getUnreadableVideos(): string[] {
+    return [...this.unreadable];
+  }
 
   getUrl(assetId: string): string | null {
     return this.byId.get(assetId)?.url ?? null;
@@ -246,7 +280,7 @@ export class ImageAssetCache {
 
     for (let i = 0; i < ordered.length; i += LOAD_BATCH_SIZE) {
       const batch = ordered.slice(i, i + LOAD_BATCH_SIZE);
-      await this.loadAssetBatch(batch, fs, proxyMaxDim, cacheKey);
+      await this.loadAssetBatch(batch, fs, proxyMaxDim, cacheKey, options?.onVideoReady);
       // 最終バッチの後は無駄な yield をしない。
       if (i + LOAD_BATCH_SIZE < ordered.length) await yieldToFrame();
     }
@@ -258,11 +292,37 @@ export class ImageAssetCache {
     fs: FileSystem,
     proxyMaxDim: number | undefined,
     cacheKey: (path: string, kind: string) => string,
+    onVideoReady?: () => void,
+  ): Promise<void> {
+    const keys = batch.map((asset) => cacheKey(asset.path, asset.kind));
+    for (let busy = keys.find((k) => this.loading.has(k)); busy; busy = keys.find((k) => this.loading.has(k))) {
+      await this.loading.get(busy);
+    }
+    const task = this.loadAssetBatchExclusive(batch, fs, proxyMaxDim, cacheKey, onVideoReady);
+    const settled = task.then(() => {}, () => {});
+    for (const key of keys) this.loading.set(key, settled);
+    try {
+      await task;
+    } finally {
+      for (const key of keys) if (this.loading.get(key) === settled) this.loading.delete(key);
+    }
+  }
+
+  private async loadAssetBatchExclusive(
+    batch: Project["assets"],
+    fs: FileSystem,
+    proxyMaxDim: number | undefined,
+    cacheKey: (path: string, kind: string) => string,
+    onVideoReady?: () => void,
   ): Promise<void> {
     const toRead: { asset: Project["assets"][number]; ck: string }[] = [];
     for (const asset of batch) {
-      if (asset.kind === "video") this.registerPackedLayoutIfPresent(asset.id, asset.meta);
       const ck = cacheKey(asset.path, asset.kind);
+      const known = this.byPath.get(ck);
+      if (known?.blob && !(await isReadable(known.blob))) this.evictAsset(asset.id);
+      if (asset.kind === "video") this.registerPackedLayoutIfPresent(asset.id, asset.meta);
+      // 編集のたびに呼ばれるので、容量不足の動画は手動の再試行（evictAsset）まで読み直さない。
+      if (this.unreadable.has(asset.id)) continue;
       if (this.byPath.has(ck)) {
         const entry = this.byPath.get(ck)!;
         this.byId.set(asset.id, entry);
@@ -275,13 +335,15 @@ export class ImageAssetCache {
     }
     if (toRead.length === 0) return;
 
+    // 動画は 1 本ずつ readMedia で読む（数百 MB を同時にメモリへ載せない）。
+    const batched = toRead.filter((t) => t.asset.kind !== "video");
     let bufByPath: Map<string, Uint8Array>;
     if (hasReadBatch(fs)) {
-      bufByPath = await fs.readBatch(toRead.map((t) => t.asset.path));
+      bufByPath = await fs.readBatch(batched.map((t) => t.asset.path));
     } else {
       bufByPath = new Map();
       await Promise.all(
-        toRead.map(async ({ asset }) => {
+        batched.map(async ({ asset }) => {
           try {
             bufByPath.set(normalizePath(asset.path), await fs.read(asset.path));
           } catch {
@@ -293,26 +355,30 @@ export class ImageAssetCache {
 
     for (const { asset, ck } of toRead) {
       const buf = bufByPath.get(normalizePath(asset.path));
-      if (!buf) continue; // skip unreadable asset（既存挙動と同一）
+      if (!buf && asset.kind !== "video") continue; // skip unreadable asset（既存挙動と同一）
       try {
         const mime =
           (typeof asset.meta?.mime === "string" ? asset.meta.mime : null) ??
           (asset.kind === "video" ? videoMimeFromPath(asset.path) : mimeFromPath(asset.path));
         const entry = asset.kind === "video"
-          ? await decodeVideoEntry(buf, mime, asset.meta)
-          : await decodeImageEntry(buf, mime, asset.meta, proxyMaxDim);
+          ? await decodeVideoEntry(await readMedia(fs, asset.path), mime, asset.meta)
+          : await decodeImageEntry(buf!, mime, asset.meta, proxyMaxDim);
+        this.videoFailures.delete(asset.id);
         this.byPath.set(ck, entry);
         this.byId.set(asset.id, entry);
         if (entry.url.startsWith("blob:")) this.blobUrls.add(entry.url);
         if (asset.kind === "video" && isSplitAlphaVideoMeta(asset.meta)) {
           await this.loadSplitAlphaFromFs(asset.id, asset.meta!.alphaPath as string, fs, asset.meta);
         }
-      } catch {
-        /* skip unreadable asset */
+      } catch (e) {
+        if (asset.kind !== "video") continue;
+        this.videoFailures.set(asset.id, e instanceof Error ? e.message : String(e));
+        if (e instanceof MediaCapacityError) this.unreadable.add(asset.id);
       }
       // §11.4b video プロキシ（meta.proxies）も FS から読み込み proxyById に登録。
       if (asset.kind === "video") {
         await this.loadProxiesFromFs(asset.id, asset.meta, fs);
+        onVideoReady?.();
       }
     }
   }
@@ -333,7 +399,7 @@ export class ImageAssetCache {
       let entry = this.byPath.get(ck);
       if (!entry) {
         try {
-          const buf = await fs.read(path);
+          const buf = await readMedia(fs, path);
           const mime = typeof p.mime === "string" ? p.mime : videoMimeFromPath(path);
           entry = await decodeVideoEntry(buf, mime, meta);
           this.byPath.set(ck, entry);
@@ -389,7 +455,7 @@ export class ImageAssetCache {
     let url = this.byPath.get(ck)?.url;
     if (!url) {
       try {
-        const buf = await fs.read(alphaPath);
+        const buf = await readMedia(fs, alphaPath);
         const mime = videoMimeFromPath(alphaPath);
         const entry = await decodeVideoEntry(buf, mime, meta);
         this.byPath.set(ck, entry);
@@ -404,6 +470,8 @@ export class ImageAssetCache {
 
   /** video blob URL を解放しキャッシュから除去する（Footage 削除時）。 */
   evictAsset(assetId: string): void {
+    this.videoFailures.delete(assetId);
+    this.unreadable.delete(assetId);
     const entry = this.byId.get(assetId);
     if (entry?.url.startsWith("blob:")) {
       URL.revokeObjectURL(entry.url);
@@ -632,15 +700,30 @@ async function decodeImageSize(bytes: Uint8Array, mime: string): Promise<ImageSi
   }
 }
 
+class MediaCapacityError extends Error {}
+
+/** ブラウザが中身を保持できているか。容量不足の Blob は、作れたように見えて読むと失敗する。 */
+async function isReadable(blob: Blob): Promise<boolean> {
+  try {
+    await blob.slice(0, 1).arrayBuffer();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function decodeVideoEntry(
-  buf: Uint8Array,
+  media: Blob | Uint8Array,
   mime: string,
   meta: Record<string, unknown> | undefined,
 ): Promise<ImageEntry> {
   // Phase 2b（preview-rendering-pipeline-optimization-plan）: Blob 構築（slice 相当のコピー）を
   // Web Worker にオフロードし、URL.createObjectURL のみメインスレッドで行う
   // （videoBlobDecode.ts のコメント参照: Worker 発行の blob: URL は <video> から参照不可）。
-  const url = await decodeVideoBlobUrl(buf, mime);
+  // File は種類を付け直しても（slice）ディスク上のファイルを指したまま。
+  const blob = media instanceof Uint8Array ? await decodeVideoBlob(media, mime) : media.slice(0, media.size, mime);
+  if (!(await isReadable(blob))) throw new MediaCapacityError("ブラウザの空き容量が足りません");
+  const url = URL.createObjectURL(blob);
   const size = ImageAssetCache.sizeFromMeta(meta) ?? { width: 100, height: 100 };
-  return { url, size };
+  return { url, size, blob };
 }

@@ -399,13 +399,14 @@ interface Geom3DTextProps {
   垂直方向は 2D の CSS line-box と GL の ink-bbox の測定手法差ぶんの許容あり）。
   カメラ有りでも `z=0` の面は CSS の 3D 層と同じ位置・大きさに投影される（視点からの距離 `d` で割る `screen = center + (Q-center)·P/d`）。
   既定カメラ（`addCamera` 直後）は等倍なので、追加しただけで大きさが変わってはならない（2026-12-24 修正: 除数が `d+P` で半分に縮んでいた）。
-  **描画方式**: per-object canvas（3D レイヤーごとに 1 canvas）。canvas は **comp 全域**を `devicePixelRatio` 解像度で覆い、
-  親 div（`entry.div`）の CSS `matrix3d` 傾けは打ち消す（投影は GL の `mvp` が一手に担う。§ AABB 最適化は次フェーズ）。
+  **描画方式**: 3D レイヤーごとに 1 枚の 2D canvas（comp 全域・`devicePixelRatio` 解像度）を持ち、共有の WebGL context で
+  文字の写る範囲だけを描いて転写する（§5.5f-2）。編集画面のプレビューだけは連続するレイヤーを 1 枚にまとめる。
+  親 div（`entry.div`）の CSS `matrix3d` 傾けは打ち消す（投影は GL の `mvp` が一手に担う）。
   レイヤー間の合成は既存 z-order（DOM）、オブジェクト内の自己遮蔽は GL depth buffer が担う。
   ネスト comp（`renderNestedComp`）内の 3D-extrude text も**同じ実 MVP 投影で描く**（2026-07-16 実装・§23.3e）。
   渡すカメラ・comp 寸法は **子 comp のもの**（precomp 内の 3D は子の座標系で閉じ、外側の変換はコンテナの
   CSS transform が担う＝ collapse OFF と整合）。
-- **§5.5f-1 WebGL canvas 共有（`geomShareCanvas`・確定 2026-07-16）**: 既定は per-layer 1 canvas（= 1 GL context）で、レイヤー間の前後は DOM の z-order が決める。そのため **3D レイヤー同士は相互貫入できず**、3D text を積むほど context が増える（Chrome の上限 ~16・§webgl-context-limit）。`geomShareCanvas=true` のレイヤーは、自分より**上（zOrder 大）で最も近い WebGL レイヤー**の canvas へ自分のメッシュを描き込む。
+- **§5.5f-1 WebGL canvas 共有（`geomShareCanvas`・確定 2026-07-16）**: 既定では 3D レイヤー同士の前後は z-order だけが決め、**相互貫入できない**。`geomShareCanvas=true` のレイヤーは、自分より**上（zOrder 大）で最も近い WebGL レイヤー**の canvas へ自分のメッシュを描き込む。
 
   - **host 解決規則（純関数 `resolveGeom3DCanvasHosts`）**: zOrder 昇順に並べ、対象レイヤーから**上へ**走査する。`isNull` の Null レイヤーと**音声のみのレイヤー**（全 component が `audio`）は**描画に寄与しないため透過**してスキップする。最初に当たった描画レイヤーが
     - WebGL レイヤー（`geomEnabled=true`）なら → **その層の host**（推移的に解決）が自分の host。
@@ -413,14 +414,21 @@ interface Geom3DTextProps {
     - 何も無い（自分が comp の最上位）→ 自分が host。
 
     非 WebGL 描画レイヤーでチェーンを切るのは AE の「連続する 3D レイヤーが 1 つのレンダリンググループになる」規約に合わせるため — 間に 2D レイヤーを挟んだまま共有すると、その 2D レイヤーの重なり順が壊れる。`geomShareCanvas=false` のレイヤーは常に自分が host（＝グループの終端）。走査は zOrder 昇順で厳密に上向きのため循環しない。
-  - **描画**: グループのメッシュは 1 canvas に **zOrder 昇順・depth buffer 共有**で描かれる（グループ内で最初に描画される＝最下位のメンバーだけが `clear` する）。結果 **3D レイヤー同士が正しく相互貫入し**、GL context はグループあたり 1 個に減る。canvas は host レイヤーの `el` が宿し、メンバーの `el` は空になる（ピクセルは host の div の z-index に出る — チェーンが連続描画レイヤーに限られるため合成順は保たれる）。
+  - **描画**: グループのメッシュは 1 canvas に **zOrder 昇順・depth buffer 共有**で描かれる（グループ内で最初に描画される＝最下位のメンバーだけが `clear` する）。結果 **3D レイヤー同士が正しく相互貫入する**。canvas は host レイヤーの `el` が宿し、メンバーの `el` は空になる（ピクセルは host の div の z-index に出る — チェーンが連続描画レイヤーに限られるため合成順は保たれる）。
   - **既知の帰結**: メンバー個別の `opacity` / `blendMode` / effects は host の div にまとめて掛かるため、メンバー個別には効かなくなる。
   - **UI 配置（確定）**: 本設定は text 固有ではなく「**そのレイヤーが WebGL 描画か**」に紐づくため、Inspector の Content(text) ではなく **3D フォールド**に置き、WebGL レイヤーのときだけ表示する（将来 shape 等の押し出しが増えても `geom3dWebglComponentIndex` を広げるだけで出る）。解決された host レイヤー名を併せて表示し、自分が最上位のときは「自分（最上位）」と表示する。
   - **「レイヤーが WebGL か」の判定は `geom3dWebglComponentIndex` が唯一の正**（現状 = `geomEnabled=true` の `text`）。押し出し可能な型を増やすときはここだけを広げる — Inspector / DomRenderer 双方が同じ関数（`toGeom3DLayerInfo`）経由で読むため、判定を分岐先へコピーしてはならない（表示している host と実際の描き先がズレる）。
   - **ネスト comp（`renderNestedComp`）でも同じ規則で共有する**（2026-07-16 実装）。host 解決は同じ純関数（`resolveGeom3DCanvasHosts`）を子 comp の `ResolvedScene` に対して回す。**group canvas はネストコンテナ単位に持つ** — レイヤー id は precomp 内で共通のため、同じ precomp を 2 箇所に置くとコンテナ間で canvas を取り違える。グループは **precomp 単位**で閉じる（親 comp が 3D text を持つ precomp を 2 つ載せれば canvas は 2 枚が正しい）。
-    共有しないと per-layer 1 context のままとなり、**3D text を十数枚積んだ comp を親から呼んだ瞬間に Chrome の同時 context 上限（~16）を超えて古い context から黙って破棄され、ちらつく**（実測: 単独 1 枚 → ネスト 17 枚 + `Too many active WebGL contexts`）。回帰は `verify-nested-geom3d-share.mjs` が押さえる。
+    回帰は `verify-nested-geom3d-share.mjs` が押さえる。
 
-- **描画経路（案 B・確定）**: per-layer の**素の WebGL canvas**（three.js 不使用）。`entry.contentRoot`（= `el`）内の 1 DOM 要素として座り、blend/filter/matte/export のレイヤー列挙には一切関与しない（[webgl-video-layer-plan.md](../doc/cloudplan/webgl-video-layer-plan.md) §1 の確立原則を踏襲）。実装: `src/runtime/geom3d/`（`geom3dTypes.ts`/`geom3dParams.ts`/`outlineProvider.ts`/`normalizeRings.ts`/`extrudeMesh.ts`（earcut 使用）/`geom3dGl.ts`/`geom3dMeshCache.ts`/`geom3dDomApply.ts`）、配線は `DomRenderer.ts` の `case "text"` 内のみ（型別オプトイン）。
+- **§5.5f-2 GPU 資源の共有とプレビューのまとめ描き（確定 2026-12-25）**: 素材は最初に 1 回だけ GPU へ送り、毎フレームは行列などの uniform だけを送る。スキーマ・INV は不変。
+  - **WebGL context はページ全体で 1 個**（`geom3dGl.ts`）。per-layer に持つと Chrome の上限（~16）を超えた分が黙って破棄され、平面の文字に落ちる。mesh の VBO もこの 1 個に常駐する。レイヤー側の canvas は 2D canvas で、描いた矩形を受け取るだけ。
+  - **描くのは写る範囲だけ**（mesh の AABB を投影した矩形）。転写のたびに作業 canvas 全体の MSAA 解決が走るため、1 枚でも全面で描くと同じフレームの全 canvas が重くなる。
+  - **押し出し済み geometry は常に使い回す**（`prepareGeom3DText`）。位置・回転・カメラ・色・照明の変化では作り直さない。`globalThis.__mafterPreparedGeomCache = false` で無効化できる（計測用）。
+  - **編集画面のプレビューだけ**（`setGeom3DPreviewMode`）、重なり順で連続する 3D レイヤーを 1 枚の canvas にまとめる（純関数 `planGeom3DRuns`）。§5.5f-1 と違い depth は共有せず、グループの境目で depth を捨てるので前後関係は変わらない。effect・blend・matte・半透明色を持つレイヤー、複数 component のレイヤー、`depth=0` の半透明レイヤーはまとめない。まとめたレイヤーの `opacity` は GL 側で掛ける。canvas は写る範囲の大きさにし、縮小表示では表示倍率に合わせて画素数を減らす（1/8 刻みで切り上げ。ネスト内は等倍のまま）。書き出しと bundle player は 1 レイヤーずつ取り出すのでまとめない。
+  - 許容差: まとめ描きは文字同士が重なる縁の数十画素、範囲を絞った描画は縁の数画素だけ従来と異なる。
+
+- **描画経路（案 B・確定）**: **素の WebGL**（three.js 不使用）。`entry.contentRoot`（= `el`）内の 1 DOM 要素として座り、blend/filter/matte/export のレイヤー列挙には一切関与しない（[webgl-video-layer-plan.md](../doc/cloudplan/webgl-video-layer-plan.md) §1 の確立原則を踏襲）。実装: `src/runtime/geom3d/`（`geom3dTypes.ts`/`geom3dParams.ts`/`outlineProvider.ts`/`normalizeRings.ts`/`extrudeMesh.ts`（earcut 使用）/`geom3dGl.ts`/`geom3dMeshCache.ts`/`geom3dDomApply.ts`）、配線は `DomRenderer.ts` の `case "text"` 内のみ（型別オプトイン）。
 - **輪郭の nonzero 正規化（確定・2026-07-15 修正）**: フォントのアウトラインは **nonzero winding rule** 前提で作られ、**輪郭どうしが重なってよい**（画 = stroke ごとの独立輪郭）。押し出しパイプラインの下流（`groupRingsByNesting` の入れ子深度判定・earcut・bevel の inset・側面 band）はいずれも「交差しない外周 + 真の穴」しか扱えないため、`OutlineProvider` は**リングをグリフ単位で nonzero rule により再構築してから**下流へ渡す（`normalizeRings.ts` の `normalizeRingsNonzero`）。正規化後のリングが互いに交差しないことは `OutlineGlyph` の不変条件であり、生アウトラインを下流へ直接渡してはならない。
   - 生アウトラインが下流の前提を満たさない実例: Noto Sans JP の `日` は〈枠をシーム付き 1 輪郭で描いたもの〉+〈横棒 2 本〉の重なりで**穴を 1 つも持たない**。巻き方向を捨てる入れ子深度判定はこの横棒を穴と誤判定する。Roboto の `A`/`B`/`8` でも起き、**フォント依存であって言語依存ではない**（Anton/Tinos/Noto Sans/Cousine のように重なりを持たないフォントは影響を受けない）。
   - 正規化は塗り領域を保存する（nonzero で塗った面積が等価）ため、見た目の意図は変わらない。tesselator が失敗した場合は生リングへフォールバックし描画を止めない。
@@ -438,7 +446,7 @@ interface Geom3DTextProps {
   - `angular` は 1 セグメントで厳密なため `geomBevelSegments` を無視する（`round`/`concave` のみ有効）。
   - **既知バグの記録（2026-07-15 修正済み）**: 旧実装は円弧の中心を `(0,-R)`＝**輪郭の角そのもの**に置き `(0,0)→(-R,-R)` を描いていた。中心が材料の外＝凹であるうえ front cap が `z=-R` へ後退し、`z=0` に鋭いフランジが残って断面が鼓（つづみ）型になる＝「ベベルでなくへこみ」に見える。「front cap z=0 固定」違反でもあった。回帰は `test/geom3d/extrude.test.ts` の cap 平面テストと凸性テスト（最前面のベベル頂点法線が `+z` 側を向く）で固定。
 - **メッシュ生成の設計簡略化（既知）**: `depth`/`bevelSize` は uniform ではなく**メッシュ生成時に実座標として焼き込む**（front cap z=0 固定・back cap z=-depth。ベベルの XY オフセット px と Z 比率を正しく釣り合わせるため）。そのため depth/bevel の変更はメッシュキャッシュ（`geom3dMeshCache.ts`、決定論キー）のミス＝再生成を伴う。twist/bend/taper 用に想定していた「アニメ中 uniform のみで再生成ゼロ」は本パスでは未達成（次フェーズの性能最適化課題）。
-- **export（INV-2）**: GL canvas は `preserveDrawingBuffer: true`。mp4/webm/PNG 連番・bundle は既存の canvas インライン化 export 経路に乗る想定（本リビジョンで詳細な export parity verify は未実施・次フェーズで実施）。`exportStrategy` の既定は他の text と同じ `live`（§5.5、GL 描画はブラウザでライブ実行可能なため bake 不要）。
+- **export（INV-2）**: レイヤーの canvas は 2D canvas なので描画後いつでも読める。mp4/webm/PNG 連番・bundle は既存の canvas インライン化 export 経路に乗る想定（本リビジョンで詳細な export parity verify は未実施・次フェーズで実施）。`exportStrategy` の既定は他の text と同じ `live`（§5.5、GL 描画はブラウザでライブ実行可能なため bake 不要）。
 - **依存追加**: `earcut`（MIT・~2KB、cap の三角形分割）、`libtess`（SGI Free Software License B・~17KB min、輪郭の nonzero 正規化）。`libtess` を選ぶ理由は **nonzero rule での輪郭出力**（`GLU_TESS_BOUNDARY_ONLY`）が必要なため — bevel の inset と側面 band がリングを要求するので三角形しか返さない tesselator では代替できず、既存依存の `polygon-clipping` は even-odd 系 boolean 演算のみで nonzero rule を表現できない。
 - **INV 影響**: なし（既存 INV-1〜6 の枠内。§5 追加は additive-optional・INV-4 準拠）。
 
@@ -678,15 +686,14 @@ L = T(position) · R(rotation) · S(scale) · T(-anchor)
 - **中立性**: camera 無し・回転無し・`depth=0` は既存 2D 描画とスクリーン位置/サイズが一致する（実機 verify 済み）。
 - **ネスト comp**: 2026-07-16 に配線済み（§23.3e）。`renderNestedComp` はローカルの `cameraPre` と子 comp 寸法を
   `geom3dCamera` として渡す（`this.cameraPre` は**親 comp のもの**なので使ってはならない）。
-- **既知のリスク — GL context 数の上限（2026-07-16 記録・未対応）**: **Chrome の同時 WebGL context は
+- **GL context 数の上限（2026-07-16 記録・geom3d は 2026-12-25 に解消）**: **Chrome の同時 WebGL context は
   1 ドキュメント ~16 が上限**で、超えると `Too many active WebGL contexts. Oldest context will be lost.` を出し
   **古い context から黙って破棄される**（例外は飛ばず、先に描いたレイヤーの絵が消える）。
   **この上限はページ全体で共有**され、Mafter Effect では次が消費する:
-  - `geom3d`（3D-extrude text）= **per-layer 1 context。予算・上限なし（無制限）**
+  - `geom3d`（3D-extrude text）= **枚数によらず全体で 1 context**（§5.5f-2）
   - split/packed alpha 合成 = `MAX_GL_ALPHA_CONTEXTS = 8` の**予算＋キルスイッチあり**（`videoAlphaGl.ts`）
 
-  → **3D テキストを多数積む／alpha 動画と併用すると上限に届きうる**。geom3d に予算が無いのが弱点。
-  必要になったら `shouldCreateGlAlphaCompositor()` と同型の予算ロジック＋2D フォールバックを geom3d にも入れる。
+  geom3d の context が他の利用者に追い出された場合は、次の描画で作り直す。
   **検出は GC 依存で不安定**（短いスクラブでは上限に届かず素通りする）ため、**警告メッセージの有無を
   回帰ゲートの合否条件にしてはならない**（§23.3e）。明示解放は `releaseAlphaGlCompositorsUnder(root)`。
 - **既知のギャップ（次フェーズ）**: per-object 方式のため 3D レイヤー同士の**真の相互貫通**は非対応
@@ -851,6 +858,12 @@ interface FileSystem {
 - `NodeFs`（アプリ版）: 実 FS。
 - **INV-4**: 両者は同一フォルダ構成を生成。`exportZip()` は FS を走査し同一パスで zip 化（JSZip）。`importZip()` は逆。
 - アセット blob は IDB に格納。**容量制限/eviction は実害になり得る**ため注記。大規模アセットは OPFS への移行を §16 で検討。
+- **大きい動画の再生用キャッシュ（OPFS・非直列化）**: IndexedDB のバイト列を Blob にすると Chrome の Blob 容量の上限に数えられ、数百 MB の動画は空きしだいで `net::ERR_BLOB_OUT_OF_MEMORY` になる。32MB 以上の動画（`assets/` 配下）は、`IndexedDbFs.readMedia()` が OPFS に写しを作り、ディスク上の `File` を `<video>` へ渡す。2 回目以降は正本を読まずに開ける。
+  - **正本は IndexedDB のまま**。写しは FS の `list` / zip に現れず（INV-4 不変）、いつ消えてもよい。`write` / `delete` は正本を変える前に古い写しを捨てる（同じ中身の書き直しでは残す）。作成と破棄は Web Locks で直列化する。
+  - **写しは Worker（`mediaCache.worker.ts`）で作る**: メインスレッドで行うと、開いた直後に再生したとき描画と取り合って写しが終わらず、動画が出ない。書き終えてから名前を変えるので、途中で閉じても書きかけを使わない。Worker が使えない環境だけメインスレッドで行う。
+  - 動画は 1 本読めるたびに表示し、ほかの素材の読み込みを待たない。読み込みが 0.5 秒を超えたらプレビューに「動画を読み込み中…」を出す。
+  - OPFS が使えない、または空きが素材の 2 倍に満たないときは、従来どおり Blob で渡す。Blob は作った直後に読めるかを確かめ、読めなければ読み込み失敗として扱う。
+  - **読み込めない動画は黙って飛ばさない**: プレビュー上部に、レイヤー名と理由、「読み込み直す」を出す。ブラウザが対応しない形式で `<video>` がエラーになった場合も同じ。書き出しは、使っている動画が容量不足で読めなければ、絵を抜いたまま完成させずエラーで止める。
 - **preview 起動最適化（2026-07, preview-rendering-pipeline-optimization-plan）**: `ImageAssetCache` の動画デコード（`decodeVideoEntry`）は非同期で、Blob 構築を Web Worker（`videoBlobDecode.ts` / `videoBlob.worker.ts`）へオフロードする。`URL.createObjectURL` は worker 発行の `blob:` URL が `<video>` から参照できないため必ずメインスレッドで呼ぶ。`url`/`size` の中身・戻り値の意味は不変（INV-2）。`IndexedDbFs` に `readBatch(paths): Promise<Map<string, Uint8Array>>`（単一 readonly トランザクションで一括取得、IndexedDbFs 固有・`FileSystem` インターフェース非拡張）を追加。`ImageAssetCache.loadFromProject` は起動時 comp が参照する asset を先に読む `priorityAssetIds` オプションと、N 件ずつのバッチ + バッチ間 `requestAnimationFrame` yield でロードする（ロード順序のみの変更、`byId`/`byPath` の最終内容・project.json 直列化とは無関係）。`deserializeProject`（serialize.ts）は `Uint8Array | string` を受理し、`Uint8Array` はモジュールスコープの `TextDecoder` で直接デコードする（`readText` の中間 string を経由しない）。`serializeProject` の出力形式は不変。
 
 ### SVG 画像の読み込み（2026-10-21）
@@ -932,17 +945,23 @@ interface ExportConfig {
 
 - `video` は `asset(video)` を参照し、表示フレームのソース時刻 = `(frame - host.inPoint)/fps + trimStart/fps`。
 - **asset メタ**: 動画 import 時に 1 回 probe して `asset.meta`（`width`/`height`/`duration`/`mime`）に記録する（image / audio と同型の任意 meta フィールド。§5 スキーマ非変更）。`duration` はタイムラインのソース尺マッピング（§21.3）とレイヤー追加時の既定 `outPoint` に使う。
-- 描画は `<video>` を対象時刻に **seek** して DomRenderer の対象 div に合成。ブラウザの seek はフレーム精度が不安定なので **`requestVideoFrameCallback` で実フレーム到達を待ち、許容誤差を明記**（browser export は best-effort）。
+- 描画は `<video>` を対象時刻に **seek** して DomRenderer の対象 div に合成。ブラウザの seek はフレーム精度が不安定なので **`requestVideoFrameCallback` で実フレーム到達を待ち、許容誤差を明記**（browser export は best-effort）。目的フレームの提示は `seeked` より先に来ることが多いため、export は seek の**直前**に callback を登録し、提示済みなら追加で待たない。直前フレームの遅れた提示は `mediaTime` で除外する。
 - **canonical な完全一致は headless 経路（§16, M3.5）で担保**。INV-2 は「ソース時刻のマッピング＝決定論」を満たし、実デコードフレームの差はラスタ忠実度の範囲とする。
 - **video 内蔵音声（best-effort・基本再生）**: 音声トラック付き video の内蔵音声を鳴らす。`video` は `gain: AnimatedProp<number>`（0..1, 既定 1, keyframe 可）を持つ（§5.5）。`audio` と同じ `sampleGain(gainProp, frame)` を全経路で共有する（INV-2）。
   - **preview / HTML bundle player**: 再生中（`previewVideoPlayback`）のみ `<video>` をアンミュートし、ネイティブ A/V 同期に委ねる。スクラブ・停止・warm-up・export フレームステップは `muted=true`（決定論・オートプレイ制約の両立）。音量は `resolve()` 済みの `props["gain"]` を `video.volume = clamp(gain,0,1)` に毎フレーム反映する。`resolve()` は video の `gain` に §11.5.2 の自動フェード（declick）エンベロープを乗算済みで返すため、要素ベースの音量制御でもカット端のポップが軽減される（best-effort・サブフレーム精度は要素の `volume` 粒度に依存）。
   - **export**: video レイヤーの内蔵音声も §11.2 の mux 対象。`audio` レイヤーと**同一のタイミング式**（`inPoint`/`outPoint`/`trimStart`）で `decodeAudioData`→`OfflineAudioContext` に追加合成し、`gainProp` を §11.5 のフレーム刻み automation で `GainNode` に打つ。decode 失敗（無音動画・非対応コンテナ）は best-effort でスキップ。
   - **既知の制約**: 複数 video が同時再生するとブラウザが音声を自動ミックス（個別 volume は効くがミキサー側のクリッピングはブラウザ依存）。`audio` レイヤーと内蔵音声付き video の併用時、映像クロックは `PreviewAudioClock`/`BundleAudioClock`、video 音声はネイティブ再生で、大きなドリフト時のみ既存 resync が働く（best-effort）。mixing graph は §16 将来。
 - **warm-up（再生レイテンシ回避・非直列化）**: §11.5 音声プリロードと対になる前倒し。preview / HTML bundle player は、編集中 comp の enabled video レイヤーを **idle 中（`requestIdleCallback`）に `<video>` を現フレームのソース時刻へ seek + decode（loadeddata 相当）まで warm-up** し、`assetId@frame` 粒度で primed 状態を共有キャッシュに記録する（多重 prime は inflight 去重）。再生開始時、全 video が warm-up 済みなら遅延ゼロで開始し、未完了の video がある場合のみ短時間（best-effort 上限）prime を待ってから再生する＝開幕の「他レイヤーは即描画されるが動画だけ遅れて登場」を防ぐ。warm-up は present（`requestVideoFrameCallback`）待ちをせず、再生ループは従来どおり軽量（毎フレーム seek しない）。**warm-up は preview/bundle player 専用で、export 経路（決定論 seek + `requestVideoFrameCallback` の present 待ち）は一切変更しない（INV-2 非干渉）。** warm-up 失敗は best-effort（再生開始時に再試行）で、Footage 削除時に primed 状態を破棄する。
-- **preview 再生の映像×タイムライン双方向同期（非直列化）**: preview 再生は映像とタイムライン（カメラ／他レイヤー）のどちらも先行しすぎないよう双方向ゲートする。Play 押下時に全マウント video を現フレームへ再同期（primed キャッシュ非依存・既に半フレーム以内かつ data ready なら seek しない）してから `play()` を発火し clock を起動する。再生中 `error = mafterTargetSec − currentTime` について: **映像遅れ**（`error` が 1 フレーム超）→ frame 進行を保留（video は play 継続）。**映像先行**（`error` が −1 フレーム未満）→ video を `pause`（タイムラインは進行継続・**seek しない**）。解除は半フレームヒステリシス。遅れゲートが先行ゲートより優先（複数 video でデッドロックしない）。各ゲート連続 1 秒で強制解除。再生中 drift seek（0.5s 閾値）は不変（旧 HW スタッタ対策）。ended / error / duration 超えは判定除外（sync pause 中の `paused` は lead 計測のため適格）。HTML bundle player は Play barrier のみ。**export / scrub は本機構を通らない（INV-2）。** `currentTime` はメディア時計であり present 済み画素そのものではない（best-effort）。
-  - **presented frame 基準の playbackRate サーボ（WP-2）**: 上記の双方向同期ゲートは大誤差時の failsafe とし、通常の preview / HTML bundle playback では `requestVideoFrameCallback` の presented `mediaTime`（取得不能なら `currentTime`）を映像時計として `error = mafterTargetSec - presentedSec` を測る。`|error| <= 0.25 frame` はデッドバンド、外側は `playbackRate` を 0.96〜1.04 の範囲で連続補正して drift を戻す。`holdTimeline` / `pauseVideo` は `|error| > 5 frames` の場合だけ発火する failsafe で、解除ヒステリシスと連続 1 秒の強制解除は従来どおり。rate 補正は `previewVideoPlayback` 中だけ有効で、停止・scrub・export frame-step では必ず `playbackRate = 1` へ戻す（INV-2 非干渉）。
+- **preview 再生の映像×タイムライン同期（非直列化・2026-12 改訂）**: 補正は **`<video>` 要素ごとに独立**して行い、1 本の遅れで他の動画を止めない・速度を変えない。Play 押下時は全マウント video を現フレームへ同期し（既に半フレーム以内かつ data ready なら seek しない）、音声の準備と並行して待ってから、video の `play()` → clock の順に起動する。HTML bundle player も同じ。**export / scrub は本機構を通らない（INV-2）。**
+  - **進行中の seek をやり直さない**: タイムラインは seek 中も進むため、差だけを見て seek し直すと、seek に 0.5 秒以上かかる動画（長 GOP / 4K）は永久に完了せず映像が固まる。やり直すのは playhead が飛んだ（ループ・playhead 移動）か同期を強制した（`forceSeek`）ときで、かつ行き先が 0.5 秒を超えて外れている場合だけ。
+  - **追いつき seek**: 映像時計との差が 0.5 秒を超えたら seek する。間隔は直近の seek 所要時間の 3 倍（最短 1 秒）空ける。タイムラインが待たない再生（音声マスター等）では、行き先を直近の seek 所要時間ぶん（最大 3 秒）先にして、完了時点で合うようにする。
+  - **映像先行**: 5 フレーム超の先行は、その動画だけ `pause` してタイムラインを待つ（半フレームで解除・seek しない）。
+  - **映像遅れでタイムラインを待たせる（`holdTimeline`）**: rAF クロックの再生だけが対象。5 フレーム超の遅れで frame 進行を保留し、半フレームで解除する。1 秒待っても追いつかなければ解除し、一度追いつくまで再び止めない。
+  - **ソース終端**: target がソース尺を超えたら最終フレームで静止する（scrub / export も同じ画）。
+  - ended / error / duration 超えは hold 判定から除外する。
+  - **presented frame 基準の playbackRate サーボ（WP-2）**: `requestVideoFrameCallback` の presented `mediaTime`（取得不能、または `currentTime` と 0.5 秒を超えて離れた古い値なら `currentTime`）を映像時計として `error = mafterTargetSec - presentedSec` を動画ごとに測る。`|error| <= 0.25 frame` はデッドバンド、外側は `playbackRate` を連続補正する。上限は音が出ている動画が ±4%、ミュート中は ±50%。補正は `previewVideoPlayback` 中だけ有効で、停止・scrub・export frame-step では必ず `playbackRate = 1` へ戻す（INV-2 非干渉）。
   - **カット境界の `<video>` 要素再利用（デコードギャップ回避）**: 同一動画を分割して連結したタイムライン（隣接レイヤーが同一 `asset` を参照）では、カット境界でレイヤー（object id）が入れ替わる。DomRenderer の reconcile が離脱レイヤーの `<video>` を破棄し入場レイヤーに新規 `<video>` を生成すると、新要素のロード＋デコードが境界フレームに間に合わず**数フレーム空フレーム（映像のちらつき）と内蔵音声の再初期化（プチノイズ）**が出る。これを防ぐため、DomRenderer は離脱した `<video>` を破棄せず **`assetId` 単位の要素プール**へ退避（DOM から外すが参照・`src`・デコーダ状態を保持し、**再生は止めない**）し、入場レイヤーが同一アセットなら**プールの要素を再利用**する（src 同一のため再ロード・再デコード不要・現在時刻から映像も内蔵音声もシームレスに継続）。**退避時に `pause`/`mute` しないのが要点**: 同一フレームで再利用される要素を止めると内蔵音声が一瞬ミュート→再 seek→再 play で「音量が急落→急上昇」（ぶつ切り）になる。`<video>` は DOM から外しても再生継続する仕様を利用し、入場処理（reconcile の add パス）の後に**再利用されず残ったプール要素だけを `pause`+`mute`**（遅延静音）して離脱クリップの音漏れを防ぐ。同一アセットの2レイヤーが同フレームに同時存在（クロスディゾルブ等）する場合はプールが空になり新規生成へフォールバックする（要素の重複利用はしない）。この再利用は **preview / HTML bundle player 専用**で、export 経路は要素インスタンスが変わっても `waitForVideoFrame`/`flushVideoFrames` がデコード完了を待つため決定論は不変（INV-2 非干渉）。再利用直後（カット境界を跨いだフレーム）の resync 要否は、`currentTime` と target の差（再生 decode lag を含み常態で半フレームを超える）ではなく**前フレーム target からのソース読み出し位置の連続性**で判定する: target の軌道が連続（半フレーム以内）なら decode lag があっても seek せず映像・内蔵音声の連続を維持し、trim-in がずれた再取得のみ半フレーム精度で seek する。
-  - **異なるアセット間カット境界の先読み warm-up**: 上記プール再利用は**同一アセットの連結カット**では有効だが、**異なるアセット同士の境界**では入場側のプールが空のままになり、境界フレームで新規 `<video>` 生成→デコード未完→数フレーム空白が残る。preview / HTML bundle player の**再生中**、in 点が近い（既定 ≈1 秒以内）enabled video レイヤーについて、in 点の trim 時刻へ offscreen で `<video>` を先行生成し `primeVideoElement`（loadeddata 相当）で decode 済みにしてから **`assetId` 単位プールへ stash** する。カット到達時に入場 reconcile が `acquire` すればコールドスタートを避けられる。判定は comp 内 video クリップ一覧と現フレームから純関数で upcoming 集合を求め、**現表示中と同一 assetId の upcoming は除外**（連結カットは退避再利用で足りる）。再生停止・scrub（`previewVideoPlayback=false`）・dispose では先読み要素だけをプールから除去して `src` 解放しリークしない。export 経路（`exportVideoStep` / `waitForVideoFrame` / `flushVideoFrames`）は触らない（INV-2 非干渉）。
+  - **異なるアセット間カット境界の先読み warm-up**: 上記プール再利用は**同一アセットの連結カット**では有効だが、**異なるアセット同士の境界**では入場側のプールが空のままになり、境界フレームで新規 `<video>` 生成→デコード未完→数フレーム空白が残る。preview / HTML bundle player の**再生中**、in 点が近い（2 秒以内、近い順に最大 3 本）enabled video レイヤーについて、in 点の trim 時刻へ offscreen で `<video>` を先行生成し `primeVideoElement`（loadeddata 相当）で decode 済みにしてから **`assetId` 単位プールへ stash** する。カット到達時に入場 reconcile が `acquire` すればコールドスタートを避けられる。判定は comp 内 video クリップ一覧と現フレームから純関数で upcoming 集合を求め、**現表示中クリップと同一アセットで読み出し位置も連続する upcoming は除外**（連結カットは退避再利用で足りる）。同一アセットでも読み出し位置が飛ぶカットは先読みする。入場時は同一アセットの待機要素のうち、読み出し位置が最も近いものを使う。待機要素は最大 4 本まで保持し、超過分は古いものから解放する。**ネスト comp の中の video も対象**とし、in / out / trimStart を表示中の comp の frame へ写して（ネストの表示範囲で切り詰めて）判定する。要素の退避と再利用もネストの内外で同じプールを使い、離脱側を先に退避してから入場側が取り出す。再生停止・scrub（`previewVideoPlayback=false`）・dispose では先読み要素だけをプールから除去して `src` 解放しリークしない。export 経路（`exportVideoStep` / `waitForVideoFrame` / `flushVideoFrames`）は触らない（INV-2 非干渉）。
   - **ループ再生の折り返し warm-up / 交代**: loop ON の preview / HTML bundle player では、playhead が `loopEnd` 手前 1 秒（`fps` フレーム）以内に入った時点で、`loopStart` 時点に active な video クリップ（`inPoint <= loopStart < outPoint`）を `targetSec = (trimStart + (loopStart - inPoint)) / fps` へ offscreen warm-up し、`assetId` 単位プールへ stash する。折り返しフレームで描画 frame が後退し、かつ現在 frame が `loopStart` と一致する場合は、通常のカット境界と同じくプール済み要素へ交代し、旧要素を mute/pause してから新要素を playback 経路で unmute/play する。プールに data ready な要素が無い場合は従来どおり同一要素の大ジャンプ seek にフォールバックする。これは preview / bundle live 再生専用のレイテンシ回避であり、scrub / export の決定論 seek 経路には影響しない（INV-2 非干渉）。
 
 ### §11.4b video footage quality（プロキシ・映像/音声分離）— Phase 1: 基盤
@@ -977,12 +996,25 @@ interface ExportConfig {
 
 > **実装フェーズ（progress.md と一体）**: Phase 1 = 本節 spec + `footageQuality.ts` / `footagePlayback.ts`（純関数）+ `footageQuality` prop 登録 + 単体テスト（共有 capture パイプライン非変更＝既存 export 無回帰）。Phase 2 以降でプロキシ生成・cache の quality 解決・Inspector QualitySelect・zip 正規化・bundleCollect・内蔵音声抽出の clock 統合を順次配線する。
 
+### §11.4c GPU プレビュー再生（editor-only・非直列化）
+
+編集プレビューの**再生中だけ**、コンプ全体を 1 枚の WebGL2 canvas に描く（`src/runtime/gpuPreview/`）。DOM 版は、全面の `backdrop-filter` と 3D text の canvas 転写がフレームごとに重い。停止中・編集中・export・bundle player は従来どおり。
+
+- **入力は DOM 版と同じ `ResolvedScene`**（INV-3）。ネスト comp は子の `resolve()` を使い、comp 寸法の画像に描いてから親へ貼る（isolation + clip と等価）。子の frame が変わらず動画も含まなければ、前の画像を使い回す。
+- **素材は GPU に常駐**: 画像・2D text は 1 回だけ画像化して転送し、3D text は §5.5f のメッシュを直接描く。毎フレーム送るのは uniform と、動画の新しいコマだけ。
+- **動画**: `DomRenderer.renderMediaOnly()` が `<video>` の再生と同期（§11.4）だけを続け、GPU 側はその要素から絵を受け取る。同期規則は DOM 版と同じ。
+- **縮尺**: 表示倍率 × DPR（表示倍率は 1/8 刻みで切り上げ、上限は comp の等倍）で描く。px 単位の effect の量も同じ比で縮める。
+- **対象**: solid / image / video（透過を別の絵で持つ split / packed alpha は除く）/ text（2D・3D）/ comp / audio / camera、全 blendMode、effect は blur・chromaSplit・gradientMap・mosaicLite・hyperGlow・glitchSlice・pixelStretch。**再生前に comp 全体（ネスト込み）を調べ、対象外が 1 つでもあればその comp は最初から DOM で描く**（途中で切り替えない）。画像の読み込みが終わるまで、§28 のキャッシュが有効な間、GL を CPU で模擬する環境でも DOM で描く。
+- **停止時の受け渡し**: DOM を描き直し、画像の復号を待って（最大 400ms）から canvas を外す。
+- **許容差**: 等倍で、3×3 平均後の差が 24/255 を超える画素が 1% 以下（主に文字の縁）。検査は `verify-gpu-preview.mjs`。縮小表示では、縮小してから effect を掛けるため、mosaic の升目や色ずれの縁がこれより柔らかく見える。
+- 検証用の切り替え: `globalThis.__mafterGpuPreview`（`false` = DOM のみ、`true` = GPU の無い環境でも使う、`"always"` = 停止中も使う）。
+
 ### §11.5 audio コンポーネント（MVP / 最小）
 
 - `audio` は `asset(audio)` + `gain`（**`AnimatedProp<number>`, 0..1, keyframe 可**）+ `trimStart`。タイムライン配置（inPoint/outPoint）で再生区間が決まる。後方互換: 既存 plain number の `gain` は `readGainProp()` で `staticProp` に正規化する。
 - **preview（音声マスタークロック）**: 再生中はオーディオレイヤーが 1 つでもあれば `AudioContext.currentTime` を**マスタークロック**とし、`currentFrame = rangeStart + floor((ctx.currentTime − t0) · fps)` を毎 rAF で算出して `resolve`/描画する（§11.7 と同型・INV-8）。各レイヤーは `inPoint`/`outPoint`/`trimStart` に従って `AudioBufferSourceNode` をスケジュールし、`gain` は毎 tick に live comp から `sampleGain(gainProp, currentFrame)` を再評価して `GainNode.gain.value` へ反映する（編集中スライダーが再生中に効く）。**スクラブ時・停止時は無音**。`AudioContext` の resume はユーザージェスチャ（再生ボタン）で行う。オーディオが無ければ従来の rAF 経過時間クロックを使う。
-- **映像遅れ時も音声は止めない（audio-master, holdTimeline 非依存）**: §11.4 の双方向同期が `holdTimeline`（映像遅れ）を検出しても、`PreviewAudioClock` は `AudioContext.suspend()`/`resume()` を呼ばず、frame 進行も凍結しない。`ctx.currentTime` から求めた `currentFrame` の算出を継続し、毎 rAF tick は直近の frame だけを `onFrameChange`/`renderFrame` に渡す（中間フレームの描画は行わない＝取りこぼす）。すなわち音声が正準の transport clock であり、decode が追いつかない video は一時的に古いフレーム表示・コマ落ちを起こしうる（意図的なトレードオフ）。`pauseVideo`（映像先行時に video を pause）・±4% の `playbackRate` 補正・loop wrap／scrub／明示 pause・stop による音声制御は本項の対象外で従来どおり。video 内蔵音声（`<video>` 要素の直接再生）は本項の対象外（別途 Phase B）。
-- **プリロード（再生レイテンシ回避・非直列化）**: decode 済み `AudioBuffer` は **assetId をキーに共有メモリキャッシュ**へ常駐させる。編集中 comp に音声レイヤーがあれば事前に decode しておき、再生ボタンで decode 待ちなく即発音する。波形抽出（§11.5.1）・再生・duration メタ取得は**同一バッファを共有**し、大きなソースを多重 decode しない。
+- **映像遅れ時も音声は止めない（audio-master, holdTimeline 非依存）**: §11.4 の双方向同期が `holdTimeline`（映像遅れ）を検出しても、`PreviewAudioClock` は `AudioContext.suspend()`/`resume()` を呼ばず、frame 進行も凍結しない。`ctx.currentTime` から求めた `currentFrame` の算出を継続し、毎 rAF tick は直近の frame だけを `onFrameChange`/`renderFrame` に渡す（中間フレームの描画は行わない＝取りこぼす）。すなわち音声が正準の transport clock であり、decode が追いつかない video は一時的に古いフレーム表示・コマ落ちを起こしうる（意図的なトレードオフ）。動画ごとの先行時 pause・`playbackRate` 補正・loop wrap／scrub／明示 pause・stop による音声制御は本項の対象外で従来どおり。video 内蔵音声（`<video>` 要素の直接再生）は本項の対象外（別途 Phase B）。
+- **プリロード（再生レイテンシ回避・非直列化）**: decode 済み `AudioBuffer` は **assetId をキーに共有メモリキャッシュ**へ常駐させる。編集中 comp に音声レイヤーがあれば事前に decode しておき、再生ボタンで decode 待ちなく即発音する。波形抽出（§11.5.1）・再生・duration メタ取得は**同一バッファを共有**し、大きなソースを多重 decode しない。 先読みの対象は video 内蔵音声とネスト comp 内の音声も含む。**video 内蔵音声の decode が再生開始に間に合わない場合は待たずに再生を始め**、その再生中は `<video>` 自身の音を使う（待つと映像だけ先に走り、タイムラインが追いつくまで固まる）。音声トラックが無く decode できない video は記録し、再生のたびに読み直さない。
 - **asset.duration メタ**: 音声 import 時に 1 回 decode して尺（秒）を `asset.meta`（`duration`/`sampleRate`/`channels`）に記録する。`AssetEntry.meta` は既存の任意フィールド（image と同様）で **§5 スキーマ非変更**。波形のソース尺マッピング（§11.5.1・§21.3）はこの値を使う。未記録時のみ尺をレイヤー長へフォールバックする。
 - **export**: §11.2 のとおり mux（決定論・`OfflineAudioContext`）。`gain` は keyframe を反映するため、export 区間を **1/fps 刻み**で `sampleScalar(gainProp, frame)` を評価し `GainNode.gain.setValueAtTime(mixSec, value)` をフレーム境界ごとに打つ（`linearRamp` では hold/bezier easing と一致しないため。`interpolate.ts` の `findSegment`/`easingFn` と完全同一曲線になる）。
 - video 内蔵音声は **基本再生 + export mux + keyframed gain を対応**（§11.4）。mixing graph / エフェクト / LUFS は §16 将来。
@@ -1888,7 +1920,7 @@ childFrame     = clamp(round(parentTimeSec * childFps) + trimStart, 0, childComp
 - **invalidation**: resource ready・font load・asset 差替え・quality/render scale 変更・export mode 切替・WebGL context restore で cache を無効化する。
 - **miss はフォールバック**: cache miss・不明状態・context lost は必ず従来描画（`resolve()` + 従来 apply）へ倒す。**cache hit を正しさの前提にしない**（誤 hit を作るくらいなら miss に倒す）。
 - **許可する高速化の型**: 同一入力への純計算 memoization（keyframe 二分探索・prepared geometry・GPU mesh buffer 常駐）、同値 DOM/style/filter の再代入抑制、同一 child frame + epoch の subtree 再評価抑制。いずれも上記フォールバック規則に従う。
-- **flag**: 各最適化は非直列化の runtime flag（例 `__mafterPreparedGeomCache` / `__mafterGpuMeshCache`）で A/B でき、既定 OFF から検証後に 1 つずつ既定 ON にする。flag は project schema に追加しない。
+- **flag**: 各最適化は非直列化の runtime flagで A/B でき、既定 OFF から検証後に 1 つずつ既定 ON にする（`__mafterPreparedGeomCache` は 2026-12-25 に既定 ON。GPU mesh の常駐は常時有効になり flag は廃止・§5.5f-2）。flag は project schema に追加しない。
 
 ### §23.4 循環参照制御
 
@@ -2987,6 +3019,12 @@ HTML（live）再生でディストーション 3 種（`wave` / `ripple` / `tur
   - **対象外（従来の canvas 経路）**: 非 normal blend、SVG / GIF、縦横とも 0.5 倍以下に縮む画像（Chrome が縮小済みの復号画像から描くため再現できない）、GPU の最大 texture 寸法または保持予算を超える画像。video・文字・HTML も従来どおり。
   - **画素の基準**: 四角形の内側と、回転していない縁は Canvas2D に合わせる。回転していない画像の縁は、Canvas2D が CPU で描く環境では整数 px に丸め、GPU で描く環境では丸めない（起動後に 1 回実測して選ぶ）。GPU で描く Canvas2D は縁の濃さが 8 段階なので、小数 px の縁は回転していなくても連続値とずれる。回転した縁の濃さは Canvas2D 自身が CPU 描画と GPU 描画で最大 64/255 違うため完全一致を求めず（ユーザー決定 2026-12-24）、`bench-gpu-quads.mjs` で内側と縁を分けて検査する。
   - **切り分け**: `globalThis.__mafterGpuQuads = false` で全て従来経路、`"unrotated"` で回転したレイヤだけ従来経路に戻る（非直列化）。描いた数は `globalThis.__mafterGpuQuadLayers`。
+- **調整レイヤーの CSS/SVG filter を GPU で掛ける（WebGL2・2026-12-24）**: GPU 合成対象フレームで、`blur` / `chromaSplit` / `gradientMap` / `mosaicLite` を accumulator への shader pass として実行する（[`gpuFilters.ts`](../src/runtime/compositor/gpuFilters.ts)）。背面の PNG 化・SVG 画像の復号・読み戻しをしない。
+  - **適用順と領域**: CPU 経路と同じ pre → raster → post の順。画面外は透明として扱う（blur の画面端が暗くなる従来の export の画を変えない）。
+  - **対象外（フレーム全体を従来の Canvas2D 経路で描く）**: 上記以外の filter effect が 1 つでもある、`mosaicLite` の block が 64 超、CPU で GL を実行する環境（SwiftShader 等。広い blur が Chrome の filter より遅い）。ネスト comp 内の調整・PNG 連番・透過書き出し・preview・bundle player も従来どおり。WebGPU backend は pass を持たず、対象フレームは WebGL2 で描く。
+  - **何も掛からない調整**（全 effect が無効、または blur の値が 0 など）は素通しとして GPU 合成に残す。
+  - **画素の基準**: CPU 経路と画面の内側で maxAbs 8 / mean 0.75 以内（`bench-gpu-filter-parity.mjs`）。`chromaSplit` のずれ量が整数でないとき、画面端の列だけはこれを超える差が残る。
+  - **切り分け**: `globalThis.__mafterGpuFilters = false` で常に従来経路、`true` で環境によらず GPU（非直列化）。実行した effect 数は `globalThis.__mafterGpuFilterPasses`。
 - **WebGPU compositor（#78 Phase 2・実験・既定 OFF・2026-12-13）**: GPU 合成対象フレーム（WebGL2 compositor と同じ eligibility）で、実行時フラグ `globalThis.__mafterWebGpuCompositor = true` のときだけ [`WebGpuCompositor.ts`](../src/runtime/compositor/WebGpuCompositor.ts) を WebGL2 より先に試す。**既定は WebGL2 のまま**（実 GPU 計測で WebGPU が全 fixture で遅かったため・既定化は parity と速度の実機確認後に判断）。backend 選択は `project.json` に保存しない。
   - **合成式**: WebGL2 blend shader の WGSL 移植（straight source・premultiplied accumulator・15 blend mode と mosaic）。normal は固定機能の premultiplied source-over（連続する normal は 1 render pass にまとめる）、それ以外は blend shader で流す。parity の基準は Canvas2D（CPU）で許容差は WebGL2 と同じ（maxAbs 3 / mean 0.5）。
   - **非分離 blend の ClipColor**: 分母（`l - n` / `x - l`）が 0 のときは補正しない（灰色 `l` のまま）。全チャネル同値の backdrop で `lum(c)` が丸めで範囲外に出ると 0/0=NaN になり、source alpha=0 の画素でも backdrop を黒く潰していた（WebGL2 と WGSL の両方に同じ guard。2026-12-13 実測・回帰 fixture `greyNonSep`）。

@@ -96,7 +96,18 @@ export function scanlineTilePng(
  * なので拡大縮小補間の余地がなく exact）。垂直方向は h=h の 1:1（スケーリングなし）を維持し、
  * スライス境界の離散性（グリッチは離散が正）を崩さない。w×h → 1×h で ~w 倍軽量。
  */
-export function glitchSliceDisplaceMapPng(opts: {
+export function glitchSliceDisplaceMapPng(opts: GlitchSliceOpts): { uri: string; scale: number } {
+  const { codes, scale } = glitchSliceDisplaceCodes(opts);
+  const rgba = new Uint8Array(codes.length * 4);
+  codes.forEach((code, y) => {
+    rgba[y * 4] = code;
+    rgba[y * 4 + 1] = 128;
+    rgba[y * 4 + 3] = 255;
+  });
+  return { uri: rgbaToPngDataUri(rgba, 1, codes.length), scale };
+}
+
+export interface GlitchSliceOpts {
   w: number;
   h: number;
   sliceHeight: number;
@@ -104,14 +115,17 @@ export function glitchSliceDisplaceMapPng(opts: {
   density: number;
   seed: number;
   evolution: number;
-}): { uri: string; scale: number } {
+}
+
+/** 行ごとの X 変位コード（8bit・128 が中立）。PNG 版と GPU 版の共通の元。 */
+export function glitchSliceDisplaceCodes(opts: GlitchSliceOpts): { codes: Uint8Array; scale: number } {
   const h = Math.max(1, Math.round(opts.h));
   const sliceHeight = Math.max(2, Math.round(opts.sliceHeight));
   const maxShift = Math.max(0, opts.maxShift);
   const density = Math.min(1, Math.max(0, opts.density));
   const baseSeed = Math.max(0, Math.floor(opts.seed)) % 100000;
   const evoSeed = phaseToSeed(opts.evolution);
-  const rgba = new Uint8Array(1 * h * 4);
+  const codes = new Uint8Array(h);
   const numSlices = Math.ceil(h / sliceHeight);
   for (let k = 0; k < numSlices; k++) {
     const rng = seededRandom((baseSeed * 1000003 + k * 97 + evoSeed) >>> 0);
@@ -122,15 +136,9 @@ export function glitchSliceDisplaceMapPng(opts: {
     const rVal = Math.min(255, Math.max(0, Math.round(255 * (0.5 + shiftNorm * 0.5))));
     const y0 = k * sliceHeight;
     const y1 = Math.min(h, y0 + sliceHeight);
-    for (let y = y0; y < y1; y++) {
-      const o = y * 4;
-      rgba[o] = rVal;
-      rgba[o + 1] = 128;
-      rgba[o + 2] = 0;
-      rgba[o + 3] = 255;
-    }
+    codes.fill(rVal, y0, y1);
   }
-  return { uri: rgbaToPngDataUri(rgba, 1, h), scale: maxShift };
+  return { codes, scale: maxShift };
 }
 
 /**
@@ -202,6 +210,39 @@ export function pixelStretchDisplaceMaps(opts: PixelStretchOpts): {
   stage1: { uri: string; scale: number };
   stage2: { uri: string; scale: number } | null;
 } {
+  const { horiz, stage1, stage2 } = pixelStretchDisplaceCodes(opts);
+  const encode = ({ codes, scale }: DisplaceCodes): { uri: string; scale: number } => {
+    const n = codes.length;
+    const rgba = new Uint8Array(n * 4);
+    for (let i = 0; i < n; i++) {
+      const o = i * 4;
+      rgba[o] = horiz ? codes[i]! : 128; // R = X 変位
+      rgba[o + 1] = horiz ? 128 : codes[i]!; // G = Y 変位
+      rgba[o + 2] = 0;
+      rgba[o + 3] = 255;
+    }
+    return { uri: horiz ? rgbaToPngDataUri(rgba, n, 1) : rgbaToPngDataUri(rgba, 1, n), scale };
+  };
+  return { stage1: encode(stage1), stage2: stage2 && encode(stage2) };
+}
+
+/** 1 軸だけに依存する変位コード（8bit・128 が中立）と feDisplacementMap の scale（px）。 */
+export interface DisplaceCodes {
+  codes: Uint8Array;
+  scale: number;
+}
+
+/** 中立コード 128 が全画素に与える一様なずれ（px）。最後にこの分だけ逆へずらす。 */
+export function displaceNeutralBiasPx(scale: number): number {
+  return scale * (128 / 255 - 0.5);
+}
+
+/** pixelStretch の変位コード。PNG 版と GPU 版の共通の元。 */
+export function pixelStretchDisplaceCodes(opts: PixelStretchOpts): {
+  horiz: boolean;
+  stage1: DisplaceCodes;
+  stage2: DisplaceCodes | null;
+} {
   const horiz = opts.direction === "right" || opts.direction === "left";
   // 表示解像度(userSpace px)と grid 解像度(=表示×supersample)。全ての空間量は grid 単位で計算し、
   // feDisplacementMap へ渡す変位量だけ userSpace px へ割り戻す（g で割る）。g=1 で従来と厳密一致。
@@ -248,23 +289,11 @@ export function pixelStretchDisplaceMaps(opts: PixelStretchOpts): {
     achieved[i] = i + scale1 * (c1[i]! / 255 - 0.5);
   }
 
-  const encode = (codes: Uint8Array): string => {
-    const rgba = new Uint8Array(n * 4);
-    for (let i = 0; i < n; i++) {
-      const o = i * 4;
-      rgba[o] = horiz ? codes[i]! : 128; // R = X 変位
-      rgba[o + 1] = horiz ? 128 : codes[i]!; // G = Y 変位
-      rgba[o + 2] = 0;
-      rgba[o + 3] = 255;
-    }
-    return horiz ? rgbaToPngDataUri(rgba, n, 1) : rgbaToPngDataUri(rgba, 1, n);
-  };
-
   // 返す scale は feDisplacementMap の userSpace px。grid 単位 scale1 を g で割り戻す。
-  const stage1 = { uri: encode(c1), scale: scale1 / g };
+  const stage1 = { codes: c1, scale: scale1 / g };
 
   // stage2（残差補正）: scale1 ≤ 255 なら量子化誤差 ≤0.5px で不要。
-  if (scale1 <= 255) return { stage1, stage2: null };
+  if (scale1 <= 255) return { horiz, stage1, stage2: null };
   const window = Math.max(Math.ceil(scale1 / 255) + 2, sliceW);
   const d2 = new Int32Array(n);
   let maxAbs = 0;
@@ -285,13 +314,13 @@ export function pixelStretchDisplaceMaps(opts: PixelStretchOpts): {
     const a = Math.abs(best);
     if (a > maxAbs) maxAbs = a;
   }
-  if (maxAbs === 0) return { stage1, stage2: null };
+  if (maxAbs === 0) return { horiz, stage1, stage2: null };
   const scale2 = 2 * (maxAbs + 1); // grid 単位（エンコードに使用）
   const c2 = new Uint8Array(n);
   for (let i = 0; i < n; i++) {
     c2[i] = Math.round(clamp01(0.5 + d2[i]! / scale2) * 255);
   }
-  return { stage1, stage2: { uri: encode(c2), scale: scale2 / g } };
+  return { horiz, stage1, stage2: { codes: c2, scale: scale2 / g } };
 }
 
 /** pixelStretch の SVG primitives（feImage+feDisplacementMap の 1〜2 段チェーン）。 */
@@ -314,7 +343,7 @@ export function pixelStretchPrimitives(opts: PixelStretchOpts): string {
   // 中立コード 128 が `scale·(128/255−0.5)=scale/510` の一様変位を全ピクセルの両軸に与える。
   // 結果、レイヤー全体が原点方向へ (Σscale)/510 = len/255 ドリフトする（帯外は stage2 で補正されない）。
   // 逆方向の feOffset でこの一様バイアスを打ち消す（帯内は一様 smear のため見た目不変）。
-  const neutralBiasPx = (stage1.scale + (stage2 ? stage2.scale : 0)) * (128 / 255 - 0.5);
+  const neutralBiasPx = displaceNeutralBiasPx(stage1.scale + (stage2 ? stage2.scale : 0));
   parts.push(`<feOffset in="ps1" dx="${neutralBiasPx}" dy="${neutralBiasPx}"/>`);
   return parts.join("");
 }

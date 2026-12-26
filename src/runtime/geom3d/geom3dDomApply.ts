@@ -4,8 +4,8 @@ import { parseTextProps } from "../textRender";
 import { curveQualitySegments } from "./geom3dParams";
 import { extrudeGeometry } from "./extrudeMesh";
 import { isPreparedGeomCacheEnabled } from "./geom3dCacheFlags";
-import { releaseGeom3DGl, renderGeom3D } from "./geom3dGl";
-import { getCachedMesh, getPreparedGeom3DText } from "./geom3dMeshCache";
+import { geom3DGlContextEpoch, releaseGeom3DGl, renderGeom3D, type Geom3DDraw, type Geom3DRegion } from "./geom3dGl";
+import { getCachedMesh, getPreparedGeom3DText, type PreparedGeom3DText } from "./geom3dMeshCache";
 import { textToOutlineGlyphs } from "./outlineProvider";
 import type { MeshData } from "./geom3dTypes";
 import type { Geom3DParams } from "./geom3dTypes";
@@ -75,18 +75,163 @@ export interface Geom3DCameraContext {
   world: Mat4;
   compW: number;
   compH: number;
-  /**
-   * §5.5f-1 canvas 共有: このレイヤーのメッシュを描く group canvas。null/未指定なら
-   * 従来どおり `el` 内に per-layer canvas を確保する（geomShareCanvas=false の終端レイヤー）。
-   */
-  canvas?: HTMLCanvasElement | null;
-  /** `canvas` 指定時のみ意味を持つ。true = この el が canvas の宿主。false = member（el は空にする）。 */
+  /** このレイヤーを描き込む canvas のまとまり。未指定なら `el` 内の自分専用 canvas に描く。 */
+  run?: Geom3DRun | null;
+  /** `run` 指定時のみ意味を持つ。true = この el が canvas の宿主で、run の最後に適用される。 */
   isHost?: boolean;
-  /**
-   * このフレームで既に clear 済みの canvas 集合（呼び出し側がフレーム頭で作り直す）。
-   * グループで最初に描いたメンバーだけが clear し、以降は depth buffer ごと追記する。
-   */
-  clearedCanvases?: Set<HTMLCanvasElement> | null;
+  /** §5.5f-1 depth を共有するグループの id。前のメンバーと違えば depth を捨てて上に重ねる。 */
+  depthGroup?: string;
+  /** GL の中で掛ける不透明度（§5.5f-2 でまとめたときだけ 1 以外になる）。 */
+  opacity?: number;
+}
+
+/**
+ * 1 枚の canvas に描くレイヤーのまとまり。フレームごとに作り、z 順にメンバーを積んで、
+ * 最上位（host）が適用されたところで 1 回だけ描く。
+ */
+export interface Geom3DRun {
+  canvas: HTMLCanvasElement;
+  draws: Geom3DDraw[];
+  depthGroup: string | null;
+  /** true = 文字が写る範囲だけの canvas にする。effect 等が canvas の寸法に依存しない場合だけ使う。 */
+  tight: boolean;
+  /** canvas の画素密度（canvas px / comp px）。 */
+  pixelScale: number;
+}
+
+export function createGeom3DRun(canvas: HTMLCanvasElement, tight = false, pixelScale = devicePixelScale()): Geom3DRun {
+  return { canvas, draws: [], depthGroup: null, tight, pixelScale };
+}
+
+function devicePixelScale(): number {
+  return typeof window !== "undefined" && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+}
+
+const REGION_STEP = 64;
+
+/**
+ * draws が写る矩形（canvas px・comp 範囲でクリップ）。何も写らなければ null。
+ * 視点の後ろに回る頂点があると投影で範囲を出せないので全面にする。
+ */
+export function geom3DDrawBounds(draws: readonly Geom3DDraw[], fullW: number, fullH: number): Geom3DRegion | null {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const { mesh, mvp: m, opacity } of draws) {
+    if (mesh.triangleCount === 0 || opacity <= 0) continue;
+    const [ax, ay, az, bx, by, bz] = meshBounds(mesh);
+    for (let i = 0; i < 8; i++) {
+      const x = i & 1 ? bx : ax;
+      const y = i & 2 ? by : ay;
+      const z = i & 4 ? bz : az;
+      const w = m[3] * x + m[7] * y + m[11] * z + m[15];
+      if (!(w > 1e-3)) return { x: 0, y: 0, w: fullW, h: fullH, fullW, fullH };
+      const px = ((m[0] * x + m[4] * y + m[8] * z + m[12]) / w * 0.5 + 0.5) * fullW;
+      const py = (0.5 - (m[1] * x + m[5] * y + m[9] * z + m[13]) / w * 0.5) * fullH;
+      if (px < x0) x0 = px;
+      if (px > x1) x1 = px;
+      if (py < y0) y0 = py;
+      if (py > y1) y1 = py;
+    }
+  }
+  const x = Math.max(0, Math.floor(x0) - 1);
+  const y = Math.max(0, Math.floor(y0) - 1);
+  const w = Math.min(fullW, Math.ceil(x1) + 1) - x;
+  const h = Math.min(fullH, Math.ceil(y1) + 1) - y;
+  return w > 0 && h > 0 ? { x, y, w, h, fullW, fullH } : null;
+}
+
+const boundsByMesh = new WeakMap<MeshData, readonly [number, number, number, number, number, number]>();
+
+function meshBounds(mesh: MeshData): readonly [number, number, number, number, number, number] {
+  const hit = boundsByMesh.get(mesh);
+  if (hit) return hit;
+  const p = mesh.positions;
+  const b: [number, number, number, number, number, number] = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  for (let i = 0; i + 2 < p.length; i += 3) {
+    const x = p[i]!;
+    const y = p[i + 1]!;
+    const z = p[i + 2]!;
+    if (x < b[0]) b[0] = x;
+    if (y < b[1]) b[1] = y;
+    if (z < b[2]) b[2] = z;
+    if (x > b[3]) b[3] = x;
+    if (y > b[4]) b[4] = y;
+    if (z > b[5]) b[5] = z;
+  }
+  boundsByMesh.set(mesh, b);
+  return b;
+}
+
+interface PaintedState {
+  numbers: number[];
+  meshes: MeshData[];
+}
+const paintedByCanvas = new WeakMap<HTMLCanvasElement, PaintedState>();
+
+function sameItems<T>(a: readonly T[], b: readonly T[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+/** run を canvas に描く。前回とまったく同じ内容なら何もしない。 */
+function paintRun(run: Geom3DRun, compW: number, compH: number): boolean {
+  const { canvas, draws } = run;
+  const fullW = Math.max(1, Math.round(Math.ceil(compW) * run.pixelScale));
+  const fullH = Math.max(1, Math.round(Math.ceil(compH) * run.pixelScale));
+  const region = geom3DDrawBounds(draws, fullW, fullH);
+  if (!region && run.tight) {
+    canvas.style.display = "none";
+    return true;
+  }
+  canvas.style.display = "";
+
+  let bw = fullW;
+  let bh = fullH;
+  let originX = 0;
+  let originY = 0;
+  if (run.tight && region) {
+    originX = region.x;
+    originY = region.y;
+    // 動くたびに backing を作り直さないよう、段階的な大きさにして余りは透明のまま残す。
+    bw = Math.ceil(region.w / REGION_STEP) * REGION_STEP;
+    bh = Math.ceil(region.h / REGION_STEP) * REGION_STEP;
+    if (canvas.width >= bw && canvas.height >= bh && canvas.width * canvas.height <= bw * bh * 2) {
+      bw = canvas.width;
+      bh = canvas.height;
+    }
+  }
+
+  const numbers = [originX, originY, fullW, fullH, bw, bh, geom3DGlContextEpoch()];
+  for (const d of draws) {
+    numbers.push(...d.mvp, ...d.normalMatrix, ...d.baseColor, ...d.lightDirWorld, d.ambient, d.opacity, d.clearDepth ? 1 : 0);
+  }
+  const meshes = draws.map((d) => d.mesh);
+  const painted = paintedByCanvas.get(canvas);
+  if (
+    painted && canvas.width === bw && canvas.height === bh &&
+    sameItems(painted.meshes, meshes) && sameItems(painted.numbers, numbers)
+  ) {
+    return true;
+  }
+
+  if (canvas.width !== bw) canvas.width = bw;
+  if (canvas.height !== bh) canvas.height = bh;
+  const cssX = Math.ceil(compW) / fullW;
+  const cssY = Math.ceil(compH) / fullH;
+  canvas.style.left = `${originX * cssX}px`;
+  canvas.style.top = `${originY * cssY}px`;
+  canvas.style.width = `${bw * cssX}px`;
+  canvas.style.height = `${bh * cssY}px`;
+  const bounded = draws.map((draw) => ({ draw, bounds: geom3DDrawBounds([draw], fullW, fullH) }));
+  // 全部が画面外でも、前のフレームの絵を消すために 1px だけ描く。
+  const drawn = region ?? { x: 0, y: 0, w: 1, h: 1, fullW, fullH };
+  if (!renderGeom3D(canvas, drawn, drawn.x - originX, drawn.y - originY, bounded)) {
+    paintedByCanvas.delete(canvas);
+    return false;
+  }
+  paintedByCanvas.set(canvas, { numbers, meshes });
+  return true;
 }
 
 /**
@@ -120,24 +265,16 @@ function orthoPixelMvp(compW: number, compH: number): Mat4 {
 }
 
 /**
- * §5.5f text の 3D 押し出し描画。system フォント（アウトライン抽出不可）のときは false を返し、
- * 呼び出し側が既存 2D 描画へフォールバックする（§26.4.1 と同じ制約）。
- *
- * P2 再設計: 固定内蔵カメラで焼いた平面を CSS matrix3d で傾ける近似をやめ、GL に
- * `mvp = Proj·cameraPre·worldTransform` を渡して実メッシュを投影する（呼び出し側が親 div の
- * CSS 3D transform を打ち消している前提）。canvas は comp 全域を devicePixelRatio 解像度で覆う
- * （AABB 最適化は将来課題・plan 補足参照）。
+ * 押し出し済みの geometry を用意する（内容・フォント・押し出し設定が同じなら使い回す）。
+ * system フォント（アウトライン抽出不可）など 3D にできないときは null。
  */
-export function applyGeom3DText(
-  el: HTMLElement,
+export function prepareGeom3DText(
   props: Record<string, unknown>,
   font: Font | null,
   geom: Geom3DParams,
-  camera: Geom3DCameraContext,
-): boolean {
-  if (!font) return false;
+): PreparedGeom3DText | null {
+  if (!font) return null;
   const p = parseTextProps(props);
-  const segments = curveQualitySegments(geom.curveQuality);
 
   // fontIdentity が字形の正体（family×weight×italic の解決結果）を表すため、要求 weight は
   // キーに含めない — 含めると未ロード時の暫定メッシュを本来の weight で焼き付けてしまう。
@@ -147,72 +284,90 @@ export function applyGeom3DText(
     geom.depth, geom.bevelSize, geom.bevelStyle, geom.bevelSegments, geom.curveQuality,
   ].join("|");
 
+  // outline のグリフ座標は content bbox 基準（font.getPath に -bounds.minX 済み）。
   const buildOutline = () =>
     textToOutlineGlyphs(
       { text: p.text, size: p.size, tracking: p.tracking, leading: p.leading, align: p.align, boxWidth: p.boxWidth, boxHeight: p.boxHeight },
       font,
-      segments,
+      curveQualitySegments(geom.curveQuality),
     );
-
-  // outline のグリフ座標は content bbox 基準（font.getPath に -bounds.minX 済み）。
-  // object のローカル原点へ戻す (minX, minY) と mesh を解決する。
-  let mesh: MeshData;
-  let localMinX: number;
-  let localMinY: number;
-  if (isPreparedGeomCacheEnabled()) {
-    // §7 Phase 2: cache lookup を outline 抽出より前へ移す。hit すれば outline/normalize/extrude を
-    // 一切呼ばない（transform だけが変わる frame の純粋な重複仕事を除く）。
-    const prepared = getPreparedGeom3DText(meshKey, () => {
-      const outline = buildOutline();
-      if (!outline) return null;
-      return {
-        mesh: extrudeGeometry(outline.glyphs, {
-          depth: geom.depth,
-          bevelSize: geom.bevelSize,
-          bevelStyle: geom.bevelStyle,
-          bevelSegments: geom.bevelSegments,
-        }),
-        minX: outline.minX,
-        minY: outline.minY,
-        width: outline.width,
-        height: outline.height,
-      };
+  const extrude = (glyphs: Parameters<typeof extrudeGeometry>[0]) =>
+    extrudeGeometry(glyphs, {
+      depth: geom.depth,
+      bevelSize: geom.bevelSize,
+      bevelStyle: geom.bevelStyle,
+      bevelSegments: geom.bevelSegments,
     });
-    if (!prepared) return false;
-    mesh = prepared.mesh;
-    localMinX = prepared.minX;
-    localMinY = prepared.minY;
-  } else {
-    // 従来経路（flag OFF・挙動不変）: outline を毎 frame 抽出し mesh のみ cache する。
-    const outline = buildOutline();
-    if (!outline) return false;
-    mesh = getCachedMesh(meshKey, () =>
-      extrudeGeometry(outline.glyphs, {
-        depth: geom.depth,
-        bevelSize: geom.bevelSize,
-        bevelStyle: geom.bevelStyle,
-        bevelSegments: geom.bevelSegments,
-      }),
-    );
-    localMinX = outline.minX;
-    localMinY = outline.minY;
-  }
 
-  // §5.5f-1 共有時、canvas は host レイヤーの el だけが宿す。member の el は空にして何も描かない
-  // （ピクセルは host の div の z-index に出る — チェーンは連続する描画レイヤーに限られるため合成順は保たれる）。
-  let canvas: HTMLCanvasElement;
-  if (camera.canvas) {
-    canvas = camera.canvas;
-    if (camera.isHost) {
-      if (canvas.parentElement !== el) {
-        el.textContent = ""; // 2D（draft span / precise svg）の残置を掃除してから canvas を載せる
-        el.appendChild(canvas);
-      }
-    } else if (el.firstChild) {
-      el.textContent = "";
-    }
-  } else {
-    canvas = ensureCanvas(el);
+  if (isPreparedGeomCacheEnabled()) {
+    return getPreparedGeom3DText(meshKey, () => {
+      const outline = buildOutline();
+      return outline && { mesh: extrude(outline.glyphs), minX: outline.minX, minY: outline.minY, width: outline.width, height: outline.height };
+    });
+  }
+  const outline = buildOutline();
+  return outline && {
+    mesh: getCachedMesh(meshKey, () => extrude(outline.glyphs)),
+    minX: outline.minX, minY: outline.minY, width: outline.width, height: outline.height,
+  };
+}
+
+/** prepared を comp に投影して描くための行列・色。DOM 版と GPU プレビューの共通の元。 */
+export function geom3DTextDraw(
+  prepared: PreparedGeom3DText,
+  props: Record<string, unknown>,
+  geom: Geom3DParams,
+  camera: Pick<Geom3DCameraContext, "cameraPre" | "fov" | "world" | "compW" | "compH" | "opacity">,
+): Geom3DDraw {
+  // object のローカル原点（= worldTransform が仮定する座標系）へ戻すには (minX, minY) を足し戻す
+  // ＝ 旧実装が div の left/top=minX/minY で行っていたのと同じ補正を world 側の平行移動で行う。
+  const meshWorld = multiply(camera.world, translation(prepared.minX, prepared.minY, 0));
+  const color = parseTextProps(props).color ?? DEFAULT_RGBA;
+  return {
+    mesh: prepared.mesh,
+    mvp: multiply(compPixelProjection(camera.compW, camera.compH, camera.cameraPre, camera.fov), meshWorld),
+    normalMatrix: normalMatrix(meshWorld),
+    baseColor: [color.r, color.g, color.b, color.a],
+    lightDirWorld: [geom.lightDir.x, geom.lightDir.y, geom.lightDir.z],
+    ambient: geom.ambient,
+    opacity: camera.opacity ?? 1,
+    clearDepth: true,
+  };
+}
+
+/** comp px 空間 → clip 空間（カメラがあれば view 込み）。 */
+export function compPixelProjection(compW: number, compH: number, cameraPre: Mat4 | null, fov: number | null): Mat4 {
+  if (!cameraPre || fov === null) return orthoPixelMvp(compW, compH);
+  const focalP = compH / 2 / Math.tan((fov * Math.PI) / 360);
+  return multiply(perspectivePixelMvp(compW, compH, focalP), cameraPre);
+}
+
+/**
+ * §5.5f text の 3D 押し出し描画。3D にできないときは false を返し、
+ * 呼び出し側が既存 2D 描画へフォールバックする（§26.4.1 と同じ制約）。
+ *
+ * GL に `mvp = Proj·cameraPre·worldTransform` を渡して実メッシュを投影する（呼び出し側が親 div の
+ * CSS 3D transform を打ち消している前提）。
+ */
+export function applyGeom3DText(
+  el: HTMLElement,
+  props: Record<string, unknown>,
+  font: Font | null,
+  geom: Geom3DParams,
+  camera: Geom3DCameraContext,
+): boolean {
+  const prepared = prepareGeom3DText(props, font, geom);
+  if (!prepared) return false;
+
+  // canvas は host レイヤーの el だけが宿す。member の el は空にして何も描かない
+  // （ピクセルは host の div の z-index に出る — まとまりは連続する描画レイヤーに限られるため合成順は保たれる）。
+  const run = camera.run ?? createGeom3DRun(ensureCanvas(el));
+  const isHost = !camera.run || camera.isHost === true;
+  if (!isHost) {
+    if (el.firstChild) el.textContent = "";
+  } else if (run.canvas.parentElement !== el) {
+    el.textContent = ""; // 2D（draft span / precise svg）の残置を掃除してから canvas を載せる
+    el.appendChild(run.canvas);
   }
 
   // el 自体は comp 原点に固定（親 div の CSS 3D transform は呼び出し側が打ち消す）。
@@ -224,43 +379,11 @@ export function applyGeom3DText(
   el.style.overflow = "visible";
   el.style.transform = "";
 
-  const dpr = typeof window !== "undefined" && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
-  const w = Math.max(1, Math.ceil(camera.compW));
-  const h = Math.max(1, Math.ceil(camera.compH));
-  canvas.style.width = `${w}px`;
-  canvas.style.height = `${h}px`;
-  const bw = Math.max(1, Math.round(w * dpr));
-  const bh = Math.max(1, Math.round(h * dpr));
-  if (canvas.width !== bw) canvas.width = bw;
-  if (canvas.height !== bh) canvas.height = bh;
-
-  // object のローカル原点（= worldTransform が仮定する座標系）へ戻すには (minX, minY) を足し戻す
-  // ＝ 旧実装が div の left/top=minX/minY で行っていたのと同じ補正を world 側の平行移動で行う。
-  const localOffset = translation(localMinX, localMinY, 0);
-  const meshWorld = multiply(camera.world, localOffset);
-
-  let mvp: Mat4;
-  if (camera.cameraPre && camera.fov !== null) {
-    const focalP = camera.compH / 2 / Math.tan((camera.fov * Math.PI) / 360);
-    const proj = perspectivePixelMvp(camera.compW, camera.compH, focalP);
-    mvp = multiply(proj, multiply(camera.cameraPre, meshWorld));
-  } else {
-    mvp = multiply(orthoPixelMvp(camera.compW, camera.compH), meshWorld);
-  }
-
-  const color = p.color ?? DEFAULT_RGBA;
-  // clear の消費は「実際に描けたとき」だけ行う（フォント未ロード等で false 復帰したメンバーが
-  // clear 権を持ち逃げすると、次のメンバーが前フレームの残像の上に描いてしまう）。
-  const clear = !camera.clearedCanvases?.has(canvas);
-  const drawn = renderGeom3D(canvas, mesh, {
-    mvp,
-    normalMatrix: normalMatrix(meshWorld),
-    baseColor: [color.r, color.g, color.b, color.a],
-    lightDirWorld: [geom.lightDir.x, geom.lightDir.y, geom.lightDir.z],
-    ambient: geom.ambient,
-    clear,
+  const depthGroup = camera.depthGroup ?? "";
+  run.draws.push({
+    ...geom3DTextDraw(prepared, props, geom, camera),
+    clearDepth: run.depthGroup !== depthGroup,
   });
-  if (!drawn) return false;
-  camera.clearedCanvases?.add(canvas);
-  return true;
+  run.depthGroup = depthGroup;
+  return isHost ? paintRun(run, camera.compW, camera.compH) : true;
 }

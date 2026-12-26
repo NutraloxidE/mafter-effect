@@ -15,7 +15,16 @@ import { resolve, type ExpressionEvaluator } from "./resolve";
 import { resolveVideoGainForFrame } from "./videoGainOnly";
 import { applyTextEl, rgbaCss } from "./textRender";
 import { parseGeom3DParams } from "./geom3d/geom3dParams";
-import { applyGeom3DText, clearGeom3DCanvas, createGeom3DCanvas, GEOM3D_CANVAS_CLASS, type Geom3DCameraContext } from "./geom3d/geom3dDomApply";
+import {
+  applyGeom3DText,
+  clearGeom3DCanvas,
+  createGeom3DCanvas,
+  createGeom3DRun,
+  GEOM3D_CANVAS_CLASS,
+  prepareGeom3DText,
+  type Geom3DCameraContext,
+  type Geom3DRun,
+} from "./geom3d/geom3dDomApply";
 import { geom3DGlContextEpoch, releaseGeom3DGl } from "./geom3d/geom3dGl";
 import {
   canReuseNestedFrame,
@@ -30,7 +39,13 @@ import {
   type NestedRenderEpochs,
   type NestedRenderState,
 } from "./nestedFrameReuse";
-import { resolveGeom3DCanvasHosts, toGeom3DLayerInfo } from "./geom3d/geom3dCanvasGroup";
+import {
+  geom3dWebglComponentIndex,
+  planGeom3DRuns,
+  resolveGeom3DCanvasHosts,
+  toGeom3DLayerInfo,
+  type Geom3DRunLayer,
+} from "./geom3d/geom3dCanvasGroup";
 import { buildMultiRingPathD, buildShapePathD, type ResolvedShapeVertex } from "./shapePath";
 import { composeRings, multiPolygonToPathD } from "./shapePathBoolean";
 import type { Ring } from "polygon-clipping";
@@ -40,7 +55,7 @@ import { canvasToRasterBuffer, rasterBufferToCanvas } from "./pixelSort";
 import { processRasterChainAsync } from "./rasterProcessAsync";
 import { applyFilterChainToBuffer } from "./effectRaster";
 import { resolveEffectChain } from "./effectChain";
-import { EXPORT_VIDEO_TARGET_ATTR, isSourceContinuousAcrossCut, primeVideoElement, syncVideoElementTime, waitForVideoFrame } from "./videoElementSync";
+import { clampToMediaEnd, EXPORT_VIDEO_TARGET_ATTR, isSourceContinuousAcrossCut, primeVideoElement, syncVideoElementTime, waitForVideoFrame } from "./videoElementSync";
 import {
   isVideoReadyAtTarget,
   type VideoClockSample,
@@ -121,6 +136,12 @@ import {
 // 子要素はフレーム毎に innerHTML で破棄せず **reconcile** する（<img> の再読み込み flicker 回避）。
 // component の型シグネチャが変わったときだけ作り直す。
 
+/** §11.4 カット・折り返しの何秒前から次の動画を頭出しするか。長 GOP / 4K の seek が収まる長さ。 */
+const LOOKAHEAD_SEC = 2;
+/** 同時に頭出しする動画の上限（表示中の動画のデコードを邪魔しないため）。 */
+const MAX_LOOKAHEAD_VIDEOS = 3;
+/** 表示していない <video> を残す上限。 */
+const MAX_IDLE_VIDEOS = 4;
 const BASE_Z = 10; // z-index はこの値を起点に zOrder*BASE_Z で割り当てる
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -252,6 +273,25 @@ function directImageCaptureWithElement(entry: ObjectEntry): DirectImageCaptureSo
   return { ...descriptor, image };
 }
 
+/** 1 フレームぶんの 3D レイヤーの描き分け（§5.5f-1 / §5.5f-2）。 */
+interface Geom3DFramePlan {
+  /** WebGL レイヤー id → depth を共有するグループの id。 */
+  depthGroups: Map<string, string>;
+  /** WebGL レイヤー id → canvas を宿すレイヤー id。 */
+  canvasHosts: Map<string, string>;
+  /** canvas を宿すレイヤー id → 描画のまとまり。 */
+  runs: Map<string, Geom3DRun>;
+  /** GL の中で opacity を掛けるレイヤー id → opacity。DOM 側の opacity は 1 にする。 */
+  bakedOpacity: Map<string, number>;
+}
+
+const EMPTY_GEOM3D_PLAN: Geom3DFramePlan = {
+  depthGroups: new Map(),
+  canvasHosts: new Map(),
+  runs: new Map(),
+  bakedOpacity: new Map(),
+};
+
 export class DomRenderer implements Renderer {
   readonly kind = "dom" as const;
 
@@ -322,15 +362,24 @@ export class DomRenderer implements Renderer {
   private cameraPre: Mat4 | null = null;
   /** §5.5f 3D-extrude text の実 MVP 投影用。cameraPre と対の fov（度）。カメラなし時は null。 */
   private cameraFov: number | null = null;
-  /** §5.5f-1 WebGL レイヤー id → canvas を宿す host レイヤー id（毎フレーム純関数で解き直す）。 */
-  private geom3dHosts = new Map<string, string>();
-  /**
-   * §5.5f-1 host レイヤー id → group canvas。フレームをまたいで保持する（毎フレーム作り直すと
-   * GL context が枯渇する）。host でなくなったら renderFrame の GC で releaseGeom3DGl する。
-   */
+  /** §5.5f-1/-2 現フレームの 3D レイヤーの描き分け（毎フレーム純関数で解き直す）。 */
+  private geom3dPlan: Geom3DFramePlan = EMPTY_GEOM3D_PLAN;
+  /** host レイヤー id → canvas。フレームをまたいで保持し、host でなくなったら解放する。 */
   private geom3dGroupCanvases = new Map<string, HTMLCanvasElement>();
-  /** §5.5f-1 現フレームで既に clear 済みの group canvas（最初に描くメンバーだけが clear する）。 */
-  private geom3dClearedCanvases = new Set<HTMLCanvasElement>();
+  /** §5.5f-2 連続する 3D レイヤーを 1 枚の canvas にまとめるか（編集画面のプレビュー専用）。 */
+  private mergeGeom3DLayers = false;
+  /** §5.5f-2 トップレベルの 3D canvas の画素密度。null = devicePixelRatio。 */
+  private geom3dPixelScale: number | null = null;
+
+  /**
+   * §5.5f-2 編集画面のプレビュー用の描き方。連続する 3D レイヤーを 1 枚にまとめ、canvas を文字の範囲と
+   * 表示中の画素数まで小さくする。レイヤーを 1 枚ずつ取り出す書き出し経路では使わない。
+   */
+  setGeom3DPreviewMode(opts: { merge: boolean; pixelScale: number | null }): void {
+    if (opts.merge !== this.mergeGeom3DLayers) this.nestedModeEpoch++;
+    this.mergeGeom3DLayers = opts.merge;
+    this.geom3dPixelScale = opts.pixelScale;
+  }
   /** §27.12 hold-last raster（full displacement 用）。 */
   private holdLastRaster = false;
   /** §27.4 auto_raster_mp4 — mp4/png export 時に Live調整も comp 背面 capture へ回す
@@ -345,9 +394,8 @@ export class DomRenderer implements Renderer {
   private previewVideoPlayback = false;
   /** export 中は video を play ステップで進め、毎フレーム seek を避ける。 */
   private exportVideoStep = false;
-  /** §11.4 映像先行ゲート: playback 中に video を pause（seek しない）。 */
-  private playbackPauseForSync = false;
-  private playbackRateForSync = 1;
+  /** §11.4 映像が遅れてもタイムラインが待たない（音声マスター・hold 断念後）。追いつき seek の補正に使う。 */
+  private timelineRunsFree = false;
   /** §11.7 bundle: true の間は playbackMode 中でも video を unmute しない（autoplay ポリシー回避）。 */
   private muteVideoPlayback = false;
   /**
@@ -371,6 +419,7 @@ export class DomRenderer implements Renderer {
     previewVideoPlayback?: boolean;
     exportVideoStep?: boolean;
     muteVideoPlayback?: boolean;
+    timelineRunsFree?: boolean;
     persistentlyMutedVideoIds?: ReadonlySet<string> | null;
     loop?: { enabled: boolean; loopStart: Frame; loopEnd: Frame };
   }): void {
@@ -391,12 +440,11 @@ export class DomRenderer implements Renderer {
     if (opts.exportCompositeMode !== undefined) this.exportCompositeMode = opts.exportCompositeMode;
     if (opts.exportVideoStep !== undefined) this.exportVideoStep = opts.exportVideoStep;
     if (opts.muteVideoPlayback !== undefined) this.muteVideoPlayback = opts.muteVideoPlayback;
+    if (opts.timelineRunsFree !== undefined) this.timelineRunsFree = opts.timelineRunsFree;
     if (opts.persistentlyMutedVideoIds !== undefined) this.persistentlyMutedVideoIds = opts.persistentlyMutedVideoIds;
     if (opts.loop !== undefined) this.previewLoop = opts.loop;
     if (opts.previewVideoPlayback !== undefined) {
       if (this.previewVideoPlayback && !opts.previewVideoPlayback) {
-        this.playbackPauseForSync = false;
-        this.playbackRateForSync = 1;
         this.pauseAllVideos();
         this.clearVideoLookaheadWarmups();
       }
@@ -418,34 +466,20 @@ export class DomRenderer implements Renderer {
   }
 
   /**
-   * §11.4 双方向同期 — 映像先行時にマウント video を即 pause / 解除で play 再開。
-   * seek はしない（旧 HW スタッタ対策 A）。
+   * §11.4 タイムラインの hold 中に呼ぶ。描画が止まっている間も、遅れていない動画が
+   * 先へ走らないようにする。
    */
-  setPlaybackPauseForSync(pause: boolean): void {
-    if (this.playbackPauseForSync === pause) return;
-    this.playbackPauseForSync = pause;
-    if (pause) {
-      this.forEachVideoElement((video) => {
-        try {
-          if (!video.paused) video.pause();
-        } catch {
-          /* best-effort */
-        }
-      });
-      return;
-    }
+  syncHeldVideos(fps: number): void {
     if (!this.previewVideoPlayback) return;
-    this.forEachVideoElement((video) => {
-      try {
-        void video.play();
-      } catch {
-        /* best-effort */
-      }
+    this.forEachVideoElement((video, objectId) => {
+      const targetSec = Number(video.dataset.mafterTargetSec);
+      if (!Number.isFinite(targetSec)) return;
+      syncVideoElementTime(video, targetSec, fps, {
+        playbackMode: true,
+        forceMuted: this.muteVideoPlayback || (this.persistentlyMutedVideoIds?.has(objectId) ?? false),
+        presentedSec: getPresentedMediaTimeSec(video) ?? undefined,
+      });
     });
-  }
-
-  setPlaybackRateForSync(rate: number): void {
-    this.playbackRateForSync = Number.isFinite(rate) ? Math.max(0.96, Math.min(1.04, rate)) : 1;
   }
 
   setTextQuality(mode: "draft" | "precise"): void {
@@ -499,7 +533,70 @@ export class DomRenderer implements Renderer {
     this.lastRenderedFrame = null;
   }
 
+  /**
+   * §11.4c GPU プレビューの再生用。`<video>` の再生と時刻合わせだけを行い、画は作らない（root は隠す）。
+   * 次に `renderFrame` を呼ぶと、通常の描画に戻る。
+   */
+  renderMediaOnly(scene: ResolvedScene, frame: Frame): void {
+    this.setMediaOnly(true);
+    this.renderScene(this.mediaScene(scene), frame);
+  }
+
+  /** `renderMediaOnly` が用意した `<video>`。path は外側の comp レイヤーから順の [object id, component 番号]。 */
+  mediaVideoAt(path: readonly (readonly [ObjectId, number])[]): HTMLVideoElement | null {
+    let el: HTMLElement | undefined;
+    path.forEach(([id, index], depth) => {
+      const nested = depth > 0 && el ? this.nestedElReuse.get(el) : undefined;
+      const type = depth === path.length - 1 ? "video" : "comp";
+      el = depth === 0 ? this.entries.get(id)?.children[index] : nested?.get(`${id}:${index}:${type}`);
+    });
+    return el instanceof HTMLVideoElement ? el : null;
+  }
+
+  private mediaOnly = false;
+  private setMediaOnly(on: boolean): void {
+    if (on === this.mediaOnly) return;
+    this.mediaOnly = on;
+    this.nestedModeEpoch++;
+    if (this.root) this.root.style.visibility = on ? "hidden" : "";
+  }
+
+  /** 動画を（入れ子の中も含めて）持つレイヤーだけを、effect 等を外して残す。component の並びは変えない。 */
+  private mediaScene(scene: ResolvedScene): ResolvedScene {
+    const objects: ResolvedObject[] = [];
+    for (const obj of scene.objects) {
+      const plays = (c: ResolvedComponent): boolean => c.type === "video"
+        || (c.type === "comp" && this.compHasVideo(this.pendingTimelineComps?.get(String(c.props["compId"])), 1));
+      if (obj.isAdjustment || !obj.components.some(plays)) continue;
+      objects.push({
+        ...obj,
+        components: obj.components.map((c) => (plays(c) ? c : { type: "null", props: {} })),
+        effects: [],
+        blendMode: "normal",
+        trackMatte: undefined,
+        isTrackMatteSource: false,
+      });
+    }
+    return { width: scene.width, height: scene.height, objects };
+  }
+
+  private compsWithVideo = new WeakMap<TimelineComposition, boolean>();
+  private compHasVideo(comp: TimelineComposition | undefined, depth: number): boolean {
+    if (!comp || !isCompNestDepthAllowed(depth)) return false;
+    const known = this.compsWithVideo.get(comp);
+    if (known !== undefined) return known;
+    const has = comp.objects.some((o) => o.enabled && o.components.some((c) => c.type === "video"
+      || (c.type === "comp" && this.compHasVideo(this.pendingTimelineComps?.get(String(c.props["compId"])), depth + 1))));
+    this.compsWithVideo.set(comp, has);
+    return has;
+  }
+
   renderFrame(scene: ResolvedScene, frame: Frame): void {
+    this.setMediaOnly(false);
+    this.renderScene(scene, frame);
+  }
+
+  private renderScene(scene: ResolvedScene, frame: Frame): void {
     if (!this.root) return;
     const previousRenderedFrame = this.lastRenderedFrame;
     const loopWrapFrame =
@@ -550,15 +647,12 @@ export class DomRenderer implements Renderer {
     // 離脱オブジェクトの削除は入場処理より前に行う。
     // §11.4 カット境界（離脱と入場が同一フレーム）で、入場レイヤーが子 <video> を生成する前に
     // 離脱レイヤーの <video> をプールへ退避しておかないと再利用できない（順序が肝）。
-    // §5.5f-1 canvas 共有: この frame の host 割り当てを先に解く（Inspector 表示と同じ純関数）。
-    this.geom3dHosts = resolveGeom3DCanvasHosts(scene.objects.map(toGeom3DLayerInfo));
-    this.geom3dClearedCanvases = new Set();
-
     for (const [id, entry] of this.entries) {
       if (!seen.has(id)) {
         this.restoreAdjustmentSuppression(id);
         // §11.4 配下の <video> は破棄せずプールへ退避（同一アセットのカット境界で再利用する）。
         this.stashVideosToPool(entry);
+        if (!this.exportVideoStep) this.stashNestedVideos(entry.div);
         // 離脱オブジェクトごと div を破棄する前に split/packed alpha の GL compositor を明示解放
         // する（予算カウンタ・実 GL context のリーク防止。node.remove() だけでは解放されない）。
         this.releaseAlphaGlCompositorsUnder(entry.div);
@@ -568,15 +662,7 @@ export class DomRenderer implements Renderer {
       }
     }
 
-    // §5.5f-1 host でなくなった group canvas の GL context を明示解放する（entry 削除ループの後に
-    // 置く＝離脱レイヤーは既に hosts から消えている）。canvas を DOM から外すだけでは解放されない。
-    const liveGeom3DHosts = new Set(this.geom3dHosts.values());
-    for (const [hostId, canvas] of this.geom3dGroupCanvases) {
-      if (liveGeom3DHosts.has(hostId)) continue;
-      releaseGeom3DGl(canvas);
-      canvas.remove();
-      this.geom3dGroupCanvases.delete(hostId);
-    }
+    this.geom3dPlan = this.planGeom3D(scene, this.geom3dGroupCanvases, this.geom3dPixelScale);
 
     const compW = scene.width;
     const compH = scene.height;
@@ -656,20 +742,114 @@ export class DomRenderer implements Renderer {
 
     // §11.4 入場処理で再利用されずプールに残った <video> を静音（離脱クリップの音漏れ防止）。
     this.quiescePooledVideos();
+    // ブラウザは同時に持てるメディア数に上限があり、溜め込むと新しい動画が読み込めなくなる。
+    const warming = new Set(this.lookaheadVideos.values());
+    for (const el of this.videoPool.trim(MAX_IDLE_VIDEOS, (v) => warming.has(v))) this.teardownVideoElement(el);
 
     // §11.4 異なるアセット間カット境界 — 再生中のみ in 点が近い clip を offscreen で先読み prime しプールへ投入。
     this.scheduleVideoLookaheadWarmup(frame);
     this.lastRenderedFrame = frame;
   }
 
-  /** §5.5f-1 host レイヤーの group canvas を取得（無ければ作る）。GL context ごとフレーム間で持ち越す。 */
-  private ensureGeom3DGroupCanvas(hostId: string): HTMLCanvasElement {
-    let canvas = this.geom3dGroupCanvases.get(hostId);
-    if (!canvas) {
-      canvas = createGeom3DCanvas();
-      this.geom3dGroupCanvases.set(hostId, canvas);
+  /** §5.5f-1/-2 この scene の 3D レイヤーをどの canvas にどの順で描くかを決め、canvas を用意する。 */
+  private planGeom3D(
+    scene: ResolvedScene,
+    canvases: Map<string, HTMLCanvasElement>,
+    pixelScale: number | null,
+  ): Geom3DFramePlan {
+    const layers = scene.objects.map((obj) => this.toGeom3DRunLayer(obj));
+    const depthGroups = resolveGeom3DCanvasHosts(layers);
+    const groupSizes = new Map<string, number>();
+    for (const host of depthGroups.values()) groupSizes.set(host, (groupSizes.get(host) ?? 0) + 1);
+
+    const objects = new Map(scene.objects.map((obj) => [obj.id, obj]));
+    for (const layer of layers) {
+      const obj = objects.get(layer.id);
+      if (!layer.mergeable || !obj || obj.opacity >= 1) continue;
+      const grouped = (groupSizes.get(depthGroups.get(layer.id) ?? "") ?? 1) > 1;
+      // 共有グループの opacity は host の div にまとめて掛かるので、メンバー単位には置き換えられない。
+      // 厚み 0 は表と裏が同じ深度に重なり、半透明の描き方だと見える面が変わる。
+      if (grouped ? depthGroups.get(layer.id) === layer.id : parseGeom3DParams(obj.components[0]?.props ?? {}).depth <= 0) layer.mergeable = false;
     }
-    return canvas;
+
+    const { canvasHosts, merged } = planGeom3DRuns(layers, depthGroups);
+    const runs = new Map<string, Geom3DRun>();
+    const bakedOpacity = new Map<string, number>();
+    const mergeable = new Set(layers.filter((l) => l.mergeable).map((l) => l.id));
+    for (const [id, hostId] of canvasHosts) {
+      if (!runs.has(hostId)) {
+        let canvas = canvases.get(hostId);
+        if (!canvas) {
+          canvas = createGeom3DCanvas();
+          canvases.set(hostId, canvas);
+        }
+        runs.set(hostId, mergeable.has(hostId)
+          ? createGeom3DRun(canvas, true, pixelScale ?? undefined)
+          : createGeom3DRun(canvas));
+      }
+      if (!merged.has(hostId)) continue;
+      const grouped = (groupSizes.get(depthGroups.get(id) ?? "") ?? 1) > 1;
+      bakedOpacity.set(id, grouped ? 1 : (objects.get(id)?.opacity ?? 1));
+    }
+    for (const [hostId, canvas] of canvases) {
+      if (runs.has(hostId)) continue;
+      releaseGeom3DGl(canvas);
+      canvas.remove();
+      canvases.delete(hostId);
+    }
+    return { depthGroups, canvasHosts, runs, bakedOpacity };
+  }
+
+  private toGeom3DRunLayer(obj: ResolvedObject): Geom3DRunLayer {
+    const info = toGeom3DLayerInfo(obj);
+    if (info.webgl) {
+      // フォント未ロード等で 2D に落ちるレイヤーを host にすると、同じ canvas の他のレイヤーごと消える。
+      const props = obj.components[geom3dWebglComponentIndex(obj.components)]?.props ?? {};
+      info.webgl = obj.isNull !== true
+        && prepareGeom3DText(props, textComponentFont(props, this.fontCache), parseGeom3DParams(props)) !== null;
+    }
+    const color = obj.components[0]?.props["color"] as RGBA | undefined;
+    return {
+      ...info,
+      // camera は何も描かないので、まとまりを切る理由にならない。
+      transparentToChain: info.transparentToChain || obj.components.every((c) => c.type === "camera" || c.type === "audio"),
+      mergeable:
+        this.mergeGeom3DLayers
+        && info.webgl
+        && obj.components.length === 1
+        && obj.blendMode === "normal"
+        && obj.isAdjustment !== true
+        && obj.trackMatte === undefined
+        && obj.isTrackMatteSource !== true
+        && !(obj.effects ?? []).some((e) => e.enabled)
+        && (color?.a ?? 1) >= 1,
+    };
+  }
+
+  /** 3D レイヤー 1 つを描くための文脈。どの canvas に、どの depth グループで描くかを含む。 */
+  private geom3dContext(
+    plan: Geom3DFramePlan,
+    obj: ResolvedObject,
+    cameraPre: Mat4 | null,
+    fov: number | null,
+    compW: number,
+    compH: number,
+  ): Geom3DCameraContext {
+    // §6.5b: 2D 層（threeD=false）はカメラ免除 — CSS 側の objectWorldTransformWithCamera と同じ規約を
+    // GL の mvp にも適用する（でないと 3D OFF の extrude text だけカメラに捕まる）。
+    const use3D = obj.threeD === true;
+    const hostId = plan.canvasHosts.get(obj.id);
+    return {
+      cameraPre: use3D ? cameraPre : null,
+      fov: use3D ? fov : null,
+      world: obj.worldTransform,
+      compW,
+      compH,
+      run: hostId ? plan.runs.get(hostId) ?? null : null,
+      isHost: hostId === obj.id,
+      depthGroup: plan.depthGroups.get(obj.id),
+      opacity: plan.bakedOpacity.get(obj.id),
+    };
   }
 
   /**
@@ -683,7 +863,7 @@ export class DomRenderer implements Renderer {
     for (const canvas of root.querySelectorAll(`canvas.${PACKED_ALPHA_CANVAS_CLASS}`)) {
       if (canvas instanceof HTMLCanvasElement) releasePackedAlphaGlCompositor(canvas);
     }
-    // §5.5f geom3d — オブジェクト削除時に per-layer WebGL context を明示解放（リーク防止）。
+    // §5.5f geom3d — オブジェクト削除時に canvas の画素メモリを明示解放。
     for (const canvas of root.querySelectorAll(`canvas.${GEOM3D_CANVAS_CLASS}`)) {
       if (canvas instanceof HTMLCanvasElement) releaseGeom3DGl(canvas);
     }
@@ -706,9 +886,32 @@ export class DomRenderer implements Renderer {
     }
   }
 
-  /** §11.4 同一アセットの空き `<video>` をプールから1つ取り出す（無ければ null）。 */
-  private acquireVideoFromPool(assetId: string): HTMLVideoElement | null {
-    const el = this.videoPool.acquire(assetId);
+  /** §11.4 画面から外れるネスト comp 配下の `<video>` もプールへ退避する（live 専用）。 */
+  private stashNestedVideos(root: Element): HTMLVideoElement[] {
+    // split alpha の mask 動画も同じ asset 名を持つが、中身は別の絵なので退避しない。
+    const videos = [...root.querySelectorAll<HTMLVideoElement>(`video[data-mafter-video-asset]:not(.${SPLIT_ALPHA_VIDEO_CLASS})`)];
+    for (const el of videos) {
+      el.remove();
+      this.videoPool.stash(el.dataset.mafterVideoAsset!, el);
+    }
+    return videos;
+  }
+
+  /**
+   * §11.4 同一アセットの空き `<video>` をプールから1つ取り出す（無ければ null）。
+   * 途切れず続く要素 → 読み出し位置が targetSec に近い要素（先読み済み）の順に選ぶ。
+   */
+  private acquireVideoFromPool(assetId: string, targetSec: number, frame: Frame, fps: number): HTMLVideoElement | null {
+    const el = this.videoPool.acquire(assetId, (v) => {
+      const prevSec = v.dataset.mafterTargetSec;
+      const prevFrame = v.dataset.mafterTargetFrame;
+      const continues = isSourceContinuousAcrossCut(
+        prevSec === undefined ? undefined : Number(prevSec),
+        prevFrame === undefined ? undefined : Number(prevFrame),
+        targetSec, frame, fps,
+      );
+      return continues ? -1 : Math.abs(v.currentTime - targetSec);
+    });
     if (!el) return null;
     for (const [objectId, tracked] of this.lookaheadVideos) {
       if (tracked === el) {
@@ -743,13 +946,8 @@ export class DomRenderer implements Renderer {
 
   private getActiveVideoAssetIds(): Set<string> {
     const ids = new Set<string>();
-    for (const entry of this.entries.values()) {
-      for (const el of entry.children) {
-        if (el instanceof HTMLVideoElement) {
-          const assetId = el.dataset.mafterVideoAsset;
-          if (assetId) ids.add(assetId);
-        }
-      }
+    for (const el of this.root?.querySelectorAll<HTMLVideoElement>("video[data-mafter-video-asset]") ?? []) {
+      ids.add(el.dataset.mafterVideoAsset!);
     }
     return ids;
   }
@@ -785,9 +983,10 @@ export class DomRenderer implements Renderer {
     if (!clips || clips.length === 0) return;
     const fps = this.currentComp?.fps ?? 30;
     const targets = computeVideoLookaheadWarmupTargets(frame, fps, clips, {
+      lookaheadFrames: Math.round(fps * LOOKAHEAD_SEC),
       activeAssetIds: this.getActiveVideoAssetIds(),
       loop: this.previewLoop,
-    });
+    }).slice(0, MAX_LOOKAHEAD_VIDEOS);
     const wanted = new Set(targets.map((t) => t.objectId));
 
     for (const objectId of [...this.lookaheadVideos.keys()]) {
@@ -805,7 +1004,6 @@ export class DomRenderer implements Renderer {
     for (const t of targets) {
       if (t.reason !== "loop" && this.entries.has(t.objectId)) continue;
       if (this.lookaheadVideos.has(t.objectId)) continue;
-      if (this.videoPool.has(t.assetId)) continue;
 
       const clip = clips.find((c) => c.objectId === t.objectId);
       const quality = normalizeFootageQuality(clip?.footageQuality);
@@ -824,13 +1022,22 @@ export class DomRenderer implements Renderer {
       const src = this.imageCache.getUrlForQuality(t.assetId, effQuality) ?? "";
       if (!src) continue;
 
-      const video = document.createElement("video");
-      video.controls = false;
-      video.style.cssText = "position:absolute;top:0;left:0;pointer-events:none";
-      video.muted = true;
-      video.playsInline = true;
-      video.preload = "auto";
-      video.src = src;
+      // 使い終わった同じ素材の要素があれば、読み込み直さずに頭出しだけする。
+      const warming = new Set(this.lookaheadVideos.values());
+      const idle = this.videoPool.acquire(t.assetId, (v) =>
+        warming.has(v) || v.getAttribute("src") !== src ? Infinity : Math.abs(v.currentTime - t.targetSec));
+      let video: HTMLVideoElement;
+      if (idle && !warming.has(idle) && idle.getAttribute("src") === src) {
+        video = idle;
+      } else {
+        if (idle) this.videoPool.stash(t.assetId, idle);
+        video = createComponentEl("video") as HTMLVideoElement;
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = "auto";
+        video.src = src;
+      }
+      delete video.dataset.mafterTargetFrame;
       video.dataset.mafterVideoAsset = t.assetId;
       video.dataset.mafterTargetSec = String(t.targetSec);
       video.dataset.mafterLookaheadObjectId = t.objectId;
@@ -838,14 +1045,8 @@ export class DomRenderer implements Renderer {
       this.lookaheadVideos.set(t.objectId, video);
       this.videoPool.stash(t.assetId, video);
 
-      void ensureVideosPrimed([
-        {
-          assetId: t.assetId,
-          targetSec: t.targetSec,
-          fps,
-          prime: () => primeVideoElement(video, t.targetSec, fps),
-        },
-      ]).catch(() => {
+      // primed 記録（asset@frame）は使わない: 別の要素が前に頭出し済みでも、この要素はまだ。
+      void primeVideoElement(video, t.targetSec, fps).catch(() => {
         /* best-effort */
       });
     }
@@ -865,7 +1066,7 @@ export class DomRenderer implements Renderer {
     if (!assetId) return null;
     const trimStart = (props["trimStart"] as number | undefined) ?? 0;
     const targetSec = Math.max(0, (frame - hostInPoint) / fps + trimStart / fps);
-    const candidate = this.acquireVideoFromPool(assetId);
+    const candidate = this.acquireVideoFromPool(assetId, targetSec, frame, fps);
     if (!candidate) return null;
     if (!isVideoReadyAtTarget(candidate, targetSec, fps)) {
       this.videoPool.stash(assetId, candidate);
@@ -874,16 +1075,11 @@ export class DomRenderer implements Renderer {
       return null;
     }
 
-    try {
-      current.muted = true;
-      if (!current.paused) current.pause();
-    } catch {
-      /* pause best-effort */
-    }
     if (current.parentNode) current.parentNode.replaceChild(candidate, current);
     else entry.contentRoot.appendChild(candidate);
     entry.children[childIndex] = candidate;
-    this.teardownVideoElement(current);
+    // 次の折り返しで頭出しし直して使う（読み込み直さない）。音は quiescePooledVideos が止める。
+    this.videoPool.stash(assetId, current);
     return candidate;
   }
 
@@ -975,7 +1171,7 @@ export class DomRenderer implements Renderer {
       // A layer whose asset never resolved to a URL has no source at all. It can never reach any
       // target, so treat it as a failure rather than waiting out the decode budget on it.
       if (!video.getAttribute("src")) return false;
-      const target = Number(raw);
+      const target = clampToMediaEnd(Number(raw), video.duration, fps);
       if (!Number.isFinite(target)) continue;
       if (Math.abs(video.currentTime - target) > tolerance) return false;
       // currentTime だけでは足りない: seek は反映されているのに復号済みフレームがまだ無い状態
@@ -1161,10 +1357,11 @@ export class DomRenderer implements Renderer {
       const targetSec = Number(rawT);
       if (!Number.isFinite(targetSec)) return;
       const duration = Number(video.duration);
+      // seek 中の currentTime は「行き先」で、絵はまだ出ていない。遅れとして数える。
       samples.push({
         targetSec,
-        currentTimeSec: video.currentTime,
-        presentedSec: getPresentedMediaTimeSec(video) ?? undefined,
+        currentTimeSec: video.seeking ? targetSec - 1 : video.currentTime,
+        presentedSec: video.seeking ? undefined : getPresentedMediaTimeSec(video) ?? undefined,
         paused: video.paused,
         ended: video.ended,
         error: video.error !== null,
@@ -1176,7 +1373,7 @@ export class DomRenderer implements Renderer {
       pushSample(video, "primary");
       // §16.2 split alpha: color と alpha は独立デコード（ビットレート差が大きい）ので個別に
       // サンプルするが、companion（見えない mask ストリーム）は role: "companion" として区別する。
-      // comp 全体の holdTimeline/pauseVideo 判定（呼び出し側で primary のみに絞る）からは除外し、
+      // comp 全体の holdTimeline 判定（呼び出し側で primary のみに絞る）からは除外し、
       // per-element の resync（syncVideoElementTime）にのみ委ねる。
       const alpha = findSplitAlphaVideo(video);
       if (alpha) pushSample(alpha, "companion");
@@ -1301,7 +1498,7 @@ export class DomRenderer implements Renderer {
     // §6.5b/§5.4b 3D 層（threeD）のみカメラ view を per-object で焼く（root perspective を受けて
     // dolly/zoom が効く）。2D 層は素の worldTransform = カメラ免除（AE 準拠, z=0 で perspective 無歪み）。
     const xform = objectWorldTransformWithCamera(this.cameraPre, obj);
-    const opacity = shouldForceOpaqueForDither(obj.effects, obj.opacity)
+    const opacity = this.geom3dPlan.bakedOpacity.has(obj.id) || shouldForceOpaqueForDither(obj.effects, obj.opacity)
       ? "1"
       : String(obj.opacity);
 
@@ -1406,7 +1603,13 @@ export class DomRenderer implements Renderer {
         const assetId = c.type === "video" ? (c.props["asset"] as string | undefined) : undefined;
         const el =
           assetId && assetId !== ""
-            ? (this.acquireVideoFromPool(assetId) ?? createComponentEl("video"))
+            ? (this.acquireVideoFromPool(
+                assetId,
+                (frame - ((c.props["_hostInPoint"] as number | undefined) ?? 0)
+                  + ((c.props["trimStart"] as number | undefined) ?? 0)) / (this.currentComp?.fps ?? 30),
+                frame,
+                this.currentComp?.fps ?? 30,
+              ) ?? createComponentEl("video"))
             : createComponentEl(c.type);
         contentRoot.appendChild(el);
         return el;
@@ -1427,24 +1630,8 @@ export class DomRenderer implements Renderer {
           forceSeek = true;
         }
         const persistentlyMuted = this.persistentlyMutedVideoIds?.has(obj.id) ?? false;
-        // §6.5b: 2D 層（threeD=false）はカメラ免除 — CSS 側の objectWorldTransformWithCamera と同じ規約を
-        // GL の mvp にも適用する（でないと 3D OFF の extrude text だけカメラに捕まる）。
-        const use3D = obj.threeD === true;
-        // §5.5f-1 canvas 共有: メンバーは host の canvas へ描く。host の el がまだ処理されていなくても
-        // （host は zOrder が上＝このループでは後）canvas は先に作れる — 描画に DOM 接続は要らず、
-        // host が自分の番で adopt するのでペイント前には必ず正しい z-index の div に載る。
-        const geom3dHostId = this.geom3dHosts.get(obj.id);
-        const geom3dCamera = {
-          cameraPre: use3D ? this.cameraPre : null,
-          fov: use3D ? this.cameraFov : null,
-          world: obj.worldTransform,
-          compW,
-          compH,
-          canvas: geom3dHostId ? this.ensureGeom3DGroupCanvas(geom3dHostId) : null,
-          isHost: geom3dHostId === obj.id,
-          clearedCanvases: this.geom3dClearedCanvases,
-        };
-        updateComponentEl(el, c.type, c.props, this.textQuality, this.fontCache, this.imageCache, frame, hostInPoint, fps, this.previewVideoPlayback, this.exportVideoStep, forceSeek, this.playbackPauseForSync, this.muteVideoPlayback, this.playbackRateForSync, persistentlyMuted, geom3dCamera);
+        const geom3dCamera = this.geom3dContext(this.geom3dPlan, obj, this.cameraPre, this.cameraFov, compW, compH);
+        updateComponentEl(el, c.type, c.props, this.textQuality, this.fontCache, this.imageCache, frame, hostInPoint, fps, this.previewVideoPlayback, this.exportVideoStep, forceSeek, this.muteVideoPlayback, this.timelineRunsFree, persistentlyMuted, geom3dCamera);
       }
 
       // Plugin component: registry から ComponentDef.render を呼ぶ（組み込み型は未登録でスキップ）
@@ -1654,8 +1841,10 @@ export class DomRenderer implements Renderer {
       entry.exportChain = {
         preFilterStr: preTokens.join(" "),
         preSvgFilters,
+        preFilterEffects: chain.preFilterEffects,
         postFilterStr: postTokens.join(" "),
         postSvgFilters,
+        postFilterEffects: chain.postFilterEffects,
         rasterChain,
         region: {
           fxLayerW: entry.fxLayerW,
@@ -2211,6 +2400,7 @@ export class DomRenderer implements Renderer {
   private pendingTimelineComps: Map<string, TimelineComposition> | null = null;
 
   setTimelineComps(comps: Map<string, TimelineComposition>): void {
+    this.compsWithVideo = new WeakMap();
     this.pendingTimelineComps = comps;
     this.nestedEvaluatorEpoch++;
   }
@@ -2276,7 +2466,7 @@ export class DomRenderer implements Renderer {
     if (!isCompNestDepthAllowed(depth)) return;
 
     // §28.11 — ラスター化対象のネスト comp は comp 単位画像（blob URL）で描く。
-    if (this.nestedCompRasterizer?.isRasterized(childComp.id)) {
+    if (!this.mediaOnly && this.nestedCompRasterizer?.isRasterized(childComp.id)) {
       this.renderNestedCompRaster(container, childComp, childFrame);
       return;
     }
@@ -2305,9 +2495,10 @@ export class DomRenderer implements Renderer {
 
     // §23.3b: 子 comp の expression を評価するため comp 固有の evaluator を渡す。
     // 渡さないと nested comp 内の wiggle 等が静的化し、opacity/effect param も動かない。
-    const childScene = resolve(childComp, childFrame, {
+    const resolvedChild = resolve(childComp, childFrame, {
       expressions: this.pendingCompEvaluators?.get(childComp.id),
     });
+    const childScene = this.mediaOnly ? this.mediaScene(resolvedChild) : resolvedChild;
     // §23.3a: isolation:isolate で内部ブレンドを precomp 内に閉じる（AE collapse OFF 相当）。
     // これで mix-blend-mode が外側へ漏れず、export の単一 capture でも内部ブレンドがネイティブに焼ける。
     const containerStyle = container.style;
@@ -2344,30 +2535,24 @@ export class DomRenderer implements Renderer {
     }
     const seenObjIds = new Set<ObjectId>();
     for (const obj of childScene.objects) seenObjIds.add(obj.id);
+    // §11.4 離脱する <video> は、入場側が引き継げるように先にプールへ退避する（トップレベルと同じ順序）。
+    const stashedVideos = new Set<HTMLElement>();
     for (const [id, wrapperDiv] of wrappers) {
       if (seenObjIds.has(id)) continue;
+      if (!this.exportVideoStep) for (const el of this.stashNestedVideos(wrapperDiv)) stashedVideos.add(el);
       this.releaseAlphaGlCompositorsUnder(wrapperDiv);
       wrapperDiv.remove();
       wrappers.delete(id);
     }
 
-    // §5.5f-1 canvas 共有はネストでも効かせる（トップレベルと同じ純関数で host を解く）。
-    // 効かせないと per-layer 1 context のままで、3D text を十数枚積んだ precomp を親から呼んだ瞬間に
-    // Chrome の同時 WebGL context 上限（~16）を超え、古い context から黙って破棄＝ちらつく。
-    const geom3dHosts = resolveGeom3DCanvasHosts(childScene.objects.map(toGeom3DLayerInfo));
+    // §5.5f-1/-2 canvas のまとめ方はネストでもトップレベルと同じ規則で決める。
     let geom3dGroups = this.nestedGeom3dGroups.get(container);
     if (!geom3dGroups) {
       geom3dGroups = new Map<string, HTMLCanvasElement>();
       this.nestedGeom3dGroups.set(container, geom3dGroups);
     }
-    const liveGeom3dHosts = new Set(geom3dHosts.values());
-    for (const [hostId, canvas] of geom3dGroups) {
-      if (liveGeom3dHosts.has(hostId)) continue;
-      releaseGeom3DGl(canvas);
-      canvas.remove();
-      geom3dGroups.delete(hostId);
-    }
-    const geom3dCleared = new Set<HTMLCanvasElement>();
+    // ネストは親で拡大されうるので、表示倍率に合わせた縮小はしない。
+    const geom3dPlan = this.planGeom3D(childScene, geom3dGroups, null);
     // §23.3d export — この comp（再帰的に）に調整レイヤーがあれば子座標系で1枚へ確定する必要がある。
     let needsComposite = false;
     let orderCursor: ChildNode | null = container.firstChild;
@@ -2388,7 +2573,7 @@ export class DomRenderer implements Renderer {
       const touchedChildren = new Set<ChildNode>();
       const xform = objectWorldTransformWithCamera(cameraPre, obj);
       const isAdj = obj.isAdjustment === true;
-      const nestedOpacity = shouldForceOpaqueForDither(obj.effects, obj.opacity)
+      const nestedOpacity = geom3dPlan.bakedOpacity.has(obj.id) || shouldForceOpaqueForDither(obj.effects, obj.opacity)
         ? "1"
         : String(obj.opacity);
       const transform = mat4ToCss(xform);
@@ -2455,9 +2640,19 @@ export class DomRenderer implements Renderer {
           // 2D=clearGeom3DCanvas+applyTextEl、video: src/seek/syncVideoElementTime）ため、
           // 再利用しても描画結果は変わらない。他型は従来どおり毎フレーム新規。
           const persistsAcrossFrames = c.type === "text" || c.type === "video";
-          const el = (persistsAcrossFrames ? prevEls.get(reuseKey) : undefined) ?? createComponentEl(c.type);
-          if (persistsAcrossFrames) nextEls.set(reuseKey, el);
           const hostInPoint = (c.props["_hostInPoint"] as number | undefined) ?? 0;
+          const pooledAsset = c.type === "video" && !this.exportVideoStep ? c.props["asset"] : undefined;
+          const el = (persistsAcrossFrames ? prevEls.get(reuseKey) : undefined)
+            ?? (typeof pooledAsset === "string" && pooledAsset !== ""
+              ? this.acquireVideoFromPool(
+                  pooledAsset,
+                  (childFrame - hostInPoint + ((c.props["trimStart"] as number | undefined) ?? 0)) / childComp.fps,
+                  childFrame,
+                  childComp.fps,
+                )
+              : null)
+            ?? createComponentEl(c.type);
+          if (persistsAcrossFrames) nextEls.set(reuseKey, el);
           // §16.2 split alpha: ensureSplitAlphaCompanion は video.parentElement に依存するため、
           // updateComponentEl より先に append する（順序を変えると nested comp 内の split alpha
           // video が「parent なし」で例外を投げる）。
@@ -2467,23 +2662,10 @@ export class DomRenderer implements Renderer {
           // §5.5f/§23.3b: ネスト comp でも 3D-extrude text を実投影する。カメラ・comp 寸法は
           // 「子 comp のもの」を渡す — precomp 内の 3D は子の座標系で解決され、外側の変換は
           // container 側の CSS transform が担う（AE collapse OFF 相当）。
-          const nestedHostId = geom3dHosts.get(obj.id);
-          let nestedGroupCanvas: HTMLCanvasElement | null = null;
-          if (nestedHostId) {
-            nestedGroupCanvas = geom3dGroups.get(nestedHostId) ?? createGeom3DCanvas();
-            geom3dGroups.set(nestedHostId, nestedGroupCanvas);
-          }
-          const nestedGeom3dCamera = {
-            cameraPre: obj.threeD === true ? cameraPre : null,
-            fov: obj.threeD === true ? (childScene.camera?.fov ?? null) : null,
-            world: obj.worldTransform,
-            compW: childComp.width,
-            compH: childComp.height,
-            canvas: nestedGroupCanvas,
-            isHost: nestedHostId === obj.id,
-            clearedCanvases: geom3dCleared,
-          };
-          updateComponentEl(el, c.type, c.props, this.textQuality, this.fontCache, this.imageCache, childFrame, hostInPoint, childComp.fps, this.previewVideoPlayback, this.exportVideoStep, false, this.playbackPauseForSync, this.muteVideoPlayback, this.playbackRateForSync, nestedPersistentlyMuted, nestedGeom3dCamera);
+          const nestedGeom3dCamera = this.geom3dContext(
+            geom3dPlan, obj, cameraPre, childScene.camera?.fov ?? null, childComp.width, childComp.height,
+          );
+          updateComponentEl(el, c.type, c.props, this.textQuality, this.fontCache, this.imageCache, childFrame, hostInPoint, childComp.fps, this.previewVideoPlayback, this.exportVideoStep, false, this.muteVideoPlayback, this.timelineRunsFree, nestedPersistentlyMuted, nestedGeom3dCamera);
         }
       }
       // WP-2: このフレーム touch しなかった旧子要素を除去する（isAdj トグルで content div から
@@ -2519,8 +2701,10 @@ export class DomRenderer implements Renderer {
           exportChain = {
             preFilterStr: ec.preTokens.join(" "),
             preSvgFilters: ec.preSvgFilters,
+            preFilterEffects: ec.preFilterEffects,
             postFilterStr: ec.postTokens.join(" "),
             postSvgFilters: ec.postSvgFilters,
+            postFilterEffects: ec.postFilterEffects,
             rasterChain: ec.rasterChain,
             region: {
               fxLayerW: Math.max(1, Math.round(childComp.width)),
@@ -2549,7 +2733,7 @@ export class DomRenderer implements Renderer {
 
     // 今フレーム使われなかった持ち越し el（レイヤー削除・3D OFF・型変更）は明示的に解放する。
     for (const [key, el] of prevEls) {
-      if (nextEls.get(key) === el) continue;
+      if (nextEls.get(key) === el || stashedVideos.has(el)) continue;
       this.releaseAlphaGlCompositorsUnder(el);
       if (el instanceof HTMLVideoElement) this.teardownVideoElement(el);
     }
@@ -2750,6 +2934,13 @@ function clearAlphaRemnants(parent: ParentNode, keep: "split" | "packed" | "none
   }
 }
 
+/** text component が指定するフォントのアウトライン（system フォントや未ロード時は null）。 */
+function textComponentFont(props: Record<string, unknown>, fontCache: FontOutlineCache | null) {
+  const family = typeof props["font"] === "string" ? props["font"] : "sans-serif";
+  const weight = typeof props["weight"] === "number" ? props["weight"] : 400;
+  return fontCache?.getFont(family, weight) ?? null;
+}
+
 function updateComponentEl(
   el: HTMLElement,
   type: string,
@@ -2763,9 +2954,8 @@ function updateComponentEl(
   previewVideoPlayback = false,
   exportVideoStep = false,
   forceSeek = false,
-  pauseForSync = false,
   muteVideoPlayback = false,
-  playbackRateForSync = 1,
+  timelineRunsFree = false,
   /** fix-plan-v2plus (bundle 専用): 音声抽出済み video は gesture unmute 後も常時ミュート維持。 */
   persistentlyMuted = false,
   /** §5.5f 3D-extrude text の実 MVP 投影に必要なカメラ/world/comp サイズ（text 以外は未使用）。 */
@@ -2836,9 +3026,7 @@ function updateComponentEl(
       break;
     }
     case "text": {
-      const fontFamily = typeof props["font"] === "string" ? props["font"] : "sans-serif";
-      const fontWeight = typeof props["weight"] === "number" ? props["weight"] : 400;
-      const font = fontCache?.getFont(fontFamily, fontWeight) ?? null;
+      const font = textComponentFont(props, fontCache);
       // §5.5f 3D 押し出し（実 MVP 投影・非破壊トグル）。system フォント（アウトライン抽出不可）
       // またはメッシュ生成失敗、あるいは geom3dCamera 未提供のときは既存 2D 描画へフォールバック
       // する（§26.4.1 と同じ制約）。ネスト comp も §23.3b で子 comp のカメラを渡す＝3D のまま描く。
@@ -2926,9 +3114,9 @@ function updateComponentEl(
         playbackMode: previewVideoPlayback,
         exportStep: exportVideoStep,
         forceSeek: cutSeek,
-        pauseForSync: previewVideoPlayback && pauseForSync,
+        compensateSeek: timelineRunsFree,
         forceMuted: muteVideoPlayback || persistentlyMuted,
-        playbackRateForSync,
+        presentedSec: getPresentedMediaTimeSec(video) ?? undefined,
       });
       if (exportVideoStep) {
         video.setAttribute(EXPORT_VIDEO_TARGET_ATTR, String(t));
@@ -2965,14 +3153,13 @@ function updateComponentEl(
           playbackMode: previewVideoPlayback,
           exportStep: exportVideoStep,
           forceSeek: cutSeek,
-          pauseForSync: previewVideoPlayback && pauseForSync,
+          compensateSeek: timelineRunsFree,
           forceMuted: muteVideoPlayback || persistentlyMuted,
-          playbackRateForSync,
         });
-        // §16.2 genlock: 定常再生中（scrub/export/カット境界/映像先行pauseのいずれでもない）
+        // §16.2 genlock: 定常再生中（scrub/export/カット境界/pause のいずれでもない）
         // だけ、color の実 currentTime に合わせて alpha の playbackRate を穏やかに補正する。
         // それ以外（export の決定論 seek 等）は rate を必ず 1 に戻す（INV-2 非干渉）。
-        if (previewVideoPlayback && !cutSeek && !pauseForSync && !video.paused && !companion.alphaVideo.paused) {
+        if (previewVideoPlayback && !cutSeek && !video.paused && !companion.alphaVideo.paused) {
           applyAlphaGenlock(video, companion.alphaVideo);
         } else {
           resetAlphaGenlockRate(companion.alphaVideo);
