@@ -22,11 +22,11 @@ const KIND_BADGE = {
 } as const;
 
 /**
- * §5.5f — WebGL context を消費する canvas 数の表示（応急的な指標）。
+ * §5.5f — WebGL context 消費数の表示（応急的な指標）。
  *
  * Chrome の同時 WebGL context 上限は **1 ドキュメント ~16**。超えると古い context から黙って
  * 破棄され、**先に描いたレイヤーの絵が消える**（例外は飛ばない＝ユーザーには原因不明のバグに見える）。
- * `geom3d` は予算なしで per-layer 1 context を作るため、ここが上限へ効く主因。
+ * 3D text は全体で 1 context しか使わないので、上限へ効くのは透過動画（split / packed alpha）。
  *
  * 表示は project データからの**静的な目安**（実 context 数ではない）。frame 依存の in/out 点や
  * alpha video の予算超過時 CPU フォールバックは見ていないため、実数と一致しないことがある。
@@ -40,16 +40,16 @@ function GlBadge({ gl }: { gl: PipelineGlLayers }) {
       ? { bg: "#3a2f1a", color: "#e0c070" }
       : { bg: "#1a2f3a", color: "#7fc0e0" };
   const detail = [
-    `3D text ${gl.geom3d}`,
+    `3D text ${gl.geom3d} 枚`,
     gl.alphaVideo > 0 ? `透過動画 ${gl.alphaVideo}` : null,
   ].filter(Boolean).join(" / ");
   const title = over
-    ? `WebGL canvas ${gl.total}（${detail}）— ブラウザの同時 context 上限(~${WEBGL_CONTEXT_LIMIT})に達しています。`
-      + "古いレイヤーから描画が消える場合があります（3D Extrude を減らす / canvas 共有する / precomp を pre-render してください）"
+    ? `WebGL context ${gl.total}（${detail}）— ブラウザの同時 context 上限(~${WEBGL_CONTEXT_LIMIT})に達しています。`
+      + "古いレイヤーから描画が消える場合があります（透過動画を減らす / precomp を pre-render してください）"
     : near
-      ? `WebGL canvas ${gl.total}（${detail}）— 上限(~${WEBGL_CONTEXT_LIMIT})が近づいています。`
+      ? `WebGL context ${gl.total}（${detail}）— 上限(~${WEBGL_CONTEXT_LIMIT})が近づいています。`
         + "超えると古いレイヤーの描画が消える場合があります"
-      : `WebGL canvas ${gl.total}（${detail}）— 上限 ~${WEBGL_CONTEXT_LIMIT}。canvas 共有したレイヤー群は 1 canvas。precomp の中身も再帰カウント（静的な目安）`;
+      : `WebGL context ${gl.total}（${detail}）— 上限 ~${WEBGL_CONTEXT_LIMIT}。3D text は何枚あっても 1。precomp の中身も再帰カウント（静的な目安）`;
   return (
     <span
       title={title}

@@ -51,6 +51,70 @@ export function resolveGeom3DCanvasHosts(layers: readonly Geom3DLayerInfo[]): Ma
   return hosts;
 }
 
+/** §5.5f-2 まとめ描きの判定に必要な情報。 */
+export interface Geom3DRunLayer extends Geom3DLayerInfo {
+  /** effect・blend・matte が無く、GL の中で重ねても DOM で重ねても同じ結果になるレイヤーか。 */
+  mergeable: boolean;
+}
+
+export interface Geom3DRunPlan {
+  /** WebGL レイヤー id → 実際に canvas を宿すレイヤー id（まとめたグループの最上位）。 */
+  canvasHosts: Map<string, string>;
+  /** 2 グループ以上がまとまった canvas の host id。メンバーの opacity は GL 側で掛ける。 */
+  merged: Set<string>;
+}
+
+/**
+ * §5.5f-2 重なり順で連続する 3D レイヤーを 1 枚の canvas にまとめる（純関数）。
+ *
+ * §5.5f-1 の共有（depth も共有＝相互貫入）とは別物で、こちらは**見た目を変えない**。グループの境目で
+ * depth を捨てるので、別々の canvas を重ねたのと同じ前後関係になる。間に描画レイヤーが挟まる、または
+ * mergeable でないレイヤーが来たらそこで切る。
+ */
+export function planGeom3DRuns(
+  layers: readonly Geom3DRunLayer[],
+  hosts: ReadonlyMap<string, string>,
+): Geom3DRunPlan {
+  const canvasHosts = new Map<string, string>();
+  const merged = new Set<string>();
+  const groupMergeable = new Map<string, boolean>();
+  for (const l of layers) {
+    const host = hosts.get(l.id);
+    if (host !== undefined) groupMergeable.set(host, (groupMergeable.get(host) ?? true) && l.mergeable);
+  }
+
+  let run: string[] = [];
+  let runGroups = new Set<string>();
+  const close = () => {
+    const top = run[run.length - 1];
+    if (top !== undefined) {
+      for (const id of run) canvasHosts.set(id, top);
+      if (runGroups.size > 1) merged.add(top);
+    }
+    run = [];
+    runGroups = new Set();
+  };
+  for (const l of [...layers].sort(byDrawOrder)) {
+    const host = hosts.get(l.id);
+    if (host === undefined) {
+      if (!l.transparentToChain) close();
+      continue;
+    }
+    if (groupMergeable.get(host) !== true) {
+      // 共有グループのメンバーは連続しているので、同じ host の間は切らない。
+      if (!runGroups.has(host)) close();
+      run.push(l.id);
+      runGroups.add(host);
+      if (l.id === host) close();
+      continue;
+    }
+    run.push(l.id);
+    runGroups.add(host);
+  }
+  close();
+  return { canvasHosts, merged };
+}
+
 /** §5.5f-1 チェーン探索で透過する層か（Null / 全 component が audio）。 */
 export function isTransparentToGeom3DChain(
   isNull: boolean | undefined,
