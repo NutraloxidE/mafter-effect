@@ -127,6 +127,47 @@ try {
   await page.waitForFunction(() => [...document.querySelectorAll("img")].some((i) => i.naturalWidth === 64));
   ok("開く: レイヤーと画像が戻る");
 
+  // 32MB 以上は OPFS の写しから再生する。末尾に free box を足して大きくした mp4 を使う。
+  const pad = Buffer.alloc(40 * 1024 * 1024);
+  pad.writeUInt32BE(pad.length, 0);
+  pad.write("free", 4, "latin1");
+  const source = path.join(import.meta.dirname, "for-debug-data", "video_test.mp4");
+  const big = path.join(work, "big.mp4");
+  await writeFile(big, Buffer.concat([await readFile(source), pad]));
+  await page.locator('input[accept^="video/"]').setInputFiles(big);
+  await until(async () => (await state()).project.assets.some((x) => x.kind === "video"), "動画の取り込み");
+  const videoPath = (await state()).project.assets.find((x) => x.kind === "video").path;
+  const copies = () => page.evaluate(async () => {
+    const cache = await (await navigator.storage.getDirectory()).getDirectoryHandle("media-cache");
+    const names = [];
+    for await (const [ns, dir] of cache.entries()) {
+      if (ns.startsWith("folder-")) for await (const name of dir.keys()) names.push(decodeURIComponent(name));
+    }
+    return names;
+  });
+  const videoShown = () => page.waitForFunction(() => [...document.querySelectorAll("video")].some((v) => v.readyState >= 2 && v.videoWidth > 0));
+  const reopen = async () => {
+    await choose(a);
+    await click(/^📂/);
+    await until(async () => (await state()).folder === a && !(await page.locator('[role="status"]', { hasText: "開いています" }).count()), "開き直し");
+  };
+  await app.close();
+  await launch();
+  await videoShown();
+  const first = await copies();
+  assert.equal(first.length, 1);
+  assert.ok(first[0].startsWith(`${videoPath}@`));
+  await app.close();
+  await writeFile(path.join(a, ...videoPath.split("/")), Buffer.concat([await readFile(big), Buffer.from([0, 0, 0, 8, 0x66, 0x72, 0x65, 0x65])]));
+  await launch();
+  await videoShown();
+  const second = await copies();
+  assert.equal(second.length, 1);
+  assert.notEqual(second[0], first[0]);
+  await reopen();
+  await locationIs(a);
+  ok("大きい動画: 再生でき、アプリの外で差し替えても古い写しを使わない");
+
   // 直後に終了しても、書き終えてから落ちる。
   await addText("終了直前");
   await app.close();

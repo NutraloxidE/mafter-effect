@@ -99,16 +99,22 @@ export class NodeFs implements FileSystem {
   }
 
   async exists(p: string): Promise<boolean> {
+    return (await this.stat(p)) !== null;
+  }
+
+  /** ファイルの大きさと更新時刻。無ければ null。 */
+  async stat(p: string): Promise<{ size: number; mtimeMs: number } | null> {
     const key = this.key(p);
     await this.idle();
     try {
-      return (await stat(await this.locate(key))).isFile();
+      const s = await stat(await this.locate(key));
+      return s.isFile() ? { size: s.size, mtimeMs: s.mtimeMs } : null;
     } catch (e) {
       if (errorCode(e) === "ENOENT" || errorCode(e) === "ENOTDIR") {
         // フォルダー自体が消えた（USB を抜いた等）ときに「ファイルが無い」と答えると、
         // 呼び出し側が新規プロジェクトとして扱ってしまう。
         await stat(this.root);
-        return false;
+        return null;
       }
       throw e;
     }

@@ -115,7 +115,7 @@ import {
   presetScriptPath,
   type ExpressionPresetId,
 } from "./expressionPresets";
-import { bindExpressionFs } from "./expressionModuleHub";
+import { bindExpressionFs, clearExpressionModules } from "./expressionModuleHub";
 import { feedbackCollector } from "./feedbackCollector";
 import { duplicateProjectEntries as buildDuplicatedProjectEntries } from "./duplicateProjectEntries";
 import { unreferencedAssetFilePaths } from "./assetFileRefs";
@@ -155,6 +155,7 @@ async function copyFsDirectory(
 }
 
 bindExpressionFs(fs);
+fs.onReloaded(clearExpressionModules);
 const pluginLoader = new ModuleLoader(fs);
 
 /**

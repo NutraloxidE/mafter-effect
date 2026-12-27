@@ -3,6 +3,8 @@ import type { FileSystem } from "./FileSystem";
 /** FileSystem に含めない、実装ごとの任意メソッド（§11.1）。 */
 export interface FsExtras {
   readBatch?(paths: string[]): Promise<Map<string, Uint8Array>>;
+  /** 再生用に素材を読む。大きい物はディスク上の File、無ければ null。 */
+  readMedia?(path: string): Promise<File | Uint8Array | null>;
 }
 
 /**
@@ -40,6 +42,12 @@ export class SwitchableFs implements FileSystem {
   exists(path: string): Promise<boolean> { return this.backend.exists(path); }
   delete(path: string): Promise<void> { return this.backend.delete(path); }
   mkdir(path: string): Promise<void> { return this.backend.mkdir(path); }
+
+  async readMedia(path: string): Promise<File | Uint8Array | null> {
+    const { backend } = this;
+    if (backend.readMedia) return backend.readMedia(path);
+    return (await backend.exists(path)) ? backend.read(path) : null;
+  }
 
   async readBatch(paths: string[]): Promise<Map<string, Uint8Array>> {
     const { backend } = this;

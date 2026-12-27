@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { app, dialog, ipcMain, type BrowserWindow } from "electron";
@@ -24,7 +24,13 @@ async function open(folderPath: string): Promise<DesktopFolder> {
     folders.set(...entry);
   }
   const [id, fs] = entry;
-  return { id, path: root, name: path.basename(root) || root, hasProject: await fs.exists(PROJECT_JSON) };
+  return {
+    id,
+    path: root,
+    name: path.basename(root) || root,
+    hasProject: await fs.exists(PROJECT_JSON),
+    cacheKey: createHash("sha256").update(root).digest("hex").slice(0, 32),
+  };
 }
 
 function folderFs(id: string): NodeFs {
@@ -68,6 +74,7 @@ export function registerProjectFolders(getWindow: () => BrowserWindow | null): v
   ipcMain.handle("folder:write", (_e, id: string, p: string, data: Uint8Array) => folderFs(id).write(p, data));
   ipcMain.handle("folder:list", (_e, id: string, dir: string) => folderFs(id).list(dir));
   ipcMain.handle("folder:exists", (_e, id: string, p: string) => folderFs(id).exists(p));
+  ipcMain.handle("folder:stat", (_e, id: string, p: string) => folderFs(id).stat(p));
   ipcMain.handle("folder:delete", (_e, id: string, p: string) => folderFs(id).delete(p));
 
   // 自動保存は完了を待たずに走るので、書き終える前にプロセスを落とさない。

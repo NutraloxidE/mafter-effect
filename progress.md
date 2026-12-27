@@ -1,6 +1,14 @@
 
 # Progress
 
+### 2026-12-27（Claude Code）— Electron 版で実フォルダーのプロジェクトを使えるようにする + ビルド修正
+
+- **実装**: spec §11.1 / §20.4c。`NodeFs`（main プロセス）+ `DesktopFolderFs`（IPC）+ `SwitchableFs`（エディタ共有の FS の中身を差し替える）。Project パネルに `ProjectFolderBar`。§5 型 / INV / project.json 不変。web 版の動作は不変。
+- **ビルド**: `ssh2`（デプロイ用スクリプトの依存）の native module を electron-builder が作り直そうとして、Linux からの Windows 版ビルドが失敗していた。実行時に使わないので `npmRebuild: false` とし、node_modules を同梱から外した（app.asar 87MB → 51MB）。
+- **検証**: `verify-electron-project-folder.mjs`（12 項目・パッケージ版は `ELECTRON_APP` で指定）。GitHub Actions の Windows / macOS でも PR ごとにビルドと同じ検証を行う（`electron-win.yml` / `electron-mac.yml`）。
+- **注意**: 新しく FS を使うコードは `store.getFs()` か `projectFs` を使う。`new IndexedDbFs("mafter-effect-fs")` を作ると、実フォルダーを開いているときに別の場所を読む。
+- **Next steps**: フォルダーの外部変更（git checkout など）の自動検知。
+
 ### 2026-12-25（Claude Code）— 描画の GPU 化 段階 2 の 1: 文字
 
 - **描き方の決定**: ユーザーの GTX 980 Ti で 5 方式を比較。200 文字で、大きめの画像を保持して縮小する方式が 0.32ms、毎フレーム描く従来相当が 11.07ms。輪郭方式は system font で使えず、msdf は形が崩れた。

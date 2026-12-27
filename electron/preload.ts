@@ -9,6 +9,7 @@ const projectFolders: DesktopProjectFolders = {
   write: (id, path, data) => ipcRenderer.invoke("folder:write", id, path, data),
   list: (id, dir) => ipcRenderer.invoke("folder:list", id, dir),
   exists: (id, path) => ipcRenderer.invoke("folder:exists", id, path),
+  stat: (id, path) => ipcRenderer.invoke("folder:stat", id, path),
   delete: (id, path) => ipcRenderer.invoke("folder:delete", id, path),
 };
 

@@ -4,6 +4,8 @@ export interface DesktopFolder {
   path: string;
   name: string;
   hasProject: boolean;
+  /** パスから決まる、起動をまたいで同じ値。写しの置き場所の名前に使う。 */
+  cacheKey: string;
 }
 
 /** §11.1 実フォルダーのプロジェクト。読み書きは main プロセスの NodeFs が行う。 */
@@ -18,6 +20,8 @@ export interface DesktopProjectFolders {
   write(id: string, path: string, data: Uint8Array): Promise<void>;
   list(id: string, dir: string): Promise<string[]>;
   exists(id: string, path: string): Promise<boolean>;
+  /** 無ければ null。 */
+  stat(id: string, path: string): Promise<{ size: number; mtimeMs: number } | null>;
   delete(id: string, path: string): Promise<void>;
 }
 

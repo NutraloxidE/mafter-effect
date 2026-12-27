@@ -1,7 +1,6 @@
 // Preview / store 共有の expression module loader。FS は store.getFs() と同一インスタンス。
 
 import type { FileSystem } from "../fs/FileSystem";
-import { projectFs } from "./projectFs";
 import { ExpressionEngine } from "../runtime/expressionEngine";
 import { ModuleLoader } from "../runtime/moduleLoader";
 
@@ -30,10 +29,7 @@ export function getExpressionModuleLoader(): ModuleLoader {
 }
 
 export function getPreviewExpressionEngine(): ExpressionEngine {
-  if (!expressionEngine) {
-    bindExpressionFs(projectFs);
-  }
-  return expressionEngine!;
+  return ensureHub();
 }
 
 export function invalidateExpressionPath(path: string): void {
@@ -42,5 +38,7 @@ export function invalidateExpressionPath(path: string): void {
   expressionEngine.invalidate(path);
 }
 
-// 別のプロジェクトや、外部で編集された脚本を、同じパスの古いモジュールのまま使わない。
-projectFs.onReloaded(() => expressionEngine?.clear());
+/** 別のプロジェクトや、外部で編集された脚本を、同じパスの古いモジュールのまま使わない。 */
+export function clearExpressionModules(): void {
+  expressionEngine?.clear();
+}

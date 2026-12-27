@@ -8,6 +8,9 @@
 
 import type { MediaCacheRequest, MediaCacheResponse } from "./mediaCache.worker";
 
+/** これ以上の素材は OPFS の File で渡す（§11.1）。小さい物は写しを作る手間とディスクのほうが高い。 */
+export const MEDIA_FILE_MIN_BYTES = 32 * 1024 * 1024;
+
 const ROOT_DIR = "media-cache";
 const WRITE_CHUNK = 8 * 1024 * 1024;
 
@@ -107,6 +110,26 @@ export class OpfsMediaCache {
     await dir?.removeEntry(encodeURIComponent(key));
   }
 
+  /** この名前空間のうち、prefix で始まる写しを keep 以外すべて捨てる。 */
+  async prune(prefix: string, keep: string | null): Promise<void> {
+    try {
+      const dir = await this.dir(false);
+      if (dir) await removeEntries(dir, (name) => name.startsWith(encodeURIComponent(prefix)) && name !== (keep && encodeURIComponent(keep)));
+    } catch {
+      /* 写しが無い */
+    }
+  }
+
+  /** prefix で始まる名前空間のうち、自分以外を丸ごと捨てる。 */
+  async pruneNamespaces(prefix: string): Promise<void> {
+    try {
+      const cache = await (await navigator.storage.getDirectory()).getDirectoryHandle(ROOT_DIR);
+      await removeEntries(cache, (name) => name.startsWith(encodeURIComponent(prefix)) && name !== encodeURIComponent(this.namespace));
+    } catch {
+      /* 写しが無い */
+    }
+  }
+
   /** 写しの作成と破棄が、別のタブや別インスタンスと重ならないようにする。 */
   async exclusive<T>(key: string, task: () => Promise<T>): Promise<T> {
     if (typeof navigator === "undefined" || !navigator.locks) return task();
@@ -119,6 +142,13 @@ export class OpfsMediaCache {
     const cache = await root.getDirectoryHandle(ROOT_DIR, { create });
     return cache.getDirectoryHandle(encodeURIComponent(this.namespace), { create });
   }
+}
+
+async function removeEntries(dir: FileSystemDirectoryHandle, match: (name: string) => boolean): Promise<void> {
+  const names: string[] = [];
+  // TS 5.6 の DOM 型に keys() が無い。
+  for await (const name of (dir as unknown as { keys(): AsyncIterable<string> }).keys()) if (match(name)) names.push(name);
+  for (const name of names) await dir.removeEntry(name, { recursive: true }).catch(() => { /* 使用中。次の機会に消える */ });
 }
 
 async function sameBytes(file: File, data: Uint8Array): Promise<boolean> {
