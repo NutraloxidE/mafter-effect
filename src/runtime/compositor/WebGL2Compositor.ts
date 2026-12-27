@@ -24,6 +24,7 @@ import type { BlendMode } from "../../core/schema";
 import type { ExportChain } from "../exportComposite";
 import type { RasterCompositor } from "./RasterCompositor";
 import { GpuFilterRunner, gpuFilterOps } from "./gpuFilters";
+import { TEXT_FRAGMENT_GLSL, TEXT_VERTEX_GLSL, gpuTextMode, recordGpuTextDraw, type GpuTextQuad } from "./gpuText";
 import { RetainedSourceCache, recordSourceUse } from "./retainedSourceCache";
 import { QUAD_FRAGMENT_GLSL, QUAD_VERTEX_GLSL, recordGpuQuadDraw, type GpuQuad } from "./gpuQuad";
 
@@ -261,6 +262,16 @@ interface QuadPass {
   uTex: WebGLUniformLocation | null;
 }
 
+interface TextPass {
+  program: WebGLProgram;
+  vao: WebGLVertexArrayObject;
+  uBounds: WebGLUniformLocation | null;
+  uSize: WebGLUniformLocation | null;
+  uInverse: WebGLUniformLocation | null;
+  uTex: WebGLUniformLocation | null;
+  uOpacity: WebGLUniformLocation | null;
+}
+
 interface GlState {
   canvas: HTMLCanvasElement;
   gl: WebGL2RenderingContext;
@@ -273,6 +284,7 @@ interface GlState {
   blend: BlendState | null;
   retained: RetainedSourceCache<WebGLTexture>;
   quadPass: QuadPass | null;
+  textPass: TextPass | null;
   filters: GpuFilterRunner | null;
   /** CPU で GL を実行する環境か（広い blur は Chrome の filter より遅い）。 */
   software: boolean;
@@ -364,6 +376,7 @@ function ensureState(): GlState | null {
       blend: null,
       retained: new RetainedSourceCache<WebGLTexture>((t) => gl.deleteTexture(t)),
       quadPass: null,
+      textPass: null,
       filters: null,
       software: isSoftwareGl(gl),
       maxTextureSize: gl.getParameter(gl.MAX_TEXTURE_SIZE) as number,
@@ -473,12 +486,29 @@ function ensureQuadPass(s: GlState): QuadPass {
   return s.quadPass;
 }
 
+function ensureTextPass(s: GlState): TextPass {
+  if (s.textPass) return s.textPass;
+  const { gl } = s;
+  const program = linkProgram(gl, TEXT_VERTEX_GLSL, TEXT_FRAGMENT_GLSL);
+  const vao = gl.createVertexArray();
+  if (!vao) throw new Error("createVertexArray failed");
+  const loc = (name: string) => gl.getUniformLocation(program, name);
+  return (s.textPass = {
+    program, vao,
+    uBounds: loc("uBounds"), uSize: loc("uSize"), uInverse: loc("uInverse"), uTex: loc("uTex"), uOpacity: loc("uOpacity"),
+  });
+}
+
 function disposeState(): void {
   if (!state) return;
   try {
     const { gl } = state;
     state.retained.clear();
     state.filters?.dispose();
+    if (state.textPass) {
+      gl.deleteProgram(state.textPass.program);
+      gl.deleteVertexArray(state.textPass.vao);
+    }
     if (state.quadPass) {
       gl.deleteProgram(state.quadPass.program);
       gl.deleteVertexArray(state.quadPass.vao);
@@ -511,6 +541,14 @@ export function releaseWebGl2RetainedSources(): void {
   if (inUse) return;
   state?.retained.clear();
   state?.filters?.releaseTargets();
+}
+
+/** 文字を GPU で描くか。CPU で GL を実行する環境では従来の写し取りに任せる。 */
+export function canUseGpuText(): boolean {
+  const mode = gpuTextMode();
+  if (mode === false) return false;
+  const s = ensureState();
+  return s !== null && (mode === true || !s.software);
 }
 
 /**
@@ -663,6 +701,40 @@ export class WebGl2Compositor implements RasterCompositor {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.bindVertexArray(null);
     recordGpuQuadDraw();
+    return true;
+  }
+
+  /** 文字を保持 texture + 座標から normal 合成する。保持できなければ何も描かず false。 */
+  drawText(quad: GpuTextQuad, mixed: boolean): boolean {
+    const { gl, retained, maxTextureSize } = this.s;
+    const { canvas } = quad;
+    if (Math.max(canvas.width, canvas.height) > maxTextureSize) return false;
+    const pass = ensureTextPass(this.s);
+    gl.activeTexture(gl.TEXTURE0);
+    const tex = retained.acquire(canvas, "text", Math.ceil((canvas.width * canvas.height * 16) / 3), () => {
+      const t = makeAccumTexture(gl, 1, 1);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      return t;
+    }, true);
+    if (!tex) return false;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, mixed ? this.ensureBlendInit().fbo[this.blendReadIdx]! : null);
+    gl.viewport(0, 0, this.nw, this.nh);
+    gl.useProgram(pass.program);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(pass.uTex, 0);
+    gl.uniform4f(pass.uBounds, ...quad.bounds);
+    gl.uniform2f(pass.uSize, this.nw, this.nh);
+    gl.uniformMatrix3fv(pass.uInverse, false, quad.inverse);
+    gl.uniform1f(pass.uOpacity, quad.opacity);
+    gl.enable(gl.BLEND);
+    gl.bindVertexArray(pass.vao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindVertexArray(null);
+    recordGpuTextDraw();
     return true;
   }
 
