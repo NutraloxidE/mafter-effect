@@ -23,6 +23,7 @@
 import type { BlendMode } from "../../core/schema";
 import type { ExportChain } from "../exportComposite";
 import type { RasterCompositor } from "./RasterCompositor";
+import { GpuFilterRunner, gpuFilterOps } from "./gpuFilters";
 import { RetainedSourceCache, recordSourceUse } from "./retainedSourceCache";
 import { QUAD_FRAGMENT_GLSL, QUAD_VERTEX_GLSL, recordGpuQuadDraw, type GpuQuad } from "./gpuQuad";
 
@@ -272,6 +273,9 @@ interface GlState {
   blend: BlendState | null;
   retained: RetainedSourceCache<WebGLTexture>;
   quadPass: QuadPass | null;
+  filters: GpuFilterRunner | null;
+  /** CPU で GL を実行する環境か（広い blur は Chrome の filter より遅い）。 */
+  software: boolean;
   maxTextureSize: number;
   broken: boolean;
 }
@@ -314,6 +318,12 @@ function makeAccumTexture(gl: WebGL2RenderingContext, w: number, h: number): Web
   return t;
 }
 
+function isSoftwareGl(gl: WebGL2RenderingContext): boolean {
+  const info = gl.getExtension("WEBGL_debug_renderer_info");
+  const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+  return /swiftshader|llvmpipe|softpipe|basic render/i.test(name);
+}
+
 function ensureState(): GlState | null {
   if (state && !state.broken) return state;
   if (state && state.broken) disposeState();
@@ -354,6 +364,8 @@ function ensureState(): GlState | null {
       blend: null,
       retained: new RetainedSourceCache<WebGLTexture>((t) => gl.deleteTexture(t)),
       quadPass: null,
+      filters: null,
+      software: isSoftwareGl(gl),
       maxTextureSize: gl.getParameter(gl.MAX_TEXTURE_SIZE) as number,
       broken: false,
     };
@@ -466,6 +478,7 @@ function disposeState(): void {
   try {
     const { gl } = state;
     state.retained.clear();
+    state.filters?.dispose();
     if (state.quadPass) {
       gl.deleteProgram(state.quadPass.program);
       gl.deleteVertexArray(state.quadPass.vao);
@@ -495,7 +508,20 @@ function disposeState(): void {
 
 /** 書き出し終了時に、保持しているレイヤ texture を解放する（context と program は残す）。 */
 export function releaseWebGl2RetainedSources(): void {
-  if (!inUse) state?.retained.clear();
+  if (inUse) return;
+  state?.retained.clear();
+  state?.filters?.releaseTargets();
+}
+
+/**
+ * 調整レイヤーの CSS/SVG filter を GPU で掛けるか。CPU で GL を実行する環境では Chrome の filter に任せる。
+ * `globalThis.__mafterGpuFilters` = false で常に従来経路、true で常に GPU（非直列化・計測用）。
+ */
+export function canUseGpuFilters(): boolean {
+  const flag = (globalThis as { __mafterGpuFilters?: unknown }).__mafterGpuFilters;
+  if (flag === false) return false;
+  const s = ensureState();
+  return s !== null && (flag === true || !s.software);
 }
 
 /** WebGL2 backend が今このフレームで使えるか（context 準備 + 未使用）。 */
@@ -683,16 +709,14 @@ export class WebGl2Compositor implements RasterCompositor {
   }
 
   /**
-   * 調整レイヤーの effect chain（Phase 4: mosaic のみ GPU）を現在の accumulator に適用する。
-   * pre/post CSS/SVG filter を持つ chain は eligibility 側で除外済み（本メソッドには来ない）。
+   * 調整レイヤーの effect chain（raster は mosaic、CSS/SVG filter は gpuFilters.ts の対応分）を
+   * pre → raster → post の順で現在の accumulator に適用する。
    * 未対応 effect が来たら throw → 呼び出し側がフレーム単位で Canvas2D へ fallback。
    */
   async applyAdjustment(chain: ExportChain, _nw: number, _nh: number): Promise<void> {
     if (this.done) throw new Error("WebGl2Compositor: finish already called");
-    if (chain.preFilterStr || chain.postFilterStr) {
-      throw new Error("WebGl2Compositor: CSS/SVG filter adjustment unsupported (CPU bridge)");
-    }
     this.ensureBlendInit();
+    this.applyFilters(chain.preFilterEffects);
     for (const entry of chain.rasterChain) {
       const type = entry.effect.type;
       if (type === "mosaic") {
@@ -702,6 +726,22 @@ export class WebGl2Compositor implements RasterCompositor {
         throw new Error(`WebGl2Compositor: raster effect '${type}' has no GPU pass`);
       }
     }
+    this.applyFilters(chain.postFilterEffects);
+  }
+
+  private applyFilters(effects: ExportChain["preFilterEffects"]): void {
+    const ops = gpuFilterOps(effects);
+    if (!ops) throw new Error("WebGl2Compositor: filter effect has no GPU pass");
+    if (ops.length === 0) return;
+    const { gl } = this.s;
+    const b = this.ensureBlendInit();
+    const readIdx = this.blendReadIdx;
+    const writeIdx = 1 - readIdx;
+    this.s.filters ??= new GpuFilterRunner(gl, (vs, fs) => linkProgram(gl, vs, fs));
+    this.s.filters.run(ops, { tex: b.tex[readIdx]!, w: this.nw, h: this.nh }, b.fbo[writeIdx]!);
+    this.blendReadIdx = writeIdx;
+    const g = globalThis as { __mafterGpuFilterPasses?: number };
+    g.__mafterGpuFilterPasses = (g.__mafterGpuFilterPasses ?? 0) + ops.length;
   }
 
   /** mosaic（blockAverage）を 2 パス（downsample → upsample）で accumulator に適用。 */

@@ -23,9 +23,10 @@
 import { captureElementToCanvas, flattenShadow, inlineExportMedia, svgToDataUrl } from "./rasterCapture";
 import { type FilterRegion } from "./effectRaster";
 import { Canvas2DCompositor } from "./compositor/Canvas2DCompositor";
-import { WebGl2Compositor, canUseWebGl2Compositor } from "./compositor/WebGL2Compositor";
+import { WebGl2Compositor, canUseGpuFilters, canUseWebGl2Compositor } from "./compositor/WebGL2Compositor";
 import { isGpuCompositorEnabled } from "./compositor/gpuCompositorFlag";
 import { isGpuEffectSupported } from "./compositor/gpuEffectRegistry";
+import { gpuFilterOps } from "./compositor/gpuFilters";
 import { imageQuad, isGpuQuadsEnabled, solidQuad, type GpuQuad } from "./compositor/gpuQuad";
 import { globalPluginRegistry } from "./pluginRegistry";
 import type { ResolvedEffect } from "./resolved";
@@ -62,9 +63,12 @@ export interface ExportChain {
   /** raster section より前の CSS/SVG filter token（`url(#id)` 含む）。 */
   preFilterStr: string;
   preSvgFilters: { id: string; primitives: string }[];
+  /** preFilterStr の元 effect（同順・GPU 合成用）。 */
+  preFilterEffects: ResolvedEffect[];
   /** raster section より後の CSS/SVG filter token。 */
   postFilterStr: string;
   postSvgFilters: { id: string; primitives: string }[];
+  postFilterEffects: ResolvedEffect[];
   /** raster 実行 effect（pixelSorter / 完全 displacement 等）。Live 調整では空。 */
   rasterChain: { effect: ResolvedEffect; def: NonNullable<ReturnType<typeof globalPluginRegistry.getEffectDef>> }[];
   region: FilterRegion;
@@ -538,8 +542,8 @@ export async function compositeExportFrame(
   // §Phase 2/3a/4 GPU 経路（flag ON かつ WebGL2 対応時のみ）:
   //   - normal blend: fixed-function 高速パス（Phase 2）
   //   - 非 normal 15 blend: ping-pong shader パス（Phase 3a）
-  //   - adjustment: chain が GPU 可能（CSS/SVG filter 無し + rasterChain 全 effect に GPU pass あり・
-  //     現状 mosaic のみ）なフレームのみ GPU（Phase 4）。それ以外の adjustment は丸ごと Canvas2D（CPU bridge）。
+  //   - adjustment: chain の全 effect に GPU pass がある（isGpuAdjustmentChain）フレームのみ GPU。
+  //     それ以外の adjustment は丸ごと Canvas2D（CPU bridge）。
   // GPU 対象フレームは capture を先に集めてから合成するので、GL 失敗時は同じ capture/op 列で Canvas2D へ
   // 無コスト fallback できる（再 capture 不要）。matte は capture 段で焼込済（責務外）。
   //   - #78 Phase 2: `__mafterWebGpuCompositor` ON かつ WebGPU 準備済みなら WebGL2 の代わりに WebGPU を先に
@@ -547,7 +551,9 @@ export async function compositeExportFrame(
   const gpuWanted =
     (options.enableGpuCompositor === true || isGpuCompositorEnabled())
     && layers.every((l) => !l.isAdjustment || (l.exportChain != null && isGpuAdjustmentChain(l.exportChain)));
-  const useWebGpu = gpuWanted && isWebGpuCompositorEnabled() && await ensureWebGpuCompositor();
+  // WebGPU backend は CSS/SVG filter の pass を持たない。
+  const needsGpuFilters = layers.some((l) => l.exportChain != null && hasFilterEffects(l.exportChain));
+  const useWebGpu = gpuWanted && !needsGpuFilters && isWebGpuCompositorEnabled() && await ensureWebGpuCompositor();
   const gpuEligible = gpuWanted && (useWebGpu || canUseWebGl2Compositor());
 
   const nativeEnabled = wantsNativeCapture(options);
@@ -691,14 +697,20 @@ function opCanvas(o: Extract<GpuOp, { kind: "draw" }>): HTMLCanvasElement {
 }
 
 /**
- * adjustment の effect chain が GPU で実行可能か。CSS/SVG filter（pre/post）を持たず、rasterChain の
- * 全 effect に GPU pass がある（現状 mosaic のみ）場合に true（§7 案A・chain 単位で全落ち or 全 GPU）。
- * rasterChain が空（純 CSS filter 調整など）は false → CPU へ（GPU 化しても無意味）。
+ * adjustment の effect chain が GPU で実行可能か（§7 案A・chain 単位で全落ち or 全 GPU）。
+ * raster effect は mosaic、CSS/SVG filter は gpuFilters.ts の対応分だけ。何も掛からない chain
+ * （blur の keyframe が 0 の区間など）は素通しなので true。
  */
 function isGpuAdjustmentChain(chain: ExportChain): boolean {
-  if (chain.preFilterStr || chain.postFilterStr) return false;
-  if (chain.rasterChain.length === 0) return false;
-  return chain.rasterChain.every((e) => isGpuEffectSupported(e.effect.type));
+  if (!chain.rasterChain.every((e) => isGpuEffectSupported(e.effect.type))) return false;
+  if (!hasFilterEffects(chain)) return true;
+  return gpuFilterOps(chain.preFilterEffects) !== null
+    && gpuFilterOps(chain.postFilterEffects) !== null
+    && canUseGpuFilters();
+}
+
+function hasFilterEffects(chain: ExportChain): boolean {
+  return chain.preFilterEffects.length > 0 || chain.postFilterEffects.length > 0;
 }
 
 /**

@@ -373,3 +373,39 @@ describe("waitForVideoFrame", () => {
     await p;
   });
 });
+
+describe("export seek presentation tracking", () => {
+  type FrameCallback = (now: number, meta: { mediaTime: number }) => void;
+  function seekable() {
+    const callbacks: FrameCallback[] = [];
+    const video = mockVideo(0, true, {
+      requestVideoFrameCallback: vi.fn((cb: FrameCallback) => callbacks.push(cb)),
+    });
+    const present = (mediaTime: number) => callbacks.splice(0).forEach((cb) => cb(0, { mediaTime }));
+    return { video, present };
+  }
+  const settled = async (p: Promise<void>, ms: number) =>
+    Promise.race([p.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), ms))]);
+
+  it("does not wait again when the target frame was presented before seeked", async () => {
+    const { video, present } = seekable();
+    syncVideoElementTime(video, 1, 30, { playbackMode: false, exportStep: true });
+    present(1);
+    expect(await settled(waitForVideoFrame(video, 1, 1000), 50)).toBe(true);
+  });
+
+  it("does not accept a late presentation of the previous frame", async () => {
+    const { video, present } = seekable();
+    syncVideoElementTime(video, 1, 30, { playbackMode: false, exportStep: true });
+    present(1 - 1 / 30);
+    expect(await settled(waitForVideoFrame(video, 1, 1000), 50)).toBe(false);
+  });
+
+  it("forgets the presentation once another seek starts", async () => {
+    const { video, present } = seekable();
+    syncVideoElementTime(video, 1, 30, { playbackMode: false, exportStep: true });
+    present(1);
+    syncVideoElementTime(video, 1 + 1 / 30, 30, { playbackMode: false, exportStep: true });
+    expect(await settled(waitForVideoFrame(video, 1 + 1 / 30, 1000), 50)).toBe(false);
+  });
+});

@@ -1,6 +1,15 @@
 
 # Progress
 
+### 2026-12-24（Claude Code）— 描画の GPU 化 段階 0・1: 動画の空待ちと調整レイヤーの filter
+
+- **背景**: ユーザー依頼「MV リポジトリと同じくらい軽くする」。実作品の書き出しを分解すると、調整レイヤーの CPU 往復と動画の待ちが重かった（mini-purini `main 1`: 737ms/フレーム中 約 466ms と 216ms・SwiftShader）。
+- **段階 0**: [videoElementSync.ts](src/runtime/videoElementSync.ts)。目的フレームの提示が `seeked` より先に来るため、seeked 後の rVFC 登録では取り逃して毎回 300ms 待っていた。seek 直前に登録して記録する。H.264 に変換した comp33 で 652 → 361ms/フレーム（中央値）、PNG 12 枚のハッシュは全て一致。素材の fps が comp より低く、目的フレームが 1 comp フレーム以上前に始まる場合は従来の待ちのまま。
+- **段階 1**: [gpuFilters.ts](src/runtime/compositor/gpuFilters.ts)。`blur` / `chromaSplit` / `gradientMap` / `mosaicLite` の調整を WebGL2 pass にした（spec §27.4.1）。§5 型 / INV / project.json 不変。
+- **画素差**: `bench-gpu-filter-parity.mjs` で内側の最大 6（blur 1.5）、他は 2 以下。mini-purini `main 1` の実書き出しは最大 79 だが画素成分の 0.026% だけ（chromaSplit の画面端の列）。
+- **速度は実 GPU で未計測**: SwiftShader では広い blur が CPU 経路より遅い（pj17 `Comp 8` で約 150 → 1200ms 以上/フレーム）。そのため CPU で GL を動かす環境では自動で従来経路を使う。
+- **Next steps**: GTX 980 Ti で `__mafterGpuFilters` の false / 既定を比べる（続行の目安は 1.5 倍以上）。その後、設計の段階 2（GpuSceneRenderer）へ。INV-7 の一時的な例外と、文字の縁の差の許容はユーザー確認が必要。
+
 ### 2026-12-24（Claude Code）— カメラを足すと 3D 押し出し text が半分に縮むバグの修正（PR #82）
 
 - **症状**: カメラを追加しただけで `geomEnabled` text が縦横ちょうど半分になり、画面中央へ寄る。2D 層・CSS の 3D 層・カメラ無しは正常。

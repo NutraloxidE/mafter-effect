@@ -1654,8 +1654,10 @@ export class DomRenderer implements Renderer {
       entry.exportChain = {
         preFilterStr: preTokens.join(" "),
         preSvgFilters,
+        preFilterEffects: chain.preFilterEffects,
         postFilterStr: postTokens.join(" "),
         postSvgFilters,
+        postFilterEffects: chain.postFilterEffects,
         rasterChain,
         region: {
           fxLayerW: entry.fxLayerW,
@@ -2519,8 +2521,10 @@ export class DomRenderer implements Renderer {
           exportChain = {
             preFilterStr: ec.preTokens.join(" "),
             preSvgFilters: ec.preSvgFilters,
+            preFilterEffects: ec.preFilterEffects,
             postFilterStr: ec.postTokens.join(" "),
             postSvgFilters: ec.postSvgFilters,
+            postFilterEffects: ec.postFilterEffects,
             rasterChain: ec.rasterChain,
             region: {
               fxLayerW: Math.max(1, Math.round(childComp.width)),
