@@ -3,7 +3,7 @@
 import type { AnimatedProp, ParamDescriptor } from "../core/schema";
 import { presetExpressionScriptPath } from "../core/paths";
 import { staticProp } from "../core/props";
-import type { IndexedDbFs } from "../fs/IndexedDbFs";
+import type { FileSystem } from "../fs/FileSystem";
 import {
   builtinExpressionPresetScript,
   type BuiltinExpressionPresetId,
@@ -126,7 +126,7 @@ export function buildDefaultPresetProps(presetId: ExpressionPresetId): Record<st
 }
 
 /** 共有脚本を FS に同期（正本と異なるとき上書き・初回は作成）。 */
-export async function ensurePresetScript(fs: IndexedDbFs, presetId: ExpressionPresetId): Promise<void> {
+export async function ensurePresetScript(fs: FileSystem, presetId: ExpressionPresetId): Promise<void> {
   const path = presetScriptPath(presetId);
   const canonical = EXPRESSION_PRESETS[presetId].script;
   try {
@@ -140,6 +140,6 @@ export async function ensurePresetScript(fs: IndexedDbFs, presetId: ExpressionPr
 }
 
 /** 全プリセット脚本を write-if-absent。 */
-export async function ensureAllPresetScripts(fs: IndexedDbFs): Promise<void> {
+export async function ensureAllPresetScripts(fs: FileSystem): Promise<void> {
   await Promise.all(EXPRESSION_PRESET_LIST.map((p) => ensurePresetScript(fs, p.id)));
 }

@@ -5,7 +5,7 @@ import {
   toBytes,
   type FileSystem,
 } from "./FileSystem";
-import { OpfsMediaCache } from "./OpfsMediaCache";
+import { MEDIA_FILE_MIN_BYTES, OpfsMediaCache } from "./OpfsMediaCache";
 
 // §11.1 IndexedDbFs — path 文字列 → blob(Uint8Array) を 1 つの object store に格納。
 // list は全 key を prefix フィルタ（MVP の素直な実装。アセット数が増えたら IDBKeyRange 範囲クエリへ）。
@@ -13,8 +13,6 @@ import { OpfsMediaCache } from "./OpfsMediaCache";
 
 const DEFAULT_DB = "mafter-effect-fs";
 const STORE = "files";
-/** これ以上の素材は OPFS の File で渡す（§11.1）。小さい物は写しを作る手間とディスクのほうが高い。 */
-const MEDIA_FILE_MIN_BYTES = 32 * 1024 * 1024;
 const MEDIA_DIR = "assets";
 
 function openDb(dbName: string): Promise<IDBDatabase> {

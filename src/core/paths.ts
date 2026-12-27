@@ -35,3 +35,15 @@ export function pluginManifestPath(pluginId: string): string {
 export function pluginEntryPath(pluginId: string, entry: string): string {
   return `${DIR_PLUGINS}/${pluginId}/${entry}`;
 }
+
+const PROJECT_DIRS = [DIR_ASSETS, DIR_COMPOSITIONS, DIR_SCRIPTS, DIR_PRESETS, DIR_PLUGINS];
+
+/**
+ * §3 の構成に属するファイルか。実フォルダーには .git や README など、アプリのものではないファイルも
+ * あるので、一覧・zip・削除の対象をここで絞る。
+ */
+export function isProjectPath(path: string): boolean {
+  if (path === PROJECT_JSON) return true;
+  const parts = path.split("/");
+  return parts.length > 1 && PROJECT_DIRS.includes(parts[0]!);
+}

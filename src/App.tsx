@@ -71,7 +71,7 @@ function EditorApp() {
 
   const undo = useEditorStore((s) => s.undo);
   const redo = useEditorStore((s) => s.redo);
-  const loadFromFs = useEditorStore((s) => s.loadFromFs);
+  const bootFromFs = useEditorStore((s) => s.bootFromFs);
   const undoStack = useEditorStore((s) => s.undoStack);
   const duplicateSelected = useEditorStore((s) => s.duplicateSelected);
   const splitSelected = useEditorStore((s) => s.splitSelected);
@@ -82,7 +82,7 @@ function EditorApp() {
   useEffect(() => {
     if (bootedRef.current) return;
     bootedRef.current = true;
-    void loadFromFs();
+    void bootFromFs();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // §33 マクロ「テキスト一括置換」をコマンドレジストリへ登録（ドロップダウン＋Ctrl ダブルタップ共通）。
