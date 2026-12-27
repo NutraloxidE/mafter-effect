@@ -1,6 +1,6 @@
-/** preview 再生: 映像ピクセルとタイムライン（カメラ）の双方向ズレ抑制。 */
+/** preview 再生: 映像が遅れたときにタイムライン（カメラ）を待たせる判定。 */
 
-import { videoSeekTargetSec, videoSeekThresholdSec } from "./videoElementSync";
+import { clampToMediaEnd, videoSeekTargetSec, videoSeekThresholdSec } from "./videoElementSync";
 
 /** HTMLMediaElement.HAVE_CURRENT_DATA — node テスト環境に定数が無いため直書き。 */
 const HAVE_CURRENT_DATA = 2;
@@ -18,12 +18,12 @@ export interface VideoClockSample {
    * "primary" = 表示に直結する主ストリーム（通常 video / split alpha の color）。
    * "companion" = 裏方ストリーム（split alpha の alpha mask 等・単独では画面に映らない）。
    * companion のドリフトは per-element の resync（syncVideoElementTime）で個別に補正されるため、
-   * comp 全体を止めてまで待つ理由にはしない（holdTimeline/pauseVideo の判定対象から除外する）。
+   * comp 全体を止めてまで待つ理由にはしない（holdTimeline の判定対象から除外する）。
    */
   role: "primary" | "companion";
 }
 
-/** comp 全体の hold/pause 判定に使うサンプルだけを残す（companion を除外）。 */
+/** comp 全体の hold 判定に使うサンプルだけを残す（companion を除外）。 */
 export function filterPrimaryVideoSamples(
   samples: ReadonlyArray<VideoClockSample>,
 ): VideoClockSample[] {
@@ -39,19 +39,15 @@ export interface HoldThresholds {
   maxHoldSec: number;
 }
 
-/** @deprecated PlaybackSyncState を使う。holdTimeline 互換用。 */
-export interface HoldState {
-  holding: boolean;
-  holdStartedAtMs: number | null;
-}
-
 export interface PlaybackSyncState {
   /** 映像遅れ → タイムライン（カメラ）を止める */
   holdTimeline: boolean;
-  /** 映像先行 → video を pause（タイムラインは進める） */
-  pauseVideo: boolean;
   holdStartedAtMs: number | null;
-  pauseStartedAtMs: number | null;
+  /**
+   * 上限まで待っても追いつかなかった。映像が一度追いつくまで再び止めない
+   * （止め直すと 1 秒に 1 フレームしか進まなくなる）。
+   */
+  holdGaveUp: boolean;
 }
 
 export function holdThresholdsForFps(fps: number): HoldThresholds {
@@ -67,30 +63,12 @@ function sampleClockSec(sample: VideoClockSample): number {
   return Number.isFinite(sample.presentedSec) ? sample.presentedSec! : sample.currentTimeSec;
 }
 
-export function computePlaybackRateForSync(errorSec: number, fps: number): number {
-  const f = Math.max(1, fps);
-  if (!Number.isFinite(errorSec)) return 1;
-  if (Math.abs(errorSec) <= 0.25 / f) return 1;
-  const correction = Math.max(-0.04, Math.min(0.04, errorSec * 2));
-  return 1 + correction;
-}
-
-export function initialHoldState(): HoldState {
-  return { holding: false, holdStartedAtMs: null };
-}
-
 export function initialPlaybackSyncState(): PlaybackSyncState {
-  return {
-    holdTimeline: false,
-    pauseVideo: false,
-    holdStartedAtMs: null,
-    pauseStartedAtMs: null,
-  };
+  return { holdTimeline: false, holdStartedAtMs: null, holdGaveUp: false };
 }
 
 /**
- * hold/pause 判定に使うサンプルか。
- * paused は除外しない（sync pause 中も lead を測る。除外すると pause↔play 発振）。
+ * hold 判定に使うサンプルか。
  */
 export function isVideoSampleEligible(sample: VideoClockSample): boolean {
   if (sample.ended || sample.error) return false;
@@ -115,45 +93,9 @@ export function maxVideoLagSec(samples: ReadonlyArray<VideoClockSample>): number
   return maxLag;
 }
 
-/** 適格サンプルのうち最大の映像先行量（秒）。適格なしは 0。 */
-export function maxVideoLeadSec(samples: ReadonlyArray<VideoClockSample>): number {
-  let maxLead = 0;
-  for (const s of samples) {
-    if (!isVideoSampleEligible(s)) continue;
-    const lead = sampleClockSec(s) - s.targetSec;
-    if (lead > maxLead) maxLead = lead;
-  }
-  return maxLead;
-}
-
-export function dominantVideoSyncErrorSec(samples: ReadonlyArray<VideoClockSample>): number {
-  const lag = maxVideoLagSec(samples);
-  const lead = maxVideoLeadSec(samples);
-  return lag >= lead ? lag : -lead;
-}
-
-function failsafeExpired(
-  startedAtMs: number | null,
-  nowMs: number,
-  maxHoldSec: number,
-  label: string,
-): boolean {
-  if (startedAtMs === null) return false;
-  if (nowMs - startedAtMs < maxHoldSec * 1000) return false;
-  if (typeof console !== "undefined" && typeof console.warn === "function") {
-    console.warn(
-      `[mafter] playback ${label} exceeded ${maxHoldSec}s; releasing (A/V may drift)`,
-    );
-  }
-  return true;
-}
-
 /**
- * 双方向同期状態遷移。
- * - lag（映像遅れ）優先で holdTimeline（pause しない＝遅れ video が追いつける）
- * - 遅れが無く lead（映像先行）なら pauseVideo
- * - ヒステリシス: enter=1f / exit=半フレーム
- * - 各ゲート連続 maxHoldSec で強制解除
+ * 映像遅れでタイムラインを止めるかの状態遷移（ヒステリシス enter/exit・上限 maxHoldSec）。
+ * 映像先行は動画ごとに syncVideoElementTime が扱う。
  */
 export function computePlaybackSyncState(
   prev: PlaybackSyncState,
@@ -161,83 +103,18 @@ export function computePlaybackSyncState(
   thresholds: HoldThresholds,
   nowMs: number,
 ): PlaybackSyncState {
-  const eligible = samples.some(isVideoSampleEligible);
-  if (!eligible) {
-    return initialPlaybackSyncState();
-  }
   const lag = maxVideoLagSec(samples);
-  const lead = maxVideoLeadSec(samples);
-
-  // --- timeline hold（映像遅れ）: 優先。hold 中は pause しない ---
-  let holdTimeline = prev.holdTimeline;
-  let holdStartedAtMs = prev.holdStartedAtMs;
-  if (holdTimeline) {
-    if (failsafeExpired(holdStartedAtMs, nowMs, thresholds.maxHoldSec, "timeline hold")) {
-      holdTimeline = false;
-      holdStartedAtMs = null;
-    } else if (lag <= thresholds.exitSec) {
-      holdTimeline = false;
-      holdStartedAtMs = null;
-    }
-  } else if (lag > thresholds.enterSec) {
-    holdTimeline = true;
-    holdStartedAtMs = nowMs;
+  if (lag <= thresholds.exitSec) return initialPlaybackSyncState();
+  if (prev.holdGaveUp) return prev;
+  if (prev.holdTimeline && prev.holdStartedAtMs !== null) {
+    if (nowMs - prev.holdStartedAtMs < thresholds.maxHoldSec * 1000) return prev;
+    console.warn(`[mafter] playback timeline hold exceeded ${thresholds.maxHoldSec}s; releasing (A/V may drift)`);
+    return { holdTimeline: false, holdStartedAtMs: null, holdGaveUp: true };
   }
-
-  if (holdTimeline) {
-    return {
-      holdTimeline: true,
-      pauseVideo: false,
-      holdStartedAtMs,
-      pauseStartedAtMs: null,
-    };
+  if (lag > thresholds.enterSec) {
+    return { holdTimeline: true, holdStartedAtMs: nowMs, holdGaveUp: false };
   }
-
-  // --- video pause（映像先行）---
-  let pauseVideo = prev.pauseVideo;
-  let pauseStartedAtMs = prev.pauseStartedAtMs;
-  if (pauseVideo) {
-    if (failsafeExpired(pauseStartedAtMs, nowMs, thresholds.maxHoldSec, "video pause")) {
-      pauseVideo = false;
-      pauseStartedAtMs = null;
-    } else if (lead <= thresholds.exitSec) {
-      pauseVideo = false;
-      pauseStartedAtMs = null;
-    }
-  } else if (lead > thresholds.enterSec) {
-    pauseVideo = true;
-    pauseStartedAtMs = nowMs;
-  }
-
-  return {
-    holdTimeline: false,
-    pauseVideo,
-    holdStartedAtMs: null,
-    pauseStartedAtMs,
-  };
-}
-
-/**
- * @deprecated computePlaybackSyncState を使う。
- * holdTimeline だけを HoldState 形で返す互換ラッパ。
- */
-export function computeHoldState(
-  prev: HoldState,
-  samples: ReadonlyArray<VideoClockSample>,
-  thresholds: HoldThresholds,
-  nowMs: number,
-): HoldState {
-  const prevSync: PlaybackSyncState = {
-    holdTimeline: prev.holding,
-    pauseVideo: false,
-    holdStartedAtMs: prev.holdStartedAtMs,
-    pauseStartedAtMs: null,
-  };
-  const next = computePlaybackSyncState(prevSync, samples, thresholds, nowMs);
-  return {
-    holding: next.holdTimeline,
-    holdStartedAtMs: next.holdStartedAtMs,
-  };
+  return prev;
 }
 
 /**
@@ -245,12 +122,12 @@ export function computeHoldState(
  * primed キャッシュは見ない（呼び出し側が毎回判定する）。
  */
 export function isVideoReadyAtTarget(
-  video: Pick<HTMLVideoElement, "currentTime" | "seeking" | "readyState">,
+  video: Pick<HTMLVideoElement, "currentTime" | "seeking" | "readyState"> & { duration?: number },
   targetSec: number,
   fps: number,
 ): boolean {
   if (!Number.isFinite(targetSec) || targetSec < 0) return false;
   if (video.seeking || video.readyState < HAVE_CURRENT_DATA) return false;
-  const seekTo = videoSeekTargetSec(targetSec, fps);
+  const seekTo = videoSeekTargetSec(clampToMediaEnd(targetSec, video.duration ?? NaN, fps), fps);
   return Math.abs(video.currentTime - seekTo) <= videoSeekThresholdSec(fps);
 }

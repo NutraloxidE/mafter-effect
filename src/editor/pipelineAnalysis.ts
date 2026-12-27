@@ -37,13 +37,13 @@ export interface PipelineAlphaWarning {
   message: string;
 }
 
-/** §5.5f — WebGL context を消費する **canvas 数**の静的な目安（precomp を再帰集約）。 */
+/** §5.5f — 3D text の canvas 数と、WebGL context の消費数の静的な目安（precomp を再帰集約）。 */
 export interface PipelineGlLayers {
   /** 3D-extrude text の canvas 数（§5.5f-1 geomShareCanvas のグループは 1 canvas） */
   geom3d: number;
   /** split / packed alpha video（GL 合成器・予算 8 でそれ以上は CPU フォールバック） */
   alphaVideo: number;
-  /** 合計（≒ 同時に必要な context 数の目安） */
+  /** 同時に必要な context 数の目安。3D text は何枚あっても全体で 1 個（§5.5f-2）。 */
   total: number;
 }
 
@@ -129,11 +129,11 @@ function collectAlphaWarnings(
 }
 
 /**
- * §5.5f 既知のリスク — WebGL context を消費する **canvas** を precomp まで再帰カウントする。
+ * §5.5f — 3D text の canvas と、WebGL context を消費する透過動画を precomp まで再帰カウントする。
  *
  * Chrome の同時 WebGL context は **1 ドキュメント ~16** が上限で、超えると古い context から
- * 黙って破棄される（＝先に描いたレイヤーの絵が消える）。`geom3d` は canvas ごとに 1 context で、
- * §5.5f-1 の geomShareCanvas で合流したグループは**まとめて 1 canvas**＝1 context。
+ * 黙って破棄される（＝先に描いたレイヤーの絵が消える）。`geom3d` は canvas 数で、
+ * §5.5f-1 の geomShareCanvas で合流したグループは**まとめて 1 canvas**。context は全体で 1 個だけ使う。
  *
  * **これは静的な目安**（実際の context 数ではない）。frame 依存の in/out 点や、
  * alpha video の予算超過時の CPU フォールバックまでは見ない。上限に近づいたことを
@@ -342,6 +342,6 @@ export function pipelineAnalysis(
   return {
     ...analyzeComp(comp, project, 0),
     alphaWarnings: collectAlphaWarnings(comp, project, 0),
-    glLayers: { ...gl, total: gl.geom3d + gl.alphaVideo },
+    glLayers: { ...gl, total: (gl.geom3d > 0 ? 1 : 0) + gl.alphaVideo },
   };
 }

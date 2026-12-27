@@ -26,8 +26,6 @@ import {
 } from "../runtime/adaptiveRenderBudget";
 import {
   computePlaybackSyncState,
-  computePlaybackRateForSync,
-  dominantVideoSyncErrorSec,
   filterPrimaryVideoSamples,
   holdThresholdsForFps,
   initialPlaybackSyncState,
@@ -127,7 +125,8 @@ export class BundlePlayer {
 
     this.renderer.setHtmlComps(new Map(htmlComps.map((c) => [c.id, c])));
     this.renderer.setTimelineComps(new Map(timelineComps.map((c) => [c.id, c])));
-    this.renderer.setVideoLookaheadClips(collectVideoClipsFromComp(comp));
+    const timelineCompById = new Map(timelineComps.map((c) => [c.id, c]));
+    this.renderer.setVideoLookaheadClips(collectVideoClipsFromComp(comp, (id) => timelineCompById.get(id)));
 
     await this.engine.prepare(comp);
     this.evaluator = this.engine.makeEvaluator(comp);
@@ -162,13 +161,6 @@ export class BundlePlayer {
         this.manifest.range[1],
         urlForPath,
         this.manifest.loop,
-        {
-          // §11.4 preview と同じ双方向同期（split-alpha companion は primary から除外済み）。
-          audioMaster: true,
-          getVideoClockSamples: () => filterPrimaryVideoSamples(this.renderer.sampleMountedVideoClocks()),
-          onPlaybackRate: (rate) => this.renderer.setPlaybackRateForSync(rate),
-          onPlaybackSyncState: (s) => this.renderer.setPlaybackPauseForSync(s.pauseVideo),
-        },
       );
       await this.audioClock.prepare(project, comp);
       this.audioClock.setFrameCallback((f) => {
@@ -186,6 +178,7 @@ export class BundlePlayer {
       this.playing = true;
       this.renderer.setPreviewRenderOptions({
         previewVideoPlayback: true,
+        timelineRunsFree: true, // 音声マスター
         loop: {
           enabled: this.manifest.loop,
           loopStart: this.manifest.range[0],
@@ -299,6 +292,7 @@ export class BundlePlayer {
       this.playing = true;
       this.renderer.setPreviewRenderOptions({
         previewVideoPlayback: true,
+        timelineRunsFree: true, // 音声マスター
         loop: {
           enabled: this.manifest.loop,
           loopStart: this.manifest.range[0],
@@ -362,10 +356,8 @@ export class BundlePlayer {
       holdThresholdsForFps(this.manifest.fps),
       performance.now(),
     );
-    this.renderer.setPlaybackRateForSync(
-      computePlaybackRateForSync(dominantVideoSyncErrorSec(samples), this.manifest.fps),
-    );
-    this.renderer.setPlaybackPauseForSync(this.syncState.pauseVideo);
+    this.renderer.setPreviewRenderOptions({ timelineRunsFree: this.syncState.holdGaveUp });
+    if (this.syncState.holdTimeline) this.renderer.syncHeldVideos(this.manifest.fps);
     return this.syncState.holdTimeline;
   }
 
