@@ -573,7 +573,9 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         for (const path of await internalFs.list("")) {
           await internalFs.delete(path);
         }
-        await saveProject(internalFs, p);
+        // 掃除を待つ間に始めた編集を、空のプロジェクトで上書きしない。
+        const { project, projectFolder } = get();
+        await saveProject(internalFs, projectFolder ? p : project ?? p);
       } catch {
         /* best-effort */
       }
