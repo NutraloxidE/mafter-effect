@@ -1,5 +1,6 @@
 import { app, BrowserWindow, ipcMain } from "electron";
 import path from "node:path";
+import { registerProjectFolders } from "./projectFolders";
 
 // FEEDBACK_TOKEN: VITE_FEEDBACK_TOKEN と同じトークンを desktop 起動時にも渡す想定
 // （.env.example 参照）。未設定なら feedback:post は常に false を返し、
@@ -35,6 +36,8 @@ function createWindow(): void {
     mainWindow = null;
   });
 }
+
+registerProjectFolders(() => mainWindow);
 
 app.whenReady().then(() => {
   createWindow();

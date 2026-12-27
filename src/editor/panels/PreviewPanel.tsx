@@ -21,7 +21,7 @@ import { getProxyEntry } from "../../runtime/footagePlayback";
 import { webcodecsUnavailableReason } from "../../runtime/webcodecsVideoEncode";
 import { HtmlCompPlayer } from "../../runtime/htmlComp";
 import { ModuleLoader } from "../../runtime/moduleLoader";
-import { IndexedDbFs } from "../../fs/IndexedDbFs";
+import { projectFs } from "../projectFs";
 import { getPreviewExpressionEngine } from "../expressionModuleHub";
 import { compositionDir } from "../../core/paths";
 import {
@@ -70,10 +70,11 @@ import { PreviewViewerOverlay } from "./PreviewViewerOverlay";
 /** §11.4 play gate: 動画 warm-up 未完了時に再生開始前へ許す最大待ち（best-effort 上限）。 */
 const PLAY_GATE_TIMEOUT_MS = 500;
 
-const _previewFs = new IndexedDbFs("mafter-effect-fs");
+const _previewFs = projectFs;
 const _exprEngine = getPreviewExpressionEngine();
 const _htmlLoader = new ModuleLoader(_previewFs);
 const _htmlPlayer = new HtmlCompPlayer(_htmlLoader);
+projectFs.onReloaded(() => _htmlLoader.clear());
 
 // §21.1 SMPTE タイムコード（non-drop）
 function framesToTimecode(frame: number, fps: number): string {

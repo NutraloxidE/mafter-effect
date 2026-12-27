@@ -41,8 +41,13 @@ import type {
   ThreeDMode,
   TimelineComposition,
 } from "../core/schema";
-import { IndexedDbFs } from "../fs/IndexedDbFs";
-import { compositionDir, DIR_ASSETS, DIR_ASSETS_FONTS, pluginEntryPath, pluginManifestPath, PROJECT_JSON } from "../core/paths";
+import type { FileSystem } from "../fs/FileSystem";
+import { DesktopFolderFs } from "../fs/DesktopFolderFs";
+import { MemoryFs } from "../fs/MemoryFs";
+import { importZip } from "../fs/zip";
+import type { DesktopFolder } from "../desktop";
+import { internalFs, projectFs as fs } from "./projectFs";
+import { compositionDir, DIR_ASSETS, DIR_ASSETS_FONTS, pluginEntryPath, pluginManifestPath, isProjectPath, PROJECT_JSON } from "../core/paths";
 import { compLayerDefaultOutPoint, compWouldCreateCycle } from "../runtime/compLayer";
 import { rescaleCompFps, resizeCompCentered } from "./compEdit";
 import { applyFontAssetMigration, planFontAssetMigration, type FontAssetMove } from "./migrateFontAssetPaths";
@@ -133,12 +138,10 @@ export interface PreviewOverride {
 registerBuiltinComponents();
 registerBuiltinEffects();
 
-// §17: プロジェクトデータの正は FS（IndexedDbFs）。ストアはその投影。
-
-const fs = new IndexedDbFs("mafter-effect-fs");
+// §17: プロジェクトデータの正は FS（IndexedDbFs / 実フォルダー）。ストアはその投影。
 
 async function copyFsDirectory(
-  fileSystem: IndexedDbFs,
+  fileSystem: FileSystem,
   fromDir: string,
   toDir: string,
   transform?: (sourcePath: string, bytes: Uint8Array) => Uint8Array,
@@ -158,7 +161,7 @@ const pluginLoader = new ModuleLoader(fs);
  * assets/font/ 導入前に取り込まれたフォントを assets/font/ へ移送する（§3）。
  * コピーに失敗した asset は path を書き換えず、元の場所のまま読めるようにしておく。
  */
-async function migrateFontAssetsOnFs(project: Project): Promise<Project> {
+async function migrateFontAssetsOnFs(fs: FileSystem, project: Project): Promise<Project> {
   const planned = planFontAssetMigration(project);
   const done: FontAssetMove[] = [];
   for (const m of planned) {
@@ -262,6 +265,17 @@ export interface EditorStore {
   // FS 操作
   newProject: () => void;
   loadFromFs: () => Promise<void>;
+  /** 起動時の読み込み。デスクトップ版は前回の実フォルダーを優先する（§11.1）。 */
+  bootFromFs: () => Promise<void>;
+  /** 開いている実フォルダー（デスクトップ版のみ）。null = アプリ内保存。 */
+  projectFolder: DesktopFolder | null;
+  openProjectFolder: (folder: DesktopFolder) => Promise<void>;
+  createProjectInFolder: (folder: DesktopFolder) => Promise<void>;
+  /** いまのプロジェクトを素材ごとフォルダーへ写し、以後はそこへ保存する。 */
+  saveProjectToFolder: (folder: DesktopFolder, onProgress?: (done: number, total: number) => void) => Promise<void>;
+  importZipToFolder: (folder: DesktopFolder, data: ArrayBuffer) => Promise<void>;
+  /** アプリ内保存のプロジェクトへ戻る。フォルダーの中身は残る。 */
+  closeProjectFolder: () => Promise<void>;
   saveToFs: () => Promise<void>;
 
   // command 適用（内部 + 公開：command 層から使う）
@@ -333,7 +347,7 @@ export interface EditorStore {
   // §5.5 / §5.5c shape レイヤー追加（既定 kind: rect）
   addShape: (name?: string) => string | null;
   // fs アクセス（外部公開：ExportDialog など）
-  getFs: () => IndexedDbFs;
+  getFs: () => FileSystem;
   addText: (name?: string) => string | null;
   // M2: HTML comp 追加（FS にスターターファイルを書き込む）
   // M3 実装はインターフェース末尾（importAudioAsset / addAudioLayer）
@@ -457,8 +471,67 @@ function applyToggleToSelection(
   return targets.map((o) => o.id);
 }
 
+function desktopFolderFs(folder: DesktopFolder): FileSystem {
+  const api = window.mafterDesktop?.projectFolders;
+  if (!api) throw new Error("実フォルダーはデスクトップ版でのみ使えます");
+  return new DesktopFolderFs(folder, api);
+}
+
+/** 書き込み先にするフォルダー。既にあるプロジェクトは決して上書きしない。 */
+async function emptyFolderFs(folder: DesktopFolder): Promise<FileSystem> {
+  const target = desktopFolderFs(folder);
+  if (await target.exists(PROJECT_JSON)) {
+    throw new Error("このフォルダーには既にプロジェクトがあります。別のフォルダーを選んでください。");
+  }
+  return target;
+}
+
+/** 次回起動時に開く場所の記録。失敗しても、いま開いているプロジェクトには影響しない。 */
+async function rememberFolder(folder: DesktopFolder | null): Promise<void> {
+  try {
+    await window.mafterDesktop?.projectFolders.remember(folder?.id ?? null);
+  } catch (e) {
+    console.error("project folder: failed to remember", e);
+  }
+}
+
+/**
+ * target のプロジェクトを開く。読み終えてから FS とストアを同時に切り替える
+ * （先に FS だけ替えると、その間の自動保存が前のプロジェクトを新しい場所へ書いてしまう）。
+ * 読めなければ throw し、いまの状態は変えない。
+ */
+async function activateFs(target: FileSystem, folder: DesktopFolder | null): Promise<void> {
+  const { project: loaded, missingBlendModes } = await loadProject(target);
+  const p = await migrateFontAssetsOnFs(target, loaded);
+  fs.use(target);
+  fs.notifyReloaded();
+  useEditorStore.setState((s) => ({
+    project: p,
+    projectFolder: folder,
+    currentCompId: p.rootComposition,
+    currentFrame: 0,
+    selectedObjectIds: [],
+    selectedKfKeys: [],
+    isPlaying: false,
+    undoStack: emptyStack(),
+    projectRevision: s.projectRevision + 1,
+    previewOverride: null,
+    missingBlendModes,
+  }));
+  try {
+    await useEditorStore.getState().loadPlugins();
+    await ensureAllPresetScripts(target);
+    // §11.4b zip re-import 後など、animated-raster の medium proxy が無ければ再生成。
+    void useEditorStore.getState().rehydrateAnimatedRasters();
+  } catch (e) {
+    // project は読めている。plugin/preset の失敗で FS を消さない。
+    console.error("activateFs: post-load step failed", e);
+  }
+}
+
 export const useEditorStore = create<EditorStore>((set, get) => ({
   project: null,
+  projectFolder: null,
   currentCompId: "",
   currentFrame: 0,
   previewCamera: null,
@@ -478,6 +551,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   missingBlendModes: {},
 
   newProject: () => {
+    // 実フォルダーのファイルを消して作り直すことはしない（createProjectInFolder を使う）。
+    if (get().projectFolder) return;
     const p = createProject({ name: "Untitled" });
     set({
       project: p,
@@ -494,10 +569,10 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     // メモリだけ切り替えて FS が旧プロジェクトのまま残ると zip が古い内容を書き出す（§20.4b 回帰）。
     void (async () => {
       try {
-        for (const path of await fs.list("")) {
-          await fs.delete(path);
+        for (const path of await internalFs.list("")) {
+          await internalFs.delete(path);
         }
-        await saveProject(fs, p);
+        await saveProject(internalFs, p);
       } catch {
         /* best-effort */
       }
@@ -505,46 +580,92 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   },
 
   loadFromFs: async () => {
-    let loadedResult;
+    const target = fs.current;
     try {
-      loadedResult = await loadProject(fs);
+      await activateFs(target, get().projectFolder);
     } catch (e) {
       // project.json が本当に無いときだけ新規作成。読み込みが一時的に失敗した
       // （IDB transaction エラー等）ケースで newProject に落ちると FS を全削除して
       // ユーザーのプロジェクトが消える。exists 自体が落ちたら「有る」側に倒す。
       let hasProject = true;
       try {
-        hasProject = await fs.exists(PROJECT_JSON);
+        hasProject = await target.exists(PROJECT_JSON);
       } catch { /* 判定不能 → 消さない */ }
+      const folder = get().projectFolder;
+      if (folder) {
+        alert(`フォルダーのプロジェクトを読み込めませんでした。ファイルは変更していません。\n${folder.path}\n\n${String(e)}`);
+        return;
+      }
       if (hasProject) {
         alert(`プロジェクトの読み込みに失敗しました。データは保持されています。ページを再読み込みしてください。\n\n${String(e)}`);
         return;
       }
       get().newProject();
-      return;
     }
+  },
+
+  bootFromFs: async () => {
+    const api = window.mafterDesktop?.projectFolders;
     try {
-      const { project: loaded, missingBlendModes } = loadedResult;
-      const p = await migrateFontAssetsOnFs(loaded);
-      set({
-        project: p,
-        currentCompId: p.rootComposition,
-        currentFrame: 0,
-        selectedObjectIds: [],
-        selectedKfKeys: [],
-        undoStack: emptyStack(),
-        projectRevision: get().projectRevision + 1,
-        previewOverride: null,
-        missingBlendModes,
-      });
-      await get().loadPlugins();
-      await ensureAllPresetScripts(fs);
-      // §11.4b zip re-import 後など、animated-raster の medium proxy が無ければ再生成。
-      void get().rehydrateAnimatedRasters();
+      const last = await api?.last();
+      if (api && last) {
+        if ("missing" in last) throw new Error(`フォルダーが見つかりません: ${last.missing}`);
+        await activateFs(new DesktopFolderFs(last, api), last);
+        return;
+      }
     } catch (e) {
-      // project は読めている。plugin/preset/migration の失敗で FS を消さない。
-      console.error("loadFromFs: post-load step failed", e);
+      // 記録は消さない。外付けドライブをつなぎ直せば、次の起動でまた開ける。
+      alert(`前回のプロジェクトフォルダーを開けませんでした。アプリ内のプロジェクトを開きます。\n\n${e instanceof Error ? e.message : String(e)}`);
     }
+    await get().loadFromFs();
+  },
+
+  openProjectFolder: async (folder) => {
+    await activateFs(desktopFolderFs(folder), folder);
+    await rememberFolder(folder);
+  },
+
+  createProjectInFolder: async (folder) => {
+    const target = await emptyFolderFs(folder);
+    await saveProject(target, createProject({ name: folder.name }));
+    await get().openProjectFolder(folder);
+  },
+
+  saveProjectToFolder: async (folder, onProgress) => {
+    if (!get().project) return;
+    const source = fs.current;
+    const target = await emptyFolderFs(folder);
+    const paths = (await source.list("")).filter((p) => isProjectPath(p) && p !== PROJECT_JSON);
+    for (const [i, path] of paths.entries()) {
+      onProgress?.(i, paths.length);
+      await target.write(path, await source.read(path));
+    }
+    // project.json は最後。途中で失敗したフォルダーを、開けるプロジェクトに見せない。
+    await saveProject(target, get().project!);
+    fs.use(target);
+    set({ projectFolder: folder });
+    // 上の保存を待つ間の編集は、まだ元の場所にしか書かれていない。
+    await saveProject(target, get().project!);
+    await rememberFolder(folder);
+  },
+
+  importZipToFolder: async (folder, data) => {
+    const target = await emptyFolderFs(folder);
+    const unpacked = new MemoryFs();
+    await importZip(unpacked, data);
+    await loadProject(unpacked);
+    const paths = (await unpacked.list("")).filter((p) => isProjectPath(p) && p !== PROJECT_JSON);
+    for (const path of [...paths, PROJECT_JSON]) await target.write(path, await unpacked.read(path));
+    await get().openProjectFolder(folder);
+  },
+
+  closeProjectFolder: async () => {
+    if (!get().projectFolder) return;
+    if (!(await internalFs.exists(PROJECT_JSON))) {
+      await saveProject(internalFs, createProject({ name: "Untitled" }));
+    }
+    await activateFs(internalFs, null);
+    await rememberFolder(null);
   },
 
   // §11.4b animated-raster で path が原本 raster（webp/gif）のまま＝proxy 未生成のものを

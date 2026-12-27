@@ -9,7 +9,7 @@
     "build": "tsc --noEmit && npm run build:player && vite build",
     "build:player": "vite build --config vite.player.config.ts",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p electron",
     "test": "vitest run",
     "test:watch": "vitest",
     "deploy:ssh": "node scripts/deploy-ssh.mjs",
@@ -32,7 +32,8 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/**"
     ],
     "asar": true,
     "win": {
@@ -59,7 +60,8 @@
       ],
       "category": "public.app-category.video",
       "identity": null
-    }
+    },
+    "npmRebuild": false
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "^0.10.18",

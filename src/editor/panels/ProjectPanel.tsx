@@ -9,6 +9,7 @@ import { DRAG_MIME } from "./dragMime";
 import { ProjectTreeView } from "./projectTree/ProjectTreeView";
 import { feedbackCollector } from "../feedbackCollector";
 import { FeedbackSendModal } from "../FeedbackPrompt";
+import { ProjectFolderBar, useProjectFolderActions } from "./ProjectFolderBar";
 import { resourceFileKind, type ResourceFileKind } from "../resourceFileKind";
 
 export { DRAG_MIME } from "./dragMime";
@@ -49,6 +50,9 @@ export function ProjectPanel() {
   const audioInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
   const videoInput = useRef<HTMLInputElement>(null);
+
+  const projectFolder = useEditorStore((s) => s.projectFolder);
+  const folderActions = useProjectFolderActions();
 
   const [exportMode, setExportMode] = useState<ExportDialogMode | null>(null);
   /** §20.4b: 現在プロジェクトを破棄する操作の保存確認（New / zip インポート） */
@@ -124,16 +128,17 @@ export function ProjectPanel() {
   };
 
   const onDiscardConfirmSave = async () => {
-    // web 版: zip ダウンロードで保存。
-    // TODO(desktop): デスクトップ版では OS のファイルダイアログで保存先を指定して
-    //   書き出す（File System Access API / Electron）。現状は web と同じ zip 経路に
-    //   フォールバックする（§20.4b）。
+    // アプリ内保存のプロジェクトは zip ダウンロードで保存する（§20.4b）。
     await onExportZip();
     continueDiscardAction();
   };
 
   const onImportZip = async (file: File) => {
     const buf = await file.arrayBuffer();
+    if (projectFolder) {
+      await folderActions.importZip(buf);
+      return;
+    }
     await importZip(getFs(), buf);
     await loadFromFs();
   };
@@ -238,7 +243,7 @@ export function ProjectPanel() {
           {project?.meta.name ?? "No project"}
         </div>
         <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-          <button onClick={() => setDiscardConfirmAction("new")} disabled={zipBusy} style={btnStyleDisabled(zipBusy)}>New</button>
+          <button onClick={() => { if (projectFolder) void folderActions.create(); else setDiscardConfirmAction("new"); }} disabled={zipBusy} style={btnStyleDisabled(zipBusy)}>New</button>
           <button onClick={() => void saveToFs()} disabled={zipBusy} style={btnStyleDisabled(zipBusy)}>Save</button>
           <button onClick={() => void loadFromFs()} disabled={zipBusy} style={btnStyleDisabled(zipBusy)}>Reload</button>
           <button onClick={() => void onExportZip()} disabled={zipBusy} style={btnStyleDisabled(zipBusy)}>
@@ -254,10 +259,11 @@ export function ProjectPanel() {
               zip 失敗: {zipError}
             </span>
           )}
-          <button onClick={() => setDiscardConfirmAction("import")} disabled={zipBusy} style={btnStyleDisabled(zipBusy)}>⬆ zip</button>
+          <button onClick={() => { if (projectFolder) fileInput.current?.click(); else setDiscardConfirmAction("import"); }} disabled={zipBusy} style={btnStyleDisabled(zipBusy)}>⬆ zip</button>
           <input ref={fileInput} type="file" accept=".zip" style={{ display: "none" }}
             onChange={(e) => { const f = e.target.files?.[0]; if (f) void onImportZip(f); e.target.value = ""; }} />
         </div>
+        <ProjectFolderBar actions={folderActions} disabled={zipBusy} />
         <div style={{ marginTop: 4, display: "flex", gap: 4 }}>
           <button
             onClick={() => setExportMode("download")}
