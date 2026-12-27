@@ -24,8 +24,9 @@ export function directTextContentKey(obj: ResolvedObject): string | null {
     || component.props["geomEnabled"] === true
     || obj.mode3d === "raster3d"
   ) return null;
-  // 値が 0 の blur など、何も掛からない effect は無いものとして扱う。
-  const effects = (obj.effects ?? []).filter((e) => e.enabled);
-  if (effects.length > 0 && gpuFilterOps(effects)?.length !== 0) return null;
+  // 値が 0 の blur は無いものとして扱う（他の effect はノイズ生成などが重いので、ここでは評価しない）。
+  const idle = (obj.effects ?? []).every((e) => (
+    !e.enabled || (e.type === "blur" && gpuFilterOps([e], { w: 1, h: 1 })?.length === 0)));
+  if (!idle) return null;
   return JSON.stringify(component.props);
 }

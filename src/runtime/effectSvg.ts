@@ -3,6 +3,7 @@
 import { ditherVisibleAt, normalizeDitherPattern, type DitherPattern } from "./ditherMask";
 import { quantizeDitherReveal } from "./ditherReveal";
 import { seededRandom } from "./exprHelpers";
+import { lensMapping, lensSourceRadius, lensStageRatio, type LensOpts } from "./lensDistortion";
 import { rgbaToPngDataUri } from "./pngDataUri";
 
 export { ditherEffectiveReveal, quantizeDitherReveal } from "./ditherReveal";
@@ -96,7 +97,18 @@ export function scanlineTilePng(
  * なので拡大縮小補間の余地がなく exact）。垂直方向は h=h の 1:1（スケーリングなし）を維持し、
  * スライス境界の離散性（グリッチは離散が正）を崩さない。w×h → 1×h で ~w 倍軽量。
  */
-export function glitchSliceDisplaceMapPng(opts: {
+export function glitchSliceDisplaceMapPng(opts: GlitchSliceOpts): { uri: string; scale: number } {
+  const { codes, scale } = glitchSliceDisplaceCodes(opts);
+  const rgba = new Uint8Array(codes.length * 4);
+  codes.forEach((code, y) => {
+    rgba[y * 4] = code;
+    rgba[y * 4 + 1] = 128;
+    rgba[y * 4 + 3] = 255;
+  });
+  return { uri: rgbaToPngDataUri(rgba, 1, codes.length), scale };
+}
+
+export interface GlitchSliceOpts {
   w: number;
   h: number;
   sliceHeight: number;
@@ -104,14 +116,17 @@ export function glitchSliceDisplaceMapPng(opts: {
   density: number;
   seed: number;
   evolution: number;
-}): { uri: string; scale: number } {
+}
+
+/** 行ごとの X 変位コード（8bit・128 が中立）。PNG 版と GPU 版の共通の元。 */
+export function glitchSliceDisplaceCodes(opts: GlitchSliceOpts): { codes: Uint8Array; scale: number } {
   const h = Math.max(1, Math.round(opts.h));
   const sliceHeight = Math.max(2, Math.round(opts.sliceHeight));
   const maxShift = Math.max(0, opts.maxShift);
   const density = Math.min(1, Math.max(0, opts.density));
   const baseSeed = Math.max(0, Math.floor(opts.seed)) % 100000;
   const evoSeed = phaseToSeed(opts.evolution);
-  const rgba = new Uint8Array(1 * h * 4);
+  const codes = new Uint8Array(h);
   const numSlices = Math.ceil(h / sliceHeight);
   for (let k = 0; k < numSlices; k++) {
     const rng = seededRandom((baseSeed * 1000003 + k * 97 + evoSeed) >>> 0);
@@ -122,15 +137,9 @@ export function glitchSliceDisplaceMapPng(opts: {
     const rVal = Math.min(255, Math.max(0, Math.round(255 * (0.5 + shiftNorm * 0.5))));
     const y0 = k * sliceHeight;
     const y1 = Math.min(h, y0 + sliceHeight);
-    for (let y = y0; y < y1; y++) {
-      const o = y * 4;
-      rgba[o] = rVal;
-      rgba[o + 1] = 128;
-      rgba[o + 2] = 0;
-      rgba[o + 3] = 255;
-    }
+    codes.fill(rVal, y0, y1);
   }
-  return { uri: rgbaToPngDataUri(rgba, 1, h), scale: maxShift };
+  return { codes, scale: maxShift };
 }
 
 /**
@@ -202,6 +211,39 @@ export function pixelStretchDisplaceMaps(opts: PixelStretchOpts): {
   stage1: { uri: string; scale: number };
   stage2: { uri: string; scale: number } | null;
 } {
+  const { horiz, stage1, stage2 } = pixelStretchDisplaceCodes(opts);
+  const encode = ({ codes, scale }: DisplaceCodes): { uri: string; scale: number } => {
+    const n = codes.length;
+    const rgba = new Uint8Array(n * 4);
+    for (let i = 0; i < n; i++) {
+      const o = i * 4;
+      rgba[o] = horiz ? codes[i]! : 128; // R = X 変位
+      rgba[o + 1] = horiz ? 128 : codes[i]!; // G = Y 変位
+      rgba[o + 2] = 0;
+      rgba[o + 3] = 255;
+    }
+    return { uri: horiz ? rgbaToPngDataUri(rgba, n, 1) : rgbaToPngDataUri(rgba, 1, n), scale };
+  };
+  return { stage1: encode(stage1), stage2: stage2 && encode(stage2) };
+}
+
+/** 1 軸だけに依存する変位コード（8bit・128 が中立）と feDisplacementMap の scale（px）。 */
+export interface DisplaceCodes {
+  codes: Uint8Array;
+  scale: number;
+}
+
+/** 中立コード 128 が全画素に与える一様なずれ（px）。最後にこの分だけ逆へずらす。 */
+export function displaceNeutralBiasPx(scale: number): number {
+  return scale * (128 / 255 - 0.5);
+}
+
+/** pixelStretch の変位コード。PNG 版と GPU 版の共通の元。 */
+export function pixelStretchDisplaceCodes(opts: PixelStretchOpts): {
+  horiz: boolean;
+  stage1: DisplaceCodes;
+  stage2: DisplaceCodes | null;
+} {
   const horiz = opts.direction === "right" || opts.direction === "left";
   // 表示解像度(userSpace px)と grid 解像度(=表示×supersample)。全ての空間量は grid 単位で計算し、
   // feDisplacementMap へ渡す変位量だけ userSpace px へ割り戻す（g で割る）。g=1 で従来と厳密一致。
@@ -248,23 +290,11 @@ export function pixelStretchDisplaceMaps(opts: PixelStretchOpts): {
     achieved[i] = i + scale1 * (c1[i]! / 255 - 0.5);
   }
 
-  const encode = (codes: Uint8Array): string => {
-    const rgba = new Uint8Array(n * 4);
-    for (let i = 0; i < n; i++) {
-      const o = i * 4;
-      rgba[o] = horiz ? codes[i]! : 128; // R = X 変位
-      rgba[o + 1] = horiz ? 128 : codes[i]!; // G = Y 変位
-      rgba[o + 2] = 0;
-      rgba[o + 3] = 255;
-    }
-    return horiz ? rgbaToPngDataUri(rgba, n, 1) : rgbaToPngDataUri(rgba, 1, n);
-  };
-
   // 返す scale は feDisplacementMap の userSpace px。grid 単位 scale1 を g で割り戻す。
-  const stage1 = { uri: encode(c1), scale: scale1 / g };
+  const stage1 = { codes: c1, scale: scale1 / g };
 
   // stage2（残差補正）: scale1 ≤ 255 なら量子化誤差 ≤0.5px で不要。
-  if (scale1 <= 255) return { stage1, stage2: null };
+  if (scale1 <= 255) return { horiz, stage1, stage2: null };
   const window = Math.max(Math.ceil(scale1 / 255) + 2, sliceW);
   const d2 = new Int32Array(n);
   let maxAbs = 0;
@@ -285,13 +315,13 @@ export function pixelStretchDisplaceMaps(opts: PixelStretchOpts): {
     const a = Math.abs(best);
     if (a > maxAbs) maxAbs = a;
   }
-  if (maxAbs === 0) return { stage1, stage2: null };
+  if (maxAbs === 0) return { horiz, stage1, stage2: null };
   const scale2 = 2 * (maxAbs + 1); // grid 単位（エンコードに使用）
   const c2 = new Uint8Array(n);
   for (let i = 0; i < n; i++) {
     c2[i] = Math.round(clamp01(0.5 + d2[i]! / scale2) * 255);
   }
-  return { stage1, stage2: { uri: encode(c2), scale: scale2 / g } };
+  return { horiz, stage1, stage2: { codes: c2, scale: scale2 / g } };
 }
 
 /** pixelStretch の SVG primitives（feImage+feDisplacementMap の 1〜2 段チェーン）。 */
@@ -314,7 +344,7 @@ export function pixelStretchPrimitives(opts: PixelStretchOpts): string {
   // 中立コード 128 が `scale·(128/255−0.5)=scale/510` の一様変位を全ピクセルの両軸に与える。
   // 結果、レイヤー全体が原点方向へ (Σscale)/510 = len/255 ドリフトする（帯外は stage2 で補正されない）。
   // 逆方向の feOffset でこの一様バイアスを打ち消す（帯内は一様 smear のため見た目不変）。
-  const neutralBiasPx = (stage1.scale + (stage2 ? stage2.scale : 0)) * (128 / 255 - 0.5);
+  const neutralBiasPx = displaceNeutralBiasPx(stage1.scale + (stage2 ? stage2.scale : 0));
   parts.push(`<feOffset in="ps1" dx="${neutralBiasPx}" dy="${neutralBiasPx}"/>`);
   return parts.join("");
 }
@@ -368,12 +398,6 @@ export const LIVE_DISPLACEMENT_EFFECT_TYPES = new Set([
   ...FAST_DISPLACEMENT_EFFECT_TYPES,
   "opticsCompensation",
 ]);
-
-/** Optics Compensation — FOV 上限（tan 発散回避）。 */
-export const OPTICS_MAX_FOV_DEG = 170;
-
-/** AE FOV 目視キャリブ用内部スケール（ユーザーパラメータではない）。 */
-export const OPTICS_FOV_DEG_SCALE = 1;
 
 /** §27.5 Fast displacement — optional map blur stdDeviation (px, userSpace). */
 export const FAST_DISPLACE_AA_STD_DEV = 1;
@@ -629,122 +653,80 @@ export function rippleDisplacementSample(
   return { x: (dx / dist) * mag, y: (dy / dist) * mag };
 }
 
-/** 中心 (cx,cy) からレイヤー四隅までの最大距離。 */
-export function opticsRMax(cx: number, cy: number, w: number, h: number): number {
-  const lw = Math.max(1, w);
-  const lh = Math.max(1, h);
-  let max = 0;
-  for (const [px, py] of [[0, 0], [lw, 0], [0, lh], [lw, lh]] as const) {
-    max = Math.max(max, Math.hypot(px - cx, py - cy));
-  }
-  return Math.max(max, 1);
+/** 8bit map の 1 段階で許すずれ（px）と、写像を分ける段数の上限。 */
+const LENS_MAX_STEP_PX = 0.8;
+const LENS_MAX_STAGES = 4;
+
+function lensMaxRadiusPx(opts: LensOpts): number {
+  return Math.hypot(Math.max(opts.centerX, 1 - opts.centerX) * opts.w, Math.max(opts.centerY, 1 - opts.centerY) * opts.h);
 }
 
-/** 正規化半径 rn に対する Optics Compensation 写像先 rn'。 */
-export function opticsMappedRn(rn: number, fovDeg: number, reverse: boolean): number {
-  const clampedFov = Math.min(OPTICS_MAX_FOV_DEG, Math.max(0, fovDeg)) * OPTICS_FOV_DEG_SCALE;
-  const theta = (clampedFov * Math.PI) / 360;
-  if (theta < 1e-8 || rn <= 0) return rn;
-  const tanTheta = Math.tan(theta);
-  if (Math.abs(tanTheta) < 1e-8) return rn;
-  if (reverse) {
-    return Math.atan(rn * tanTheta) / theta;
-  }
-  return Math.tan(theta * rn) / tanTheta;
-}
-
-/** rn∈[0,1] 上の max |rn'−rn|（scale 算出用・四隅 rn=1 では 0 になり得る）。 */
-export function opticsMaxRadialDelta(fovDeg: number, reverse: boolean): number {
-  if (fovDeg <= 0) return 0;
+/** 半径 0..maxPx での最大の変位（px）。 */
+function maxRadialShiftPx(ratio: (rPx: number) => number, maxPx: number): number {
   let max = 0;
-  const steps = 128;
-  for (let i = 0; i <= steps; i++) {
-    const rn = i / steps;
-    const mapped = opticsMappedRn(rn, fovDeg, reverse);
-    max = Math.max(max, Math.abs(mapped - rn));
+  for (let i = 1; i <= 128; i++) {
+    const r = (i / 128) * maxPx;
+    max = Math.max(max, Math.abs(ratio(r) - 1) * r);
   }
   return max;
 }
 
-/** §27.3 Optics Compensation — 放射方向変位（正規化成分 [-1,1]）。純関数（INV-1）。 */
-export function opticsDisplacementSample(
-  dx: number,
-  dy: number,
-  rMax: number,
-  fovDeg: number,
-  reverse: boolean,
-): { x: number; y: number } {
-  const dist = Math.hypot(dx, dy);
-  if (dist < 1e-6 || rMax < 1e-6) return { x: 0, y: 0 };
-  const maxDeltaRn = opticsMaxRadialDelta(fovDeg, reverse);
-  if (maxDeltaRn < 1e-9) return { x: 0, y: 0 };
-  const rn = dist / rMax;
-  const rnPrime = opticsMappedRn(rn, fovDeg, reverse);
-  const radialDelta = (rnPrime - rn) * rMax;
-  const scalePx = rMax * maxDeltaRn;
-  const ux = dx / dist;
-  const uy = dy / dist;
-  return { x: (ux * radialDelta) / scalePx, y: (uy * radialDelta) / scalePx };
-}
-
-/** feDisplacementMap scale（px）— effectChain region 推定用。 */
-export function opticsDisplaceScalePx(
-  fieldOfView: number,
-  reverse: boolean,
-  w: number,
-  h: number,
-  centerX: number,
-  centerY: number,
-): number {
-  const fov = Math.max(0, fieldOfView);
-  const maxDeltaRn = opticsMaxRadialDelta(fov, reverse);
-  if (maxDeltaRn < 1e-9) return 0;
-  const lw = Math.max(1, Math.round(w));
-  const lh = Math.max(1, Math.round(h));
-  const cx = clamp01(centerX) * lw;
-  const cy = clamp01(centerY) * lh;
-  return opticsRMax(cx, cy, lw, lh) * maxDeltaRn;
+/** §27.3 Optics Compensation の最大の変位（px）。effectChain の region 推定用。 */
+export function lensMaxShiftPx(opts: LensOpts): number {
+  const m = lensMapping(opts);
+  if (!m) return 0;
+  return maxRadialShiftPx((r) => lensSourceRadius(m, r / m.axisPx) / (r / m.axisPx), lensMaxRadiusPx(opts));
 }
 
 /**
- * §27.3 Optics Compensation — FOV ベース放射 displacement map（PNG data URI）。
- *
- * AE Optics Compensation 相当（Resize / 色収差は Phase 2）。ripple と同型の 2D ベクトル map。
+ * §27.3 Optics Compensation — 放射方向の変位 map（PNG data URI）を、掛ける順に返す。
+ * 変位が大きいと 8bit の段が見えるため、写像を複数段に分ける（段の合成 = 元の写像）。
  */
-export function opticsCompensationDisplaceMap(
-  fieldOfView: number,
-  reverse: boolean,
-  centerX: number,
-  centerY: number,
-  w: number,
-  h: number,
-  quality = 1,
-): { uri: string; scale: number } {
-  const fov = Math.max(0, fieldOfView);
-  const maxDeltaRn = opticsMaxRadialDelta(fov, reverse);
-  const lw = Math.max(1, Math.round(w));
-  const lh = Math.max(1, Math.round(h));
-  const cx = clamp01(centerX) * lw;
-  const cy = clamp01(centerY) * lh;
-  const rMax = opticsRMax(cx, cy, lw, lh);
-  const scalePx = rMax * maxDeltaRn;
-  const scale = 2 * scalePx;
-
-  const { mw, mh } = rippleMapDims(lw, lh, quality);
-  const rgba = new Uint8Array(mw * mh * 4);
-  for (let my = 0; my < mh; my++) {
-    const ly = ((my + 0.5) / mh) * lh;
-    for (let mx = 0; mx < mw; mx++) {
-      const lx = ((mx + 0.5) / mw) * lw;
-      const { x, y } = opticsDisplacementSample(lx - cx, ly - cy, rMax, fov, reverse);
-      const o = (my * mw + mx) * 4;
-      rgba[o] = Math.round(clamp01(0.5 + 0.5 * x) * 255);
-      rgba[o + 1] = Math.round(clamp01(0.5 + 0.5 * y) * 255);
-      rgba[o + 2] = 128;
-      rgba[o + 3] = 255;
+export function lensDisplaceMaps(opts: LensOpts, quality = 1): { uri: string; scale: number }[] {
+  const m = lensMapping(opts);
+  const total = lensMaxShiftPx(opts);
+  if (!m || total < 1e-6) return [];
+  const { w, h } = opts;
+  const cx = opts.centerX * w;
+  const cy = opts.centerY * h;
+  const maxPx = lensMaxRadiusPx(opts);
+  const count = Math.min(LENS_MAX_STAGES, Math.max(1, Math.ceil((2 * total) / 255 / LENS_MAX_STEP_PX)));
+  const { mw, mh } = rippleMapDims(w, h, quality);
+  return Array.from({ length: count }, (_, i) => {
+    const byRadius = lensStageRatio(m, maxPx / m.axisPx, count, i + 1);
+    const ratio = (rPx: number): number => byRadius(rPx / m.axisPx);
+    const max = Math.max(1e-6, maxRadialShiftPx(ratio, maxPx) * 1.01);
+    const rgba = new Uint8Array(mw * mh * 4);
+    for (let my = 0, o = 0; my < mh; my++) {
+      const dy = ((my + 0.5) / mh) * h - cy;
+      for (let mx = 0; mx < mw; mx++, o += 4) {
+        const dx = ((mx + 0.5) / mw) * w - cx;
+        const k = (ratio(Math.hypot(dx, dy)) - 1) / (2 * max);
+        rgba[o] = Math.round(clamp01(0.5 + dx * k) * 255);
+        rgba[o + 1] = Math.round(clamp01(0.5 + dy * k) * 255);
+        rgba[o + 2] = 128;
+        rgba[o + 3] = 255;
+      }
     }
-  }
-  return { uri: rgbaToPngDataUri(rgba, mw, mh), scale };
+    return { uri: rgbaToPngDataUri(rgba, mw, mh), scale: 2 * max };
+  });
+}
+
+const LENS_CACHE_MAX = 32;
+const lensPrimitivesCache = new Map<string, string>();
+
+/** §27.3 Optics Compensation の SVG primitives。歪みが無ければ空文字。値が変わらない間は map を作り直さない。 */
+export function lensPrimitives(opts: LensOpts, quality = 1): string {
+  const key = JSON.stringify([opts, quality]);
+  const cached = lensPrimitivesCache.get(key);
+  if (cached !== undefined) return cached;
+  const primitives = lensDisplaceMaps(opts, quality).map(({ uri, scale }, i) => [
+    feImageLayer(uri, opts.w, opts.h, `lensMap${i}`),
+    `<feDisplacementMap in="${i === 0 ? "SourceGraphic" : `lens${i - 1}`}" in2="lensMap${i}" scale="${scale}" xChannelSelector="R" yChannelSelector="G" result="lens${i}"/>`,
+  ].join("")).join("");
+  if (lensPrimitivesCache.size >= LENS_CACHE_MAX) lensPrimitivesCache.clear();
+  lensPrimitivesCache.set(key, primitives);
+  return primitives;
 }
 
 /**
@@ -892,8 +874,7 @@ export const MOSAIC_TILE_MIN_DIM = 16;
  *
  * 旧実装（`<pattern>` 内で 2×`linearGradient` + `mix-blend-mode:screen` をブラウザに解決させる）
  * は compositor の per-draw コストが極端に重いことが実測で判明（§6.5 mosaic-lite-phase-a-bench-report.md、
- * `MainFrame.Draw` 208倍）。gradient の連続ランプを JS 側で事前計算し、`rippleDisplaceMap`/
- * `opticsCompensationDisplaceMap` と同じ「PNG に焼いて feImage で参照する」方式に統一する。
+ * `MainFrame.Draw` 208倍）。gradient の連続ランプを JS 側で事前計算し、`rippleDisplaceMap` と同じ「PNG に焼いて feImage で参照する」方式に統一する。
  * R = X 変位ランプ、G = Y 変位ランプ（どちらも tile 内で hi→lo の線形ランプ）、B は中立 128。
  */
 function mosaicTileRgba(block: number, tile: number): Uint8Array {
@@ -1237,6 +1218,25 @@ export function evolutionToOffsetPx(evolutionDeg: number, sizePx: number): { dx:
   return { dx: Math.cos(rad) * dist, dy: Math.sin(rad) * dist };
 }
 
+/** pixelSortLite の帯ごとの変位コード（8bit・128 が中立）。SVG 版と GPU 版の共通の元。 */
+export function lightPixelSortStrips(
+  threshold: number,
+  stripWidth: number,
+  intensity: number,
+  phaseDeg: number,
+  w: number,
+  h: number,
+): Uint8Array {
+  const count = Math.max(1, Math.ceil(Math.max(w, h) / Math.max(1, Math.round(stripWidth))));
+  const baseSeed = phaseToSeed(phaseDeg);
+  const inten = clamp01(intensity);
+  return Uint8Array.from({ length: count }, (_, i) => {
+    const rng = seededRandom((baseSeed + i) >>> 0)();
+    if (rng < 1 - clamp01(threshold) || inten <= 0) return 128;
+    return Math.round(clamp01(0.5 + 0.5 * inten * (0.35 + 0.65 * rng)) * 255);
+  });
+}
+
 /**
  * §27.3 pixelSortLite — ストリップ displacement map（GPU 近似ピクセルソート）。
  *
@@ -1254,25 +1254,9 @@ export function lightPixelSortDisplaceMapSvg(
   h: number,
 ): { uri: string; scale: number } {
   const sw = Math.max(1, Math.round(stripWidth));
-  const span = Math.max(w, h);
-  const numStrips = Math.max(1, Math.ceil(span / sw));
-  const baseSeed = phaseToSeed(phaseDeg);
-  const thr = clamp01(threshold);
-  const inten = clamp01(intensity);
-
-  const rects: string[] = [];
-  for (let i = 0; i < numStrips; i++) {
-    const rng = seededRandom((baseSeed + i) >>> 0)();
-    const active = rng >= 1 - thr;
-    const x = i * sw;
-    if (!active || inten <= 0) {
-      rects.push(`<rect x="${x}" y="0" width="${sw}" height="${h}" fill="rgb(128,128,128)"/>`);
-      continue;
-    }
-    const mag01 = inten * (0.35 + 0.65 * rng);
-    const g = Math.round(clamp01(0.5 + 0.5 * mag01) * 255);
-    rects.push(`<rect x="${x}" y="0" width="${sw}" height="${h}" fill="rgb(128,${g},128)"/>`);
-  }
+  const strips = lightPixelSortStrips(threshold, sw, intensity, phaseDeg, w, h);
+  const rects = Array.from(strips, (g, i) =>
+    `<rect x="${i * sw}" y="0" width="${sw}" height="${h}" fill="rgb(128,${g},128)"/>`);
 
   const cx = w / 2;
   const cy = h / 2;

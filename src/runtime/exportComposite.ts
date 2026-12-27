@@ -26,7 +26,7 @@ import { Canvas2DCompositor } from "./compositor/Canvas2DCompositor";
 import { WebGl2Compositor, canUseGpuFilters, canUseGpuText, canUseWebGl2Compositor } from "./compositor/WebGL2Compositor";
 import { isGpuCompositorEnabled } from "./compositor/gpuCompositorFlag";
 import { isGpuEffectSupported } from "./compositor/gpuEffectRegistry";
-import { gpuFilterOps } from "./compositor/gpuFilters";
+import { GPU_FILTER_EFFECTS } from "./compositor/gpuFilters";
 import { textInverse, textPlacement, textRasterScale, type GpuTextQuad, type TextRect } from "./compositor/gpuText";
 import { imageQuad, isGpuQuadsEnabled, solidQuad, type GpuQuad } from "./compositor/gpuQuad";
 import { globalPluginRegistry } from "./pluginRegistry";
@@ -829,8 +829,7 @@ function opCanvas(o: Extract<GpuOp, { kind: "draw" }>): HTMLCanvasElement {
 function isGpuAdjustmentChain(chain: ExportChain): boolean {
   if (!chain.rasterChain.every((e) => isGpuEffectSupported(e.effect.type))) return false;
   if (!hasFilterEffects(chain)) return true;
-  return gpuFilterOps(chain.preFilterEffects) !== null
-    && gpuFilterOps(chain.postFilterEffects) !== null
+  return [...chain.preFilterEffects, ...chain.postFilterEffects].every((e) => GPU_FILTER_EFFECTS.has(e.type))
     && canUseGpuFilters();
 }
 
