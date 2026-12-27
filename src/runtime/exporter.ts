@@ -2,6 +2,7 @@
 // 決定論 frame ステップ → DOM→raster (SVG foreignObject) → WebCodecs encode / PNG seq
 // Audio: OfflineAudioContext mix → AudioEncoder → mux
 
+import { collectReferencedAssetIds } from "./collectReferencedAssetIds";
 import JSZip from "jszip";
 import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4Target } from "mp4-muxer";
 import { Muxer as WebmMuxer, ArrayBufferTarget as WebmTarget } from "webm-muxer";
@@ -180,6 +181,11 @@ async function buildExportSession(input: {
     fontCache.loadFromProject(project, fs),
     imageCache.loadFromProject(project, fs),
   ]);
+  // 容量不足で読めない動画を抜いたまま書き出すと、完成したように見えて絵が欠ける（§11.1）。
+  const usedAssets = collectReferencedAssetIds(project, comp.id);
+  if (imageCache.getUnreadableVideos().some((id) => usedAssets.has(id))) {
+    throw new Error("ブラウザの空き容量が足りず、動画を読み込めませんでした。ディスクを空けるか、ほかのタブを閉じてからやり直してください。");
+  }
   renderer.setFontCache(fontCache);
   renderer.setImageCache(imageCache);
   renderer.setTextQuality(config.textRenderMode ?? "precise");

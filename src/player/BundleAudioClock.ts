@@ -3,8 +3,6 @@ import { readGainProp, sampleGain } from "../runtime/footageAudio";
 import { autoFadeMultiplierAtFrame, collectFadeClips, computeFadeSuppression, isAutoFadeEnabled, type FadeSuppression } from "../runtime/footageAutoFade";
 import {
   computePlaybackSyncState,
-  computePlaybackRateForSync,
-  dominantVideoSyncErrorSec,
   holdThresholdsForFps,
   initialPlaybackSyncState,
   type PlaybackSyncState,
@@ -12,12 +10,10 @@ import {
 } from "../runtime/playbackVideoSync";
 import { collectBundleFootageAudioSources, footageAudioMediaTimeSec } from "./bundleFootageAudio";
 
-/** §11.4 preview と同じ双方向同期を bundle にも配線するためのコールバック（省略可＝同期無効）。 */
+/** §11.4 映像遅れでタイムラインを止める（audioMaster=false）ための入力。省略 = 止めない。 */
 export interface BundleAudioClockSyncOptions {
   audioMaster?: boolean;
   getVideoClockSamples?: () => VideoClockSample[];
-  onPlaybackSyncState?: (state: PlaybackSyncState) => void;
-  onPlaybackRate?: (rate: number) => void;
 }
 
 /**
@@ -215,7 +211,7 @@ export class BundleAudioClock {
     // 進まない恒久フリーズになる。try/finally で「例外が起きても playing なら必ず次 rAF を
     // 予約する」を保証する（previewPlaybackLoop.ts と同型の自己修復）。
     try {
-      // §11.4 双方向同期: 映像遅れ→timeline hold（音声も pause）/ 映像先行→pauseVideo。
+      // §11.4 映像遅れ→timeline hold（音声も pause・audioMaster=false のときだけ）。
       // sync 未指定なら samples は常に [] → 常に非 hold（既存挙動と完全互換）。
       const samples = this.sync?.getVideoClockSamples?.() ?? [];
       this.syncState = computePlaybackSyncState(
@@ -224,10 +220,6 @@ export class BundleAudioClock {
         holdThresholdsForFps(this.fps),
         performance.now(),
       );
-      this.sync?.onPlaybackRate?.(
-        computePlaybackRateForSync(dominantVideoSyncErrorSec(samples), this.fps),
-      );
-      this.sync?.onPlaybackSyncState?.(this.syncState);
       if (this.syncState.holdTimeline && this.sync?.audioMaster === false) {
         if (this.frozenFrame === null) {
           const elapsedSec = (performance.now() - this.startWallMs) / 1000;

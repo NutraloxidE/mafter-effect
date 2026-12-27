@@ -54,12 +54,13 @@ describe("computeVideoLookaheadWarmupTargets", () => {
     ).toEqual([]);
   });
 
-  it("excludes upcoming clip with same assetId as currently active", () => {
-    expect(
-      computeVideoLookaheadWarmupTargets(50, 30, [clip("b", "assetA", 60)], {
-        activeAssetIds: new Set(["assetA"]),
-      }),
-    ).toEqual([]);
+  it("同じ asset から途切れず続くクリップは先読みせず、読み出し位置が飛ぶカットは先読みする", () => {
+    const prev = { ...clip("a", "assetA", 0), outPoint: 60 };
+    const activeAssetIds = new Set(["assetA"]);
+    const run = (trimStart: number) =>
+      computeVideoLookaheadWarmupTargets(50, 30, [prev, { ...clip("b", "assetA", 60), trimStart }], { activeAssetIds });
+    expect(run(60)).toEqual([]);
+    expect(run(300).map((t) => t.objectId)).toEqual(["b"]);
   });
 
   it("returns multiple different assets in inPoint order", () => {
@@ -208,5 +209,37 @@ describe("collectVideoClipsFromComp", () => {
         footageQuality: "medium",
       },
     ]);
+  });
+
+  describe("ネスト comp", () => {
+    const videoObj = (id: string, inPoint: number, outPoint: number, trimStart: number) =>
+      ({ id, enabled: true, inPoint, outPoint, components: [{ type: "video", props: { asset: "v", trimStart } }] });
+    const compObj = (id: string, compId: string, inPoint: number, outPoint: number, trimStart: number) =>
+      ({ id, enabled: true, inPoint, outPoint, components: [{ type: "comp", props: { compId, trimStart } }] });
+    const make = (id: string, fps: number, objects: unknown[]) =>
+      ({ id, kind: "timeline", fps, duration: 1000, objects }) as unknown as TimelineComposition;
+    const collect = (root: TimelineComposition, ...rest: TimelineComposition[]) =>
+      collectVideoClipsFromComp(root, (id) => rest.find((c) => c.id === id))
+        .map(({ objectId, inPoint, outPoint, trimStart }) => ({ objectId, inPoint, outPoint, trimStart }));
+
+    it("親の frame へ写し、表示範囲で切り詰めた分だけ読み出し位置を進める", () => {
+      const child = make("child", 30, [videoObj("a", 0, 60, 10), videoObj("b", 60, 200, 5), videoObj("c", 300, 400, 0)]);
+      expect(collect(make("root", 30, [compObj("n", "child", 100, 200, 20)]), child)).toEqual([
+        { objectId: "n/a", inPoint: 100, outPoint: 140, trimStart: 30 },
+        { objectId: "n/b", inPoint: 140, outPoint: 200, trimStart: 5 },
+      ]);
+    });
+
+    it("fps が違う子は秒で合わせる", () => {
+      const child = make("child", 60, [videoObj("a", 60, 120, 30)]);
+      expect(collect(make("root", 30, [compObj("n", "child", 0, 500, 0)]), child)).toEqual([
+        { objectId: "n/a", inPoint: 30, outPoint: 60, trimStart: 15 },
+      ]);
+    });
+
+    it("循環していても深さの上限で止まる", () => {
+      const loop = make("loop", 30, [videoObj("a", 0, 10, 0), compObj("n", "loop", 0, 100, 0)]);
+      expect(collect(loop, loop).length).toBeLessThan(10);
+    });
   });
 });
