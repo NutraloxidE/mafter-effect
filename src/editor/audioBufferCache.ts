@@ -16,6 +16,8 @@ function getCtx(): AudioContext | null {
 }
 
 const buffers = new Map<string, AudioBuffer>();
+/** decode できなかった asset（音声トラックの無い動画など）。再生のたびに全体を読み直さない。 */
+const undecodable = new Set<string>();
 const inflight = new Map<string, Promise<AudioBuffer | null>>();
 
 /** メモリ常駐済みバッファを同期取得（無ければ undefined）。 */
@@ -33,6 +35,7 @@ export function loadAudioBuffer(
 ): Promise<AudioBuffer | null> {
   const hit = buffers.get(assetId);
   if (hit) return Promise.resolve(hit);
+  if (undecodable.has(assetId)) return Promise.resolve(null);
   const pending = inflight.get(assetId);
   if (pending) return pending;
   const task = (async (): Promise<AudioBuffer | null> => {
@@ -41,7 +44,11 @@ export function loadAudioBuffer(
     try {
       const bytes = await readBytes();
       const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-      const buf = await ctx.decodeAudioData(ab);
+      const buf = await ctx.decodeAudioData(ab).catch(() => null);
+      if (!buf) {
+        undecodable.add(assetId);
+        return null;
+      }
       buffers.set(assetId, buf);
       return buf;
     } catch {
@@ -57,6 +64,7 @@ export function loadAudioBuffer(
 /** アセット削除時にメモリ常駐バッファを破棄する。 */
 export function evictAudioBuffer(assetId: string): void {
   buffers.delete(assetId);
+  undecodable.delete(assetId);
   inflight.delete(assetId);
 }
 

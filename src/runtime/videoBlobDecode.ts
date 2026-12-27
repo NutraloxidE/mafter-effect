@@ -35,14 +35,10 @@ function ensureWorker(): Worker | null {
   }
 }
 
-function decodeVideoBlobUrlMainThread(buf: Uint8Array, mime: string): string {
-  return URL.createObjectURL(new Blob([buf as Uint8Array<ArrayBuffer>], { type: mime }));
-}
-
-/** 動画バイナリ → blob: URL。Worker が使えれば Blob 構築をオフロードする（§28 UX 最適化・Phase 2b）。 */
-export async function decodeVideoBlobUrl(buf: Uint8Array, mime: string): Promise<string> {
+/** 動画バイナリ → Blob。Worker が使えれば Blob 構築をオフロードする（§28 UX 最適化・Phase 2b）。 */
+export async function decodeVideoBlob(buf: Uint8Array, mime: string): Promise<Blob> {
   const w = ensureWorker();
-  if (!w) return decodeVideoBlobUrlMainThread(buf, mime);
+  if (!w) return new Blob([buf as Uint8Array<ArrayBuffer>], { type: mime });
 
   // transfer は元の ArrayBuffer を detach する。呼び出し側が渡してきたバッファを所有している
   // 保証は無く、実際 MemoryFs は内部ストレージをそのまま返すため、transfer した時点でそのファイル
@@ -51,13 +47,11 @@ export async function decodeVideoBlobUrl(buf: Uint8Array, mime: string): Promise
   const ab: ArrayBuffer = buf.slice().buffer as ArrayBuffer;
 
   const id = nextId++;
-  const blob = await new Promise<Blob>((resolve, reject) => {
+  return new Promise<Blob>((resolve, reject) => {
     pending.set(id, { resolve, reject });
     const req: VideoBlobRequest = { id, buffer: ab, mime };
     w.postMessage(req, [ab]);
   });
-  // URL 発行は必ずメインスレッドで（Worker 発行の blob: URL は <video> から参照できない）。
-  return URL.createObjectURL(blob);
 }
 
 /** テスト用: Worker 状態をリセット。 */

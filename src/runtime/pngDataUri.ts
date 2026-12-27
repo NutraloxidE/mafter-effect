@@ -45,28 +45,29 @@ function u32be(n: number): number[] {
 
 /** zlib stored（無圧縮）ストリームを生成する。 */
 function zlibStore(raw: Uint8Array): Uint8Array {
-  const out: number[] = [0x78, 0x01]; // CMF, FLG（(0x7801 % 31 === 0)）
   const MAX = 0xffff;
-  let offset = 0;
-  while (offset < raw.length) {
+  const blocks = Math.ceil(raw.length / MAX);
+  const out = new Uint8Array(2 + blocks * 5 + raw.length + 4);
+  out.set([0x78, 0x01]); // CMF, FLG（(0x7801 % 31 === 0)）
+  let at = 2;
+  for (let offset = 0; offset < raw.length; offset += MAX) {
     const len = Math.min(MAX, raw.length - offset);
     const isLast = offset + len >= raw.length ? 1 : 0;
-    out.push(isLast);
-    out.push(len & 0xff, (len >>> 8) & 0xff);
-    const nlen = ~len & 0xffff;
-    out.push(nlen & 0xff, (nlen >>> 8) & 0xff);
-    for (let i = 0; i < len; i++) out.push(raw[offset + i]!);
-    offset += len;
+    out.set([isLast, len & 0xff, len >>> 8, ~len & 0xff, (~len >>> 8) & 0xff], at);
+    out.set(raw.subarray(offset, offset + len), at + 5);
+    at += 5 + len;
   }
-  const adler = adler32(raw);
-  out.push(...u32be(adler));
-  return Uint8Array.from(out);
+  out.set(u32be(adler32(raw)), at);
+  return out;
 }
 
-function chunk(type: string, data: Uint8Array): number[] {
-  const typeBytes = [type.charCodeAt(0), type.charCodeAt(1), type.charCodeAt(2), type.charCodeAt(3)];
-  const body = Uint8Array.from([...typeBytes, ...data]);
-  return [...u32be(data.length), ...body, ...u32be(crc32(body))];
+function chunk(type: string, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + data.length);
+  out.set(u32be(data.length));
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  out.set(u32be(crc32(out.subarray(4, 8 + data.length))), 8 + data.length);
+  return out;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -98,12 +99,17 @@ export function rgbaToPngDataUri(rgba: Uint8Array, width: number, height: number
     0, // filter
     0, // interlace
   ]);
-  const idat = zlibStore(raw);
-  const png = Uint8Array.from([
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // signature
-    ...chunk("IHDR", ihdr),
-    ...chunk("IDAT", idat),
-    ...chunk("IEND", new Uint8Array(0)),
-  ]);
+  const parts = [
+    Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), // signature
+    chunk("IHDR", ihdr),
+    chunk("IDAT", zlibStore(raw)),
+    chunk("IEND", new Uint8Array(0)),
+  ];
+  const png = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    png.set(p, at);
+    at += p.length;
+  }
   return `data:image/png;base64,${bytesToBase64(png)}`;
 }

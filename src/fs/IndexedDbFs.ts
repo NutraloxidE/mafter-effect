@@ -5,6 +5,7 @@ import {
   toBytes,
   type FileSystem,
 } from "./FileSystem";
+import { OpfsMediaCache } from "./OpfsMediaCache";
 
 // §11.1 IndexedDbFs — path 文字列 → blob(Uint8Array) を 1 つの object store に格納。
 // list は全 key を prefix フィルタ（MVP の素直な実装。アセット数が増えたら IDBKeyRange 範囲クエリへ）。
@@ -12,6 +13,9 @@ import {
 
 const DEFAULT_DB = "mafter-effect-fs";
 const STORE = "files";
+/** これ以上の素材は OPFS の File で渡す（§11.1）。小さい物は写しを作る手間とディスクのほうが高い。 */
+const MEDIA_FILE_MIN_BYTES = 32 * 1024 * 1024;
+const MEDIA_DIR = "assets";
 
 function openDb(dbName: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -41,9 +45,11 @@ function promisifyRequest<T>(req: IDBRequest<T>): Promise<T> {
 export class IndexedDbFs implements FileSystem {
   private dbPromise: Promise<IDBDatabase>;
   private readonly dbName: string;
+  private readonly media: OpfsMediaCache;
 
   constructor(dbName: string = DEFAULT_DB) {
     this.dbName = dbName;
+    this.media = new OpfsMediaCache(dbName);
     this.dbPromise = openDb(dbName);
   }
 
@@ -92,13 +98,36 @@ export class IndexedDbFs implements FileSystem {
     return out;
   }
 
+  /**
+   * §11.1 再生用に素材を読む。大きい物はディスク上の File、それ以外はバイト列。無ければ null。
+   * IndexedDbFs 固有メソッド（readBatch と同じく呼び出し側で有無を判定する）。
+   */
+  async readMedia(path: string): Promise<File | Uint8Array | null> {
+    const key = normalizePath(path);
+    if (!isUnder(MEDIA_DIR, key)) return (await this.readBatch([key])).get(key) ?? null;
+    return this.media.exclusive(key, async () => {
+      if (!(await this.exists(key))) return null;
+      const cached = await this.media.open(key);
+      if (cached) return cached;
+      const loaded = await this.media.load({ dbName: this.dbName, storeName: STORE, key, minBytes: MEDIA_FILE_MIN_BYTES });
+      if (loaded !== undefined) return loaded;
+      const bytes = await this.read(key);
+      if (bytes.byteLength < MEDIA_FILE_MIN_BYTES) return bytes;
+      return (await this.media.store(key, bytes)) ?? bytes;
+    });
+  }
+
   async readText(path: string): Promise<string> {
     return bytesToText(await this.read(path));
   }
 
   async write(path: string, data: Uint8Array | string): Promise<void> {
-    const store = await this.tx("readwrite");
-    await promisifyRequest(store.put(toBytes(data), normalizePath(path)));
+    const key = normalizePath(path);
+    const bytes = toBytes(data);
+    await this.changing(key, bytes, async () => {
+      const store = await this.tx("readwrite");
+      await promisifyRequest(store.put(bytes, key));
+    });
   }
 
   async list(dir: string): Promise<string[]> {
@@ -120,8 +149,20 @@ export class IndexedDbFs implements FileSystem {
   }
 
   async delete(path: string): Promise<void> {
-    const store = await this.tx("readwrite");
-    await promisifyRequest(store.delete(normalizePath(path)));
+    const key = normalizePath(path);
+    await this.changing(key, null, async () => {
+      const store = await this.tx("readwrite");
+      await promisifyRequest(store.delete(key));
+    });
+  }
+
+  /** 正本を変える前に、古くなる再生用の写しを捨てる。 */
+  private async changing(key: string, next: Uint8Array | null, change: () => Promise<void>): Promise<void> {
+    if (!isUnder(MEDIA_DIR, key)) return change();
+    await this.media.exclusive(key, async () => {
+      await this.media.invalidate(key, next);
+      await change();
+    });
   }
 
   async mkdir(_path: string): Promise<void> {

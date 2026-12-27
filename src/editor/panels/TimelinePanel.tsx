@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   applyKfEasing,
   buildKfPatches,
@@ -33,6 +33,7 @@ import type {
   SceneObject,
   Transform,
   Vec3,
+  Project,
 } from "../../core/schema";
 import { sampleAny, sampleScalar, sampleVec3 } from "../../runtime/interpolate";
 import { activeCameraAt } from "../../runtime/resolve";
@@ -168,7 +169,14 @@ export function TimelinePanel() {
     return previewCacheService.subscribePrecompFrames(setCachedPrecompFrames);
   }, [compId, workAreaRevision]);
   // P1-5: タイムラインは zOrder 降順で表示（最前面=最上段, AE 準拠）。配列順ではなく描画順に並べる。
-  const objects = [...(comp?.objects ?? [])].sort((a, b) => b.zOrder - a.zOrder);
+  const objects = useMemo(
+    () => [...(comp?.objects ?? [])].sort((a, b) => b.zOrder - a.zOrder),
+    [comp?.objects],
+  );
+  const matteSourceIds = useMemo(
+    () => new Set(resolveTrackMattePairs(objects).map((p) => p.matteId)),
+    [objects],
+  );
 
   // §6.5: 現フレームで実際に出力に使われるカメラ（最前面の可視カメラ）。CAM● バッジに使う。
   const autoActiveCameraId = comp ? (activeCameraAt(comp, frame)?.id ?? null) : null;
@@ -246,10 +254,10 @@ export function TimelinePanel() {
   }, [compId, duration]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // P0-1: frame → % 変換（viewRange 基準）。
-  const frameToPercent = (f: number): number => {
+  const frameToPercent = useCallback((f: number): number => {
     const span = viewRange.end - viewRange.start;
     return span > 0 ? ((f - viewRange.start) / span) * 100 : 0;
-  };
+  }, [viewRange]);
 
   // P0-1: グラフ列の px → frame 変換（viewRange 基準）。生のフレーム値（スナップは snapFrame で別途適用）。
   const pxToFrame = (clientX: number): Frame => {
@@ -1203,7 +1211,7 @@ export function TimelinePanel() {
           </div>
         )}
         {objects.map((obj, i) => (
-          <LayerRow
+          <LayerRowSlot
             key={obj.id}
             obj={obj}
             index={i + 1}
@@ -1230,16 +1238,16 @@ export function TimelinePanel() {
             onRemove={() => removeObject(obj.id)}
             onUpdate={updateObject}
             onRename={(name) => renameObject(obj.id, name)}
-            labelTargetIds={selectedIds.includes(obj.id) && selectedIds.length > 1 ? selectedIds : [obj.id]}
+            multiSelectedIds={selectedIds.includes(obj.id) && selectedIds.length > 1 ? selectedIds : null}
             onSetLabelIndex={setLayerLabelIndex}
             onSetParent={handleSetParent}
             onToggleLayersLock={handleToggleLayersLock}
             allObjects={objects}
+            isMatteSource={matteSourceIds.has(obj.id)}
             activeCameraId={autoActiveCameraId}
             onPreviewPatch={(id, patch) => setPreviewOverride({ objectId: id, patch })}
             frameToPercent={frameToPercent}
-            sourceExtent={project ? getLayerSourceExtent(obj, project, fps) : null}
-            audio={project ? getAudioLayerInfo(obj, project, getLayerSourceExtent(obj, project, fps)) : null}
+            project={project}
             waveformMode={waveformMode}
             fps={fps}
             getFs={getFs}
@@ -1776,7 +1784,8 @@ function Playhead({ frame, frameToPercent }: { frame: number; frameToPercent: (f
   );
 }
 
-function PlayheadTick({ frame, frameToPercent }: { frame: number; frameToPercent: (f: number) => number }) {
+function PlayheadTick({ frameToPercent }: { frameToPercent: (f: number) => number }) {
+  const frame = useEditorStore((s) => s.currentFrame);
   return (
     <div
       style={{
@@ -1798,6 +1807,7 @@ interface LayerRowProps {
   index: number;
   arrayIdx: number;
   duration: number;
+  /** プロパティ行の値表示用。畳んだ行では 0 固定（フレームが進むたびに行を作り直さないため）。 */
   frame: Frame;
   selected: boolean;
   expandMode: ExpandMode | undefined;
@@ -1823,7 +1833,9 @@ interface LayerRowProps {
   onSetLabelIndex: (ids: string[], index: LabelIndex | undefined) => void;
   onToggleLayersLock: (clickedId: string, targetIds: string[]) => void;
   onSetParent: (sourceObjId: string, newParentId: string | null) => void;
-  allObjects: SceneObject[];
+  getAllObjects: () => SceneObject[];
+  parentCandidates: SceneObject[];
+  isMatteSource: boolean;
   activeCameraId: string | null;
   onPreviewPatch?: (id: string, patch: Partial<SceneObject>) => void;
   frameToPercent: (f: number) => number;
@@ -2015,15 +2027,84 @@ function ParentSelect({
   );
 }
 
-function LayerRow(props: LayerRowProps) {
-  const { obj, index, frame, selected, expandMode, selectedKfs, kfDrag, isDropTarget, barDrag, graphMode, viewRange, cachedLocalFrames, cachedPrecompFrames, sourceExtent, audio, waveformMode, fps, getFs, onSetProp, beginKfDrag, beginLayerBarDrag, onKfRightClick, onToggleExpand, onSelectLayer, onRemove, onUpdate, onRename, labelTargetIds, onSetLabelIndex, onToggleLayersLock, onSetParent, allObjects, activeCameraId, onPreviewPatch, frameToPercent, onLayerDragStart, onLayerDragOver, onLayerDrop, onLayerDragEnd } = props;
+type LayerRowHandlers = Pick<LayerRowProps,
+  | "onSetProp" | "beginKfDrag" | "beginLayerBarDrag" | "onKfRightClick" | "onToggleExpand" | "onSelectLayer"
+  | "onRemove" | "onUpdate" | "onRename" | "onSetLabelIndex" | "onToggleLayersLock" | "onSetParent"
+  | "onPreviewPatch" | "onLayerDragStart" | "onLayerDragOver" | "onLayerDrop" | "onLayerDragEnd">;
+
+type LayerRowSlotProps =
+  Omit<LayerRowProps, "labelTargetIds" | "sourceExtent" | "audio" | "getAllObjects" | "parentCandidates">
+  & { multiSelectedIds: string[] | null; allObjects: SceneObject[]; project: Project | null };
+
+/**
+ * LayerRow をフレーム送り・ドラッグのたびに描き直さないための受け口。
+ *
+ * パネルは毎フレーム再描画され、行に渡すハンドラも毎回作り直される。ここでハンドラを「常に最新を呼ぶ
+ * 固定の関数」に置き換え、行が実際に使う値だけを memo に比較させる（行ごとの親レイヤー選択肢は
+ * レイヤー数ぶんあるため、描き直すとレイヤー数の 2 乗の要素を毎フレーム作ることになる）。
+ */
+function LayerRowSlot(slot: LayerRowSlotProps) {
+  const { multiSelectedIds, allObjects, project, ...row } = slot;
+  const latest = useRef(slot);
+  latest.current = slot;
+  const [handlers] = useState<LayerRowHandlers>(() => ({
+    onSetProp: (...a) => latest.current.onSetProp(...a),
+    beginKfDrag: (...a) => latest.current.beginKfDrag(...a),
+    beginLayerBarDrag: (...a) => latest.current.beginLayerBarDrag(...a),
+    onKfRightClick: (...a) => latest.current.onKfRightClick(...a),
+    onToggleExpand: () => latest.current.onToggleExpand(),
+    onSelectLayer: (...a) => latest.current.onSelectLayer(...a),
+    onRemove: () => latest.current.onRemove(),
+    onUpdate: (...a) => latest.current.onUpdate(...a),
+    onRename: (...a) => latest.current.onRename(...a),
+    onSetLabelIndex: (...a) => latest.current.onSetLabelIndex(...a),
+    onToggleLayersLock: (...a) => latest.current.onToggleLayersLock(...a),
+    onSetParent: (...a) => latest.current.onSetParent(...a),
+    onPreviewPatch: (...a) => latest.current.onPreviewPatch?.(...a),
+    onLayerDragStart: () => latest.current.onLayerDragStart(),
+    onLayerDragOver: () => latest.current.onLayerDragOver(),
+    onLayerDrop: () => latest.current.onLayerDrop(),
+    onLayerDragEnd: () => latest.current.onLayerDragEnd(),
+  }));
+  const getAllObjects = useCallback(() => latest.current.allObjects, []);
+
+  const { obj, fps } = row;
+  const labelTargetIds = useMemo(() => multiSelectedIds ?? [obj.id], [multiSelectedIds, obj.id]);
+  const sourceExtent = useMemo(() => (project ? getLayerSourceExtent(obj, project, fps) : null), [obj, project, fps]);
+  const audio = useMemo(() => (project ? getAudioLayerInfo(obj, project, sourceExtent) : null), [obj, project, sourceExtent]);
+
+  // 表示に使うのは id と名前だけなので、他のレイヤーの位置などが変わっても同じ配列を渡し続ける。
+  const candidatesRef = useRef<SceneObject[]>([]);
+  const parentCandidates = useMemo(() => {
+    const next = listParentCandidates(allObjects, obj.id);
+    const prev = candidatesRef.current;
+    const same = prev.length === next.length && next.every((c, i) => c.id === prev[i]!.id && c.name === prev[i]!.name);
+    if (!same) candidatesRef.current = next;
+    return candidatesRef.current;
+  }, [allObjects, obj.id]);
+
+  return (
+    <LayerRow
+      {...row}
+      {...handlers}
+      frame={row.expandMode ? row.frame : 0}
+      labelTargetIds={labelTargetIds}
+      sourceExtent={sourceExtent}
+      audio={audio}
+      getAllObjects={getAllObjects}
+      parentCandidates={parentCandidates}
+    />
+  );
+}
+
+const LayerRow = memo(function LayerRow(props: LayerRowProps) {
+  const { obj, index, frame, selected, expandMode, selectedKfs, kfDrag, isDropTarget, barDrag, graphMode, viewRange, cachedLocalFrames, cachedPrecompFrames, sourceExtent, audio, waveformMode, fps, getFs, onSetProp, beginKfDrag, beginLayerBarDrag, onKfRightClick, onToggleExpand, onSelectLayer, onRemove, onUpdate, onRename, labelTargetIds, onSetLabelIndex, onToggleLayersLock, onSetParent, getAllObjects, parentCandidates, isMatteSource, activeCameraId, onPreviewPatch, frameToPercent, onLayerDragStart, onLayerDragOver, onLayerDrop, onLayerDragEnd } = props;
   const [renaming, setRenaming] = useState(false);
   const locked = isLayerLocked(obj);
 
   // レイヤー行の右クリックメニュー（汎用基盤の実例）。既存ストアアクションを再利用する。
   const openContextMenu = useContextMenuStore((s) => s.openContextMenu);
   const selectObjects = useEditorStore((s) => s.selectObjects);
-  const selectedObjectIds = useEditorStore((s) => s.selectedObjectIds);
   const updateObjects = useEditorStore((s) => s.updateObjects);
   const duplicateSelected = useEditorStore((s) => s.duplicateSelected);
   const splitSelected = useEditorStore((s) => s.splitSelected);
@@ -2034,6 +2115,7 @@ function LayerRow(props: LayerRowProps) {
     // 未選択行を右クリックしたら先に単独選択（AE 挙動）。ロック中は選択しない。
     if (!selected && !locked) selectObjects([obj.id]);
     if (!selected && locked) return;
+    const { selectedObjectIds } = useEditorStore.getState();
     const targetIds = selected && selectedObjectIds.length > 0 ? selectedObjectIds : [obj.id];
     const multi = targetIds.length > 1;
     const items: ContextMenuItem[] = [
@@ -2082,7 +2164,7 @@ function LayerRow(props: LayerRowProps) {
         kind: "action",
         label: "すべて表示",
         onSelect: () => {
-          const patches = unlockedVisibilityPatches(allObjects, true);
+          const patches = unlockedVisibilityPatches(getAllObjects(), true);
           if (patches.length > 0) updateObjects(patches, "Show all unlocked layers");
         },
       },
@@ -2090,7 +2172,7 @@ function LayerRow(props: LayerRowProps) {
         kind: "action",
         label: "すべて非表示",
         onSelect: () => {
-          const patches = unlockedVisibilityPatches(allObjects, false);
+          const patches = unlockedVisibilityPatches(getAllObjects(), false);
           if (patches.length > 0) updateObjects(patches, "Hide all unlocked layers");
         },
       },
@@ -2179,7 +2261,7 @@ function LayerRow(props: LayerRowProps) {
               3D
             </button>
           )}
-          <SolidColorChip obj={obj} frame={frame} onUpdate={onUpdate} onPreviewPatch={onPreviewPatch} readOnly={locked} />
+          <SolidColorChip obj={obj} onUpdate={onUpdate} onPreviewPatch={onPreviewPatch} readOnly={locked} />
           {renaming ? (
             <input
               autoFocus
@@ -2223,7 +2305,7 @@ function LayerRow(props: LayerRowProps) {
                 TrkMat
               </span>
             )}
-            {resolveTrackMattePairs(allObjects).some((p) => p.matteId === obj.id) && (
+            {isMatteSource && (
               <span style={{ marginLeft: 4, fontSize: 9, color: "#a080c0", fontWeight: 600 }} title="直下レイヤーのトラックマット源（合成には出ない）">
                 マット
               </span>
@@ -2245,7 +2327,7 @@ function LayerRow(props: LayerRowProps) {
           )}
           <ParentSelect
             obj={obj}
-            candidates={listParentCandidates(allObjects, obj.id)}
+            candidates={parentCandidates}
             onChange={(parentId) => onSetParent(obj.id, parentId)}
             disabled={locked}
           />
@@ -2305,7 +2387,7 @@ function LayerRow(props: LayerRowProps) {
               frameToPercent={frameToPercent}
             />
           )}
-          <PlayheadTick frame={frame} frameToPercent={frameToPercent} />
+          <PlayheadTick frameToPercent={frameToPercent} />
         </div>
       </div>
 
@@ -2425,7 +2507,7 @@ function LayerRow(props: LayerRowProps) {
       )}
     </div>
   );
-}
+});
 
 // §31.2 Solid レイヤー行のカラースウォッチチップ。クリックでネイティブピッカー。
 // RGB のみクイック変更（alpha は Inspector の ColorSwatch に委ねる）。
@@ -2441,15 +2523,16 @@ function hexToRgb(hex: string): { r: number; g: number; b: number } | null {
 }
 
 function SolidColorChip({
-  obj, frame, onUpdate, onPreviewPatch, readOnly = false,
+  obj, onUpdate, onPreviewPatch, readOnly = false,
 }: {
   obj: SceneObject;
-  frame: number;
   onUpdate: (id: string, patch: Partial<SceneObject>, label?: string) => void;
   onPreviewPatch?: (id: string, patch: Partial<SceneObject>) => void;
   readOnly?: boolean;
 }) {
   const compIdx = obj.components.findIndex((c) => c.type === "solid");
+  // 色を持たない行までフレームごとに描き直さない。
+  const frame = useEditorStore((s) => (compIdx < 0 ? 0 : s.currentFrame));
   if (compIdx < 0 || obj.isNull || obj.isAdjustment) return null;
   const colorProp = obj.components[compIdx]!.props["color"];
   if (!isAnimatedProp(colorProp)) return null;
@@ -2943,10 +3026,10 @@ function PropRowComponent({
 // §22 グラフエディタ: 数値/Vec3 プロパティの値カーブを描画・編集するレーン。
 const GRAPH_H = 76;
 function GraphLane({
-  prop, objId, propPath, frame, viewRange, frameToPercent, onSetProp,
+  prop, objId, propPath, viewRange, frameToPercent, onSetProp,
 }: {
   prop: AnimatedProp<unknown>;
-  objId: string; propPath: PropPath; frame: Frame;
+  objId: string; propPath: PropPath;
   viewRange: { start: number; end: number };
   frameToPercent: (f: number) => number;
   onSetProp: (objId: string, path: PropPath, next: AnimatedProp<unknown>, label: string) => void;
@@ -3062,7 +3145,7 @@ function GraphLane({
 
   return (
     <div ref={laneRef} style={{ position: "relative", flex: 1, height: GRAPH_H, overflow: "hidden", background: "#141414" }}>
-      <PlayheadTick frame={frame} frameToPercent={frameToPercent} />
+      <PlayheadTick frameToPercent={frameToPercent} />
       <svg width="100%" height={GRAPH_H} viewBox={`0 0 100 ${GRAPH_H}`} preserveAspectRatio="none" style={{ position: "absolute", inset: 0, overflow: "visible" }}>
         {/* 値カーブ */}
         {curvePaths.map((c, i) => (
@@ -3161,11 +3244,11 @@ function PropRowShell({
         <div style={{ display: "flex", gap: 3, flex: 1 }}>{children}</div>
       </div>
       {showGraph ? (
-        <GraphLane prop={prop} objId={objId} propPath={propPath} frame={frame} viewRange={viewRange} frameToPercent={frameToPercent} onSetProp={onSetProp} />
+        <GraphLane prop={prop} objId={objId} propPath={propPath} viewRange={viewRange} frameToPercent={frameToPercent} onSetProp={onSetProp} />
       ) : (
       /* keyframe row in graph column */
       <div style={{ position: "relative", flex: 1, minHeight: 20, overflow: "hidden" }}>
-        <PlayheadTick frame={frame} frameToPercent={frameToPercent} />
+        <PlayheadTick frameToPercent={frameToPercent} />
         {prop.keyframes.map((kf) => {
           const key = kfKey(objId, propPath, kf.frame);
           const isSelected = selectedKfs.has(key);

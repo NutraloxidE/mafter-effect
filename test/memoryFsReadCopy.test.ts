@@ -6,7 +6,7 @@ describe("MemoryFs read semantics", () => {
     const fs = new MemoryFs();
     await fs.write("assets/clip.mp4", new Uint8Array([1, 2, 3, 4]));
 
-    // A reader is free to transfer the buffer it was handed — decodeVideoBlobUrl posts it to a
+    // A reader is free to transfer the buffer it was handed — decodeVideoBlob posts it to a
     // Web Worker, which detaches it. Handing out the stored array made that destroy the file: a
     // composition using the same video on two layers read nothing the second time, and its
     // <video> sat at readyState 0 with no error, which is not a failure anyone can diagnose.

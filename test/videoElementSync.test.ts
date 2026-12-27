@@ -78,14 +78,6 @@ describe("syncVideoElementTime", () => {
     expect(video.muted).toBe(true);
   });
 
-  it("forceMuted still pauses for sync without seeking (unrelated to mute)", () => {
-    const video = mockVideo(1.5, false, { muted: true });
-    syncVideoElementTime(video, 1.0, 30, { playbackMode: true, pauseForSync: true, forceMuted: true });
-    expect(video.pause).toHaveBeenCalled();
-    expect(video.currentTime).toBe(1.5);
-    expect(video.play).not.toHaveBeenCalled();
-  });
-
   it("keeps the video unmuted while already playing", () => {
     const video = mockVideo(1, false, { muted: true });
     syncVideoElementTime(video, 1 + 1 / 30, 30, { playbackMode: true });
@@ -94,10 +86,7 @@ describe("syncVideoElementTime", () => {
 
   it("applies playbackRate only during playback mode", () => {
     const video = mockVideo(1, false);
-    syncVideoElementTime(video, 1 + 1 / 30, 30, {
-      playbackMode: true,
-      playbackRateForSync: 1.04,
-    });
+    syncVideoElementTime(video, 1 + 1 / 30, 30, { playbackMode: true });
     expect(video.playbackRate).toBe(1.04);
   });
 
@@ -161,14 +150,6 @@ describe("syncVideoElementTime", () => {
     const video = mockVideo(1.0, false);
     syncVideoElementTime(video, 1.0 + 1 / 120, 30, { playbackMode: true, forceSeek: true });
     expect(video.currentTime).toBe(1.0);
-  });
-
-  it("pauseForSync pauses without seeking when video leads the timeline", () => {
-    const video = mockVideo(1.5, false);
-    syncVideoElementTime(video, 1.0, 30, { playbackMode: true, pauseForSync: true });
-    expect(video.pause).toHaveBeenCalled();
-    expect(video.currentTime).toBe(1.5);
-    expect(video.play).not.toHaveBeenCalled();
   });
 
   describe("isSourceContinuousAcrossCut", () => {
@@ -246,6 +227,94 @@ describe("syncVideoElementTime", () => {
     const video = mockVideo(1 + halfFrame, true);
     syncVideoElementTime(video, 1, 30, { playbackMode: false, exportStep: true });
     expect(video.currentTime).toBe(1 + halfFrame);
+  });
+});
+
+describe("syncVideoElementTime playback (per video)", () => {
+  /** currentTime への代入 = seek 開始、として数える <video>。 */
+  function playingVideo(at: number, extra: Record<string, unknown> = {}) {
+    const seeks: number[] = [];
+    let ct = at;
+    const video = mockVideo(at, false, extra);
+    Object.defineProperty(video, "currentTime", {
+      get: () => ct,
+      set: (v: number) => { ct = v; seeks.push(v); Object.assign(video, { seeking: true }); },
+    });
+    Object.assign(video, {
+      pause: vi.fn(() => Object.assign(video, { paused: true })),
+      play: vi.fn(async () => { Object.assign(video, { paused: false }); }),
+    });
+    return { video, seeks, setTime: (v: number) => { ct = v; } };
+  }
+  const play = (video: HTMLVideoElement, t: number, extra = {}) =>
+    syncVideoElementTime(video, t, 30, { playbackMode: true, ...extra });
+  const withClock = (run: (tick: (ms: number) => void) => void) => {
+    let now = 10_000;
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try { run((ms) => { now += ms; }); } finally { spy.mockRestore(); }
+  };
+
+  it("never restarts an in-flight seek while the timeline keeps running", () => withClock((tick) => {
+    // 旧実装は 0.5 秒ごとに seek し直し、1 秒かかる seek が永久に終わらず固まった。
+    const { video, seeks } = playingVideo(0);
+    let t = 5;
+    play(video, t);
+    for (let i = 0; i < 90; i++) { tick(1000 / 30); t += 1 / 30; play(video, t); }
+    expect(seeks).toEqual([5]);
+  }));
+
+  it("aims the next catch-up seek ahead by the measured seek time", () => withClock((tick) => {
+    const { video, seeks } = playingVideo(0);
+    play(video, 5, { compensateSeek: true });
+    tick(800);
+    Object.assign(video, { seeking: false });
+    play(video, 5.8, { compensateSeek: true }); // 着地した時点で 0.8 秒遅れ。連続 seek はしない
+    expect(seeks).toHaveLength(1);
+    tick(2400);
+    play(video, 8.2, { compensateSeek: true });
+    expect(seeks[1]).toBeCloseTo(9, 3);
+  }));
+
+  it("redirects an in-flight seek when the playhead jumps", () => withClock((tick) => {
+    const { video, seeks } = playingVideo(0);
+    play(video, 5);
+    tick(33);
+    play(video, 1);
+    expect(seeks).toEqual([5, 1]);
+  }));
+
+  it("pauses a leading video without seeking, then resumes when the timeline catches up", () => {
+    const { video, seeks, setTime } = playingVideo(1.3);
+    play(video, 1);
+    expect(video.paused).toBe(true);
+    play(video, 1.2);
+    expect(video.paused).toBe(true);
+    setTime(1.3);
+    play(video, 1.3);
+    expect(video.paused).toBe(false);
+    expect(seeks).toEqual([]);
+  });
+
+  it("ignores a stale presented time", () => {
+    const { video } = playingVideo(1);
+    play(video, 1, { presentedSec: 9 });
+    expect(video.paused).toBe(false);
+  });
+
+  it("rests on the last frame past the end instead of replaying from the start", () => {
+    const { video, seeks } = playingVideo(10, { paused: true, ended: true, duration: 10 });
+    play(video, 12);
+    play(video, 12.1);
+    expect(video.play).not.toHaveBeenCalled();
+    expect(seeks).toEqual([]);
+  });
+
+  it("scrub and export past the end stop at the last frame", () => {
+    for (const exportStep of [false, true]) {
+      const { video, seeks } = playingVideo(0, { paused: true, duration: 10 });
+      syncVideoElementTime(video, 12, 30, { playbackMode: false, exportStep });
+      expect(seeks[0]).toBeCloseTo(10 - videoSeekThresholdSec(30), 6);
+    }
   });
 });
 
