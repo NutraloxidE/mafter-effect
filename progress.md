@@ -1,6 +1,17 @@
 
 # Progress
 
+### 2026-12-25（Claude Code）— effect を MV 方式の軽量 GPU pass に広げ、レンズ補正を MV と同じ式にする
+
+- **依頼**: 「MV リポジトリのエフェクトのかけかたを参考に軽量にする。誤差は許容。レンズ補正 / ディストーションも MV と同じものに」。2026-12-26 にユーザーの選択で、PR #87（再生の新方式）から切り離して PR #83 の上に載せ替えた。
+- **実装**: `pixelSorter` 以外の builtin effect 23 種を [gpuFilters.ts](src/runtime/compositor/gpuFilters.ts) / [gpuFilterShaders.ts](src/runtime/compositor/gpuFilterShaders.ts) に追加（spec §27.14）。書き出しの調整レイヤーと `applyFilterChainToBuffer` で使う。プレビュー・bundle player の live effect は CSS/SVG のまま。
+- **レンズ**: [lensDistortion.ts](src/runtime/lensDistortion.ts)。MV の `lens-distortion.wgsl` と同じ位置を読むことを単体テストで固定。`reverse` の向きが旧版と逆になり、自動ズームが付くため、**既存作品のこの effect は見た目が変わる**。CSS/SVG 版は map を cache し、大きな変位は最大 4 段に分ける。
+- **検証**: `npm test` 全件 PASS（未処理エラー 4 件は既存の indexedDB / alert 系）。`bench-gpu-filter-parity.mjs` PASS。`verify-effects.mjs` と `verify-dither-dissolve.mjs` はクラウドで不合格だが、変更前のコードでも不合格。
+- **速さ（GPU なしクラウド・1080p）**: レンズをアニメートした調整レイヤーの webm 書き出しは 1 フレーム 498 → 154ms（既定）、GPU 経路を強制すると 107ms。
+- **速さ（実機 Iris Xe・1080p・webm 書き出し・main → 載せ替え前の #88）**: 動くレンズ 963〜1019 → 91〜107ms、調整レイヤー 3 枚 627〜638 → 114〜181ms、Turbulent Displace 192〜336 → 94〜164ms。載せ替え後の実機は未計測。
+- **注意**: GL を CPU で実行する環境では、小さい blur / glow と `fastWave` は GPU 経路のほうが遅い。既定では使わない（`__mafterGpuFilters` で切り替え）。
+- **Next steps**: PR #87 を入れるときは、再生中のプレビューでも同じ shader を使う（載せ替え前の #88 = fcf5668 に配線がある。`gpuFilters.ts` の `scaleFilterOps` / `isBoundedOp` / `gpuFilterPadding` はそのために残してあり、今は使っていない）。強いレンズはプレビューの画の縁が少しぎざつく（SVG の変位 map が 8bit のため）。`pixelSorter` の GPU 化（MV は WebGPU の compute）は未着手。
+
 ### 2026-12-24（Claude Code）— 描画の GPU 化 段階 0・1: 動画の空待ちと調整レイヤーの filter
 
 - **背景**: ユーザー依頼「MV リポジトリと同じくらい軽くする」。実作品の書き出しを分解すると、調整レイヤーの CPU 往復と動画の待ちが重かった（mini-purini `main 1`: 737ms/フレーム中 約 466ms と 216ms・SwiftShader）。

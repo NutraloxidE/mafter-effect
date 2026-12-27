@@ -11,7 +11,7 @@ import {
   gradientMapTable,
   lightPixelSortFilter,
   linearWipeMask,
-  opticsCompensationDisplaceMap,
+  lensPrimitives,
   phaseToSeed,
   rippleDisplaceMap,
   scanlineTilePng,
@@ -25,6 +25,7 @@ import {
   processPixelSort,
 } from "./pixelSort";
 import { parsePixelSortParams } from "./pixelSortParams";
+import { lensOrientation, type LensOpts } from "./lensDistortion";
 
 import { registerFastEffects } from "./fastEffects";
 
@@ -437,6 +438,18 @@ function bool(v: unknown, fallback: boolean): boolean {
   return typeof v === "boolean" ? v : fallback;
 }
 
+export function lensOptsFromProps(props: Record<string, unknown>, w: number, h: number): LensOpts {
+  return {
+    fieldOfView: num(props["fieldOfView"], 0),
+    reverse: bool(props["reverse"], false),
+    orientation: lensOrientation(props["orientation"]),
+    centerX: Math.min(1, Math.max(0, num(props["centerX"], 0.5))),
+    centerY: Math.min(1, Math.max(0, num(props["centerY"], 0.5))),
+    w: Math.max(1, Math.round(w)),
+    h: Math.max(1, Math.round(h)),
+  };
+}
+
 const OPTICS_COMPENSATION_EFFECT_DEF: EffectDef = {
   type: "opticsCompensation",
   label: "Optics Compensation",
@@ -444,31 +457,16 @@ const OPTICS_COMPENSATION_EFFECT_DEF: EffectDef = {
   previewBakeRequired: false,
   executionPath: "live",
   params: [
-    { key: "fieldOfView", label: "Field Of View", kind: "scalar", default: 50, animatable: true, min: 0, max: 170, step: 0.1 },
+    { key: "fieldOfView", label: "Field Of View", kind: "scalar", default: 50, animatable: true, min: -1440, max: 1440, step: 0.1 },
     { key: "reverse", label: "Reverse Lens Distortion", kind: "bool", default: false, animatable: false },
+    { key: "orientation", label: "FOV Orientation", kind: "enum", default: "horizontal", animatable: false, options: ["horizontal", "vertical", "diagonal"] },
     { key: "centerX", label: "Center X", kind: "scalar", default: 0.5, animatable: true, min: 0, max: 1, step: 0.01 },
     { key: "centerY", label: "Center Y", kind: "scalar", default: 0.5, animatable: true, min: 0, max: 1, step: 0.01 },
     { key: "quality", label: "Quality", kind: "scalar", default: 1, animatable: true, min: 0.1, max: 1, step: 0.05 },
   ],
   apply(props, ctx: EffectRenderCtx) {
-    const fieldOfView = Math.max(0, num(props["fieldOfView"], 0));
-    if (fieldOfView === 0) return null;
-    const w = Math.max(1, ctx.width);
-    const h = Math.max(1, ctx.height);
-    const reverse = bool(props["reverse"], false);
-    const centerX = Math.min(1, Math.max(0, num(props["centerX"], 0.5)));
-    const centerY = Math.min(1, Math.max(0, num(props["centerY"], 0.5)));
-    const { uri, scale } = opticsCompensationDisplaceMap(
-      fieldOfView,
-      reverse,
-      centerX,
-      centerY,
-      w,
-      h,
-      quality(props),
-    );
-    if (scale === 0) return null;
-    return { kind: "svg", primitives: displaceWithMap(uri, scale, w, h) };
+    const primitives = lensPrimitives(lensOptsFromProps(props, ctx.width, ctx.height), quality(props));
+    return primitives ? { kind: "svg", primitives } : null;
   },
 };
 

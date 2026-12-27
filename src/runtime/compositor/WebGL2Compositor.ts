@@ -294,7 +294,7 @@ function compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLSh
   return sh;
 }
 
-function linkProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram {
+export function linkProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram {
   const program = gl.createProgram();
   if (!program) throw new Error("createProgram failed");
   gl.attachShader(program, compile(gl, gl.VERTEX_SHADER, vsSrc));
@@ -716,7 +716,7 @@ export class WebGl2Compositor implements RasterCompositor {
   async applyAdjustment(chain: ExportChain, _nw: number, _nh: number): Promise<void> {
     if (this.done) throw new Error("WebGl2Compositor: finish already called");
     this.ensureBlendInit();
-    this.applyFilters(chain.preFilterEffects);
+    this.applyFilters(chain.preFilterEffects, chain.frame);
     for (const entry of chain.rasterChain) {
       const type = entry.effect.type;
       if (type === "mosaic") {
@@ -726,11 +726,11 @@ export class WebGl2Compositor implements RasterCompositor {
         throw new Error(`WebGl2Compositor: raster effect '${type}' has no GPU pass`);
       }
     }
-    this.applyFilters(chain.postFilterEffects);
+    this.applyFilters(chain.postFilterEffects, chain.frame);
   }
 
-  private applyFilters(effects: ExportChain["preFilterEffects"]): void {
-    const ops = gpuFilterOps(effects);
+  private applyFilters(effects: ExportChain["preFilterEffects"], frame: number): void {
+    const ops = gpuFilterOps(effects, { w: this.nw, h: this.nh, frame });
     if (!ops) throw new Error("WebGl2Compositor: filter effect has no GPU pass");
     if (ops.length === 0) return;
     const { gl } = this.s;
