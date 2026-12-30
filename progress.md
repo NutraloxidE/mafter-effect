@@ -1,6 +1,13 @@
 
 # Progress
 
+### 2026-12-30（Claude Code）— Electron 版: 外部で編集された JSON をエディタへ自動反映
+
+- **要請**: AI などが実フォルダーの JSON を直接編集したとき、エディタに動的に反映したい。
+- **実装**: spec §20.4c「外部の変更の自動反映」。監視は `NodeFs.watch`（`watchTree`）、保存時の衝突検出は `NodeFs.saveProject`、取り込みは `src/editor/externalChanges.ts`、形の検査は `src/core/checkExternalProject.ts`。§5 型 / INV / 直列化形式は不変。
+- **注意**: Node 22 の Linux 版 `fs.watch({ recursive: true })` は、rename で差し替えたファイルの以後の変更を知らせない。`watchTree` は Linux だけディレクトリごとに見張る。store からの自動保存は `autosave()` を使う（直接 `saveProject` すると衝突が取り込みにつながらない）。
+- **検証**: `verify-electron-project-folder.mjs` に 5 項目を追加（計 17）。
+
 ### 2026-12-30（Claude Code）— プレビューのレンズ補正を MV と同じ画にし、ピクセルソートを MV と同じ計算にする
 
 - **依頼**: 「レンズ歪み補正がガビガビになって MV の仕様と一致しない」「ピクセルソートも MV と同じに」。

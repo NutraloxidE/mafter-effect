@@ -72,7 +72,10 @@ const _previewFs = projectFs;
 const _exprEngine = getPreviewExpressionEngine();
 const _htmlLoader = new ModuleLoader(_previewFs);
 const _htmlPlayer = new HtmlCompPlayer(_htmlLoader);
-projectFs.onReloaded(() => _htmlLoader.clear());
+projectFs.onReloaded(() => {
+  _htmlPlayer.dispose();
+  _htmlLoader.clear();
+});
 
 // §21.1 SMPTE タイムコード（non-drop）
 function framesToTimecode(frame: number, fps: number): string {

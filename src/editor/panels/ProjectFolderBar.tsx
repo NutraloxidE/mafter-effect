@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { createPortal } from "react-dom";
 import type { DesktopFolder } from "../../desktop";
+import { overwriteExternalProject } from "../externalChanges";
 import { useEditorStore } from "../store";
 
 // §20.4c 実フォルダーのプロジェクト（デスクトップ版のみ）。
@@ -76,6 +77,7 @@ export function useProjectFolderActions(): ProjectFolderActions {
 
 export function ProjectFolderBar({ actions, disabled }: { actions: ProjectFolderActions; disabled: boolean }) {
   const folder = useEditorStore((s) => s.projectFolder);
+  const external = useEditorStore((s) => s.externalChange);
   if (!window.mafterDesktop?.projectFolders) return null;
   const off = disabled || actions.busy !== null;
 
@@ -99,6 +101,16 @@ export function ProjectFolderBar({ actions, disabled }: { actions: ProjectFolder
       >
         保存場所: {folder?.path ?? "アプリ内"}
       </div>
+      {folder && external?.kind === "applied" && (
+        <div role="status" style={{ color: "#8da", fontSize: 10 }}>外部の変更を反映しました（Undo で戻せます）</div>
+      )}
+      {folder && external?.kind === "error" && (
+        <div role="alert" style={{ color: "#f88", fontSize: 10, overflowWrap: "anywhere", userSelect: "text" }}>
+          <div>外部で変更された project.json を読み込めません。直るまで、ここでの編集は保存されません。</div>
+          <div style={{ whiteSpace: "pre-wrap", margin: "3px 0" }}>{external.message}</div>
+          <button onClick={() => void overwriteExternalProject()} style={buttonStyle}>エディタの内容で上書き</button>
+        </div>
+      )}
       {actions.error && (
         <div role="alert" style={{ color: "#f88", fontSize: 10, overflowWrap: "anywhere" }}>{actions.error}</div>
       )}

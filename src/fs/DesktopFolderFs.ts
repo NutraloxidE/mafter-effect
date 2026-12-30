@@ -6,13 +6,21 @@ import type { DesktopFolder, DesktopProjectFolders } from "../desktop";
 // id は main が発行したフォルダーの札。renderer は任意のパスを指定できない。
 const CACHE_PREFIX = "folder-";
 
+/** ディスクの project.json がアプリの外で変わっていたので、保存しなかった。 */
+export class ExternalChangeError extends Error {
+  constructor() {
+    super("project.json がアプリの外で変更されています");
+    this.name = "ExternalChangeError";
+  }
+}
+
 export class DesktopFolderFs implements FileSystem {
   private readonly media: OpfsMediaCache;
   private pruned: Promise<void> | null = null;
 
   constructor(
     readonly folder: DesktopFolder,
-    private readonly api: DesktopProjectFolders,
+    readonly api: DesktopProjectFolders,
   ) {
     this.media = new OpfsMediaCache(`${CACHE_PREFIX}${folder.cacheKey}`);
   }
@@ -45,8 +53,8 @@ export class DesktopFolderFs implements FileSystem {
     return bytesToText(await this.read(path));
   }
 
-  write(path: string, data: Uint8Array | string): Promise<void> {
-    return this.api.write(this.folder.id, path, toBytes(data));
+  async write(path: string, data: Uint8Array | string): Promise<void> {
+    if (!(await this.api.write(this.folder.id, path, toBytes(data)))) throw new ExternalChangeError();
   }
 
   list(dir: string): Promise<string[]> {
