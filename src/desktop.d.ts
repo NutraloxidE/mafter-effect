@@ -17,7 +17,15 @@ export interface DesktopProjectFolders {
   /** 次回起動時に開くフォルダーを記録する（null でアプリ内保存に戻す）。 */
   remember(id: string | null): Promise<void>;
   read(id: string, path: string): Promise<Uint8Array>;
-  write(id: string, path: string, data: Uint8Array): Promise<void>;
+  /** project.json に外部の変更があるときは、書かずに false。 */
+  write(id: string, path: string, data: Uint8Array): Promise<boolean>;
+  /** エディタの知らない project.json。無ければ null。 */
+  externalProject(id: string): Promise<{ data: Uint8Array; version: string } | null>;
+  /** その内容を取り込んだ（または上書きすると決めた）と伝える。 */
+  adoptProject(id: string, version: string): Promise<void>;
+  /** アプリの外での変更を onChanged へ知らせ始める。監視するフォルダーは 1 つ。null で止める。 */
+  watch(id: string | null): Promise<void>;
+  onChanged(cb: (id: string, paths: string[]) => void): void;
   list(id: string, dir: string): Promise<string[]>;
   exists(id: string, path: string): Promise<boolean>;
   /** 無ければ null。 */

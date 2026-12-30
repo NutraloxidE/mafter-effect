@@ -127,6 +127,85 @@ try {
   await page.waitForFunction(() => [...document.querySelectorAll("img")].some((i) => i.naturalWidth === 64));
   ok("開く: レイヤーと画像が戻る");
 
+  // §20.4c 外部の変更。AI やテキストエディタがファイルを直接書き換えたのと同じことをする。
+  const projectFile = path.join(a, "project.json");
+  const editOutside = async (edit) => {
+    const project = await readProject(a);
+    edit(project.compositions.find((x) => x.kind === "timeline"), project);
+    await writeFile(projectFile, JSON.stringify(project));
+  };
+  const textLayer = (comp) => comp.objects.find((o) => o.name === "フォルダーで追加");
+  // 文字は 1 字ずつ別の要素に描かれる。
+  const shownText = (text) => page.waitForFunction((t) => document.body.innerText.replace(/\s/g, "").includes(t), text);
+  await page.evaluate(() => {
+    const s = window.__mafterEditorStore.getState();
+    const comp = s.project.compositions.find((x) => x.id === s.currentCompId);
+    s.selectObjects([comp.objects.find((o) => o.name === "フォルダーで追加").id]);
+    s.setFrame(7);
+  });
+  await editOutside((comp) => { textLayer(comp).components[0].props.text.value = "外から変更"; });
+  await shownText("外から変更");
+  await page.getByText("外部の変更を反映しました").waitFor();
+  const view = await page.evaluate(() => {
+    const s = window.__mafterEditorStore.getState();
+    return { frame: s.currentFrame, selected: s.selectedObjectIds.length };
+  });
+  assert.deepEqual(view, { frame: 7, selected: 1 });
+  ok("外部の変更: 開き直さずに画面へ出て、選択と再生位置は変わらない");
+
+  await page.evaluate(() => window.__mafterEditorStore.getState().undo());
+  await until(async () => textLayer((await readProject(a)).compositions.find((x) => x.kind === "timeline")).components[0].props.text.value === "Text", "Undo の保存");
+  await page.evaluate(() => window.__mafterEditorStore.getState().redo());
+  await until(async () => textLayer((await readProject(a)).compositions.find((x) => x.kind === "timeline")).components[0].props.text.value === "外から変更", "Redo の保存");
+  ok("外部の変更: Undo / Redo できる");
+
+  // エディタの編集と同時に外部が書いた。監視の通知より先に自動保存が走っても、外部の内容を消さない。
+  await editOutside((comp) => { textLayer(comp).components[0].props.text.value = "同時に変更"; });
+  await addText("ぶつかった編集");
+  await shownText("同時に変更");
+  await new Promise((r) => setTimeout(r, 500));
+  assert.ok(!layerNames(await readProject(a)).includes("ぶつかった編集"));
+  await page.evaluate(() => window.__mafterEditorStore.getState().undo());
+  assert.ok(layerNames((await state()).project).includes("ぶつかった編集"));
+  await until(async () => layerNames(await readProject(a)).includes("ぶつかった編集"), "Undo の保存");
+  await page.evaluate(() => window.__mafterEditorStore.getState().redo());
+  await until(async () => !layerNames(await readProject(a)).includes("ぶつかった編集"), "Redo の保存");
+  ok("外部の変更: 編集とぶつかっても外部の内容を消さず、エディタの編集は Undo で戻る");
+
+  const good = await readFile(projectFile);
+  await writeFile(projectFile, good.subarray(0, good.length / 2));
+  await page.getByText("JSON として読めません").waitFor();
+  await addText("壊れている間");
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal((await readFile(projectFile)).length, Math.floor(good.length / 2));
+  const incomplete = JSON.parse(good.toString());
+  delete textLayer(incomplete.compositions.find((x) => x.kind === "timeline")).transform;
+  await writeFile(projectFile, JSON.stringify(incomplete));
+  await page.getByText("transform: オブジェクトが必要です").waitFor();
+  assert.ok(layerNames((await state()).project).includes("壊れている間"));
+  await click("エディタの内容で上書き");
+  await until(async () => layerNames(await readProject(a)).includes("壊れている間"), "上書き");
+  await page.getByText("読み込めません").waitFor({ state: "detached" });
+  ok("外部の変更: 壊れた内容は画面を壊さず、理由を出し、選ぶまで上書きしない");
+
+  // 式と画像。project.json と別のファイルの変更も画面へ出る。
+  const target = textLayer((await readProject(a)).compositions.find((x) => x.kind === "timeline")).id;
+  const script = path.join(a, "scripts", target, "text.js");
+  await mkdir(path.dirname(script), { recursive: true });
+  await writeFile(script, 'export default () => "式その1";');
+  await editOutside((comp) => { textLayer(comp).components[0].props.text.expression = { path: `scripts/${target}/text.js`, enabled: true }; });
+  await shownText("式その1");
+  await writeFile(script, 'export default () => "式その2";');
+  await shownText("式その2");
+  await writeFile(path.join(a, ...assetPath.split("/")), await page.evaluate(async () => {
+    const canvas = new OffscreenCanvas(48, 48);
+    canvas.getContext("2d").fillRect(0, 0, 48, 48);
+    const blob = await canvas.convertToBlob();
+    return [...new Uint8Array(await blob.arrayBuffer())];
+  }).then((bytes) => Buffer.from(bytes)));
+  await page.waitForFunction(() => [...document.querySelectorAll("img")].some((i) => i.naturalWidth === 48));
+  ok("外部の変更: 式の脚本と画像の差し替えも画面へ出る");
+
   // 32MB 以上は OPFS の写しから再生する。末尾に free box を足して大きくした mp4 を使う。
   const pad = Buffer.alloc(40 * 1024 * 1024);
   pad.writeUInt32BE(pad.length, 0);
@@ -199,6 +278,10 @@ try {
   await page.evaluate(() => window.__mafterEditorStore.getState().saveToFs());
 } catch (e) {
   console.error(e);
+  console.error(await page?.evaluate(() => {
+    const { externalChange, project, currentFrame } = window.__mafterEditorStore.getState();
+    return { externalChange, currentFrame, layers: project?.compositions.flatMap((c) => (c.objects ?? []).map((o) => o.name)), screen: document.body.innerText.slice(0, 1500) };
+  }).catch(() => null));
   process.exitCode = 1;
 } finally {
   await app?.close().catch(() => {});

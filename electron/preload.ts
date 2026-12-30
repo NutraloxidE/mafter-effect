@@ -10,6 +10,12 @@ const projectFolders: DesktopProjectFolders = {
   list: (id, dir) => ipcRenderer.invoke("folder:list", id, dir),
   exists: (id, path) => ipcRenderer.invoke("folder:exists", id, path),
   stat: (id, path) => ipcRenderer.invoke("folder:stat", id, path),
+  externalProject: (id) => ipcRenderer.invoke("folder:externalProject", id),
+  adoptProject: (id, version) => ipcRenderer.invoke("folder:adoptProject", id, version),
+  watch: (id) => ipcRenderer.invoke("folder:watch", id),
+  onChanged: (cb) => {
+    ipcRenderer.on("folder:changed", (_event, id: string, paths: string[]) => cb(id, paths));
+  },
   delete: (id, path) => ipcRenderer.invoke("folder:delete", id, path),
 };
 

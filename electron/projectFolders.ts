@@ -71,7 +71,27 @@ export function registerProjectFolders(getWindow: () => BrowserWindow | null): v
   });
 
   ipcMain.handle("folder:read", (_e, id: string, p: string) => folderFs(id).read(p));
-  ipcMain.handle("folder:write", (_e, id: string, p: string, data: Uint8Array) => folderFs(id).write(p, data));
+  ipcMain.handle("folder:write", async (_e, id: string, p: string, data: Uint8Array) => {
+    if (p === PROJECT_JSON) return folderFs(id).saveProject(data);
+    await folderFs(id).write(p, data);
+    return true;
+  });
+  ipcMain.handle("folder:externalProject", (_e, id: string) => folderFs(id).externalProject());
+  ipcMain.handle("folder:adoptProject", (_e, id: string, version: string) => folderFs(id).adoptProject(version));
+
+  let watched: { id: string; stop: () => void } | null = null;
+  ipcMain.handle("folder:watch", (_e, id: string | null) => {
+    if (watched?.id === id) return;
+    watched?.stop();
+    watched = null;
+    if (id === null) return;
+    const stop = folderFs(id).watch(
+      (paths) => getWindow()?.webContents.send("folder:changed", id, paths),
+      // 外付けドライブが外れたなど。次に watch を頼まれたときに始め直す。
+      () => { if (watched?.id === id) watched = null; },
+    );
+    watched = { id, stop };
+  });
   ipcMain.handle("folder:list", (_e, id: string, dir: string) => folderFs(id).list(dir));
   ipcMain.handle("folder:exists", (_e, id: string, p: string) => folderFs(id).exists(p));
   ipcMain.handle("folder:stat", (_e, id: string, p: string) => folderFs(id).stat(p));

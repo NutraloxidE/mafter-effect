@@ -86,6 +86,66 @@ describe("NodeFs", () => {
     await expect(fs.list("")).rejects.toThrow();
   });
 
+  it("エディタの知らない project.json は上書きせず、取り込んだあとは保存できる", async () => {
+    const bytes = (s: string) => new TextEncoder().encode(s);
+    const file = path.join(root, "project.json");
+    expect(await fs.saveProject(bytes("editor 1"))).toBe(true);
+    expect(await fs.saveProject(bytes("editor 2"))).toBe(true);
+    expect(await fs.externalProject()).toBeNull();
+
+    await writeFile(file, "outside!");
+    expect(await fs.saveProject(bytes("editor 3"))).toBe(false);
+    expect(await readFile(file, "utf8")).toBe("outside!");
+    const external = await fs.externalProject();
+    expect(new TextDecoder().decode(external!.data)).toBe("outside!");
+
+    // 読んだあとにもう一度書かれたら、読んだ版を取り込んでも上書きしない。
+    await writeFile(file, "outside again");
+    await fs.adoptProject(external!.version);
+    expect(await fs.saveProject(bytes("editor 3"))).toBe(false);
+    await fs.adoptProject((await fs.externalProject())!.version);
+    expect(await fs.externalProject()).toBeNull();
+    expect(await fs.saveProject(bytes("editor 3"))).toBe(true);
+
+    // 別の NodeFs（開いたばかり）は、既にある内容を知らない。
+    expect(await new NodeFs(root).saveProject(bytes("x"))).toBe(false);
+  });
+
+  it("監視は、外部の変更だけを知らせる", async () => {
+    await fs.write("assets/a.png", "a");
+    const seen = new Set<string>();
+    const stop = fs.watch((paths) => paths.forEach((p) => seen.add(p)), () => {});
+    try {
+      await new Promise((r) => setTimeout(r, 300));
+      await fs.write("assets/a.png", "own");
+      await fs.saveProject(new TextEncoder().encode("own"));
+      await fs.write("assets/b.png", "own");
+      await fs.delete("assets/b.png");
+      await writeFile(path.join(root, "README.md"), "not ours");
+      await new Promise((r) => setTimeout(r, 600));
+      expect([...seen].filter((p) => p.includes("."))).toEqual([]);
+      await mkdir(path.join(root, "scripts", "o1"), { recursive: true });
+      await writeFile(path.join(root, "scripts", "o1", "position.js"), "x");
+      await writeFile(path.join(root, "project.json"), "outside");
+      for (let i = 0; i < 60 && !(seen.has("project.json") && [...seen].some((p) => p.startsWith("scripts/o1"))); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(seen).toContain("project.json");
+      expect([...seen].some((p) => p.startsWith("scripts/o1"))).toBe(true);
+
+      // アプリの保存（rename での差し替え）のあとも、続けて知らせる。
+      await fs.adoptProject((await fs.externalProject())!.version);
+      await fs.saveProject(new TextEncoder().encode("own again"));
+      await new Promise((r) => setTimeout(r, 400));
+      seen.clear();
+      await writeFile(path.join(root, "project.json"), "outside again");
+      for (let i = 0; i < 60 && !seen.has("project.json"); i++) await new Promise((r) => setTimeout(r, 50));
+      expect(seen).toContain("project.json");
+    } finally {
+      stop();
+    }
+  });
+
   it.skipIf(process.platform === "win32")("フォルダーの外を指すリンク越しには読み書きしない", async () => {
     const outside = await mkdtemp(path.join(tmpdir(), "mafter-outside-"));
     try {

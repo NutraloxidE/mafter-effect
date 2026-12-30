@@ -42,7 +42,8 @@ import type {
   TimelineComposition,
 } from "../core/schema";
 import type { FileSystem } from "../fs/FileSystem";
-import { DesktopFolderFs } from "../fs/DesktopFolderFs";
+import { DesktopFolderFs, ExternalChangeError } from "../fs/DesktopFolderFs";
+import { syncExternalProject, watchProjectFolder, type ExternalChange } from "./externalChanges";
 import { MemoryFs } from "../fs/MemoryFs";
 import { importZip } from "../fs/zip";
 import type { DesktopFolder } from "../desktop";
@@ -270,6 +271,8 @@ export interface EditorStore {
   bootFromFs: () => Promise<void>;
   /** 開いている実フォルダー（デスクトップ版のみ）。null = アプリ内保存。 */
   projectFolder: DesktopFolder | null;
+  /** アプリの外での変更を取り込んだ結果（§20.4c）。error の間、エディタの編集は保存されない。 */
+  externalChange: ExternalChange | null;
   openProjectFolder: (folder: DesktopFolder) => Promise<void>;
   createProjectInFolder: (folder: DesktopFolder) => Promise<void>;
   /** いまのプロジェクトを素材ごとフォルダーへ写し、以後はそこへ保存する。 */
@@ -502,7 +505,9 @@ async function rememberFolder(folder: DesktopFolder | null): Promise<void> {
  * 読めなければ throw し、いまの状態は変えない。
  */
 async function activateFs(target: FileSystem, folder: DesktopFolder | null): Promise<void> {
+  const external = target instanceof DesktopFolderFs ? await target.api.externalProject(target.folder.id) : null;
   const { project: loaded, missingBlendModes } = await loadProject(target);
+  if (external && target instanceof DesktopFolderFs) await target.api.adoptProject(target.folder.id, external.version);
   const p = await migrateFontAssetsOnFs(target, loaded);
   fs.use(target);
   fs.notifyReloaded();
@@ -518,7 +523,9 @@ async function activateFs(target: FileSystem, folder: DesktopFolder | null): Pro
     projectRevision: s.projectRevision + 1,
     previewOverride: null,
     missingBlendModes,
+    externalChange: null,
   }));
+  void watchProjectFolder();
   try {
     await useEditorStore.getState().loadPlugins();
     await ensureAllPresetScripts(target);
@@ -530,9 +537,18 @@ async function activateFs(target: FileSystem, folder: DesktopFolder | null): Pro
   }
 }
 
+/** 完了を待たない自動保存。外部の変更とぶつかったら、上書きせずに外部の変更を取り込む。 */
+function autosave(project: Project): void {
+  void saveProject(fs, project).catch((e) => {
+    if (e instanceof ExternalChangeError) void syncExternalProject();
+    else reportAutosaveFailure(e);
+  });
+}
+
 export const useEditorStore = create<EditorStore>((set, get) => ({
   project: null,
   projectFolder: null,
+  externalChange: null,
   currentCompId: "",
   currentFrame: 0,
   previewCamera: null,
@@ -646,7 +662,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     // project.json は最後。途中で失敗したフォルダーを、開けるプロジェクトに見せない。
     await saveProject(target, get().project!);
     fs.use(target);
-    set({ projectFolder: folder });
+    set({ projectFolder: folder, externalChange: null });
+    void watchProjectFolder();
     // 上の保存を待つ間の編集は、まだ元の場所にしか書かれていない。
     await saveProject(target, get().project!);
     await rememberFolder(folder);
@@ -707,7 +724,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
           }),
         };
         set((s) => ({ project: next, projectRevision: s.projectRevision + 1 }));
-        void saveProject(fs, next);
+        autosave(next);
       } catch {
         /* 再生成失敗は best-effort（次回参照で再試行） */
       }
@@ -717,7 +734,14 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   saveToFs: async () => {
     const p = get().project;
     if (!p) return;
-    await saveProject(fs, p);
+    try {
+      await saveProject(fs, p);
+    } catch (e) {
+      if (!(e instanceof ExternalChangeError)) throw e;
+      await syncExternalProject();
+      // 取り込めていれば、ディスクとエディタは一致している。
+      if (get().externalChange?.kind === "error") throw e;
+    }
   },
 
   applyCommand: (cmd: Command) => {
@@ -729,7 +753,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     }));
     // バックグラウンドで自動保存。失敗を握りつぶすと「編集し続けたのに何も保存されていない」
     // 状態に気づけないので、1 度だけ表面化する。
-    void saveProject(fs, cmd.after).catch(reportAutosaveFailure);
+    autosave(cmd.after);
   },
 
   undo: () => {
@@ -741,7 +765,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       projectRevision: s.projectRevision + 1,
       previewOverride: null,
     }));
-    void saveProject(fs, result.project);
+    autosave(result.project);
     // フィードバックループ G9: undo バースト検知は undo() のみをフックする（applyCommand は対象外）。
     feedbackCollector.onUndo();
   },
@@ -755,7 +779,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       projectRevision: s.projectRevision + 1,
       previewOverride: null,
     }));
-    void saveProject(fs, result.project);
+    autosave(result.project);
     feedbackCollector.onRedo();
   },
 
@@ -1876,7 +1900,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       }),
     };
     set((s) => ({ project: next, projectRevision: s.projectRevision + 1 }));
-    void saveProject(fs, next);
+    autosave(next);
     // 画質切替に伴う warm-up のズレを防ぐため primed 状態を破棄。
     evictVideoPrimed(assetId);
     return true;
