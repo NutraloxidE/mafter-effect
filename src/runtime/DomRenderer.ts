@@ -50,11 +50,10 @@ import { buildMultiRingPathD, buildShapePathD, type ResolvedShapeVertex } from "
 import { composeRings, multiPolygonToPathD } from "./shapePathBoolean";
 import type { Ring } from "polygon-clipping";
 import type { BooleanOp } from "../core/schema";
-import { captureElementToCanvas } from "./rasterCapture";
 import { canvasToRasterBuffer, rasterBufferToCanvas } from "./pixelSort";
 import { processRasterChainAsync } from "./rasterProcessAsync";
-import { applyFilterChainToBuffer } from "./effectRaster";
-import { resolveEffectChain } from "./effectChain";
+import { applyFilterChainToBuffer, type RasterBuffer } from "./effectRaster";
+import { resolveEffectChain, type ResolvedEffectChain } from "./effectChain";
 import { clampToMediaEnd, EXPORT_VIDEO_TARGET_ATTR, isSourceContinuousAcrossCut, primeVideoElement, syncVideoElementTime, waitForVideoFrame } from "./videoElementSync";
 import {
   isVideoReadyAtTarget,
@@ -95,7 +94,14 @@ import {
   detachPresentedClock,
   getPresentedMediaTimeSec,
 } from "./videoPresentedClock";
-import type { ExportChain, ExportLayer, NestedCompositeMeta, ExportTaggedElement } from "./exportComposite";
+import {
+  captureLayerNode,
+  compositeExportFrame,
+  type ExportChain,
+  type ExportLayer,
+  type ExportTaggedElement,
+  type NestedCompositeMeta,
+} from "./exportComposite";
 import type { EffectFilter } from "./plugin";
 import type { BlendMode, TrackMatteMode } from "../core/schema";
 import { isCssBlendMode } from "./blendCompose";
@@ -187,6 +193,18 @@ function layerCaptureCacheKeyWithResources(div: HTMLElement, baseKey: string | n
   return `${baseKey}|images:${resources.join(";")}`;
 }
 
+/** 焼いた調整レイヤーの下に隠れているレイヤーの印。CSS は mount() が root に置く。 */
+const UNDER_ADJUSTMENT_ATTR = "data-mafter-under-adjustment";
+const ROOT_ATTR = "data-mafter-root";
+
+/** WebGL2 の合成器は 1 つを使い回すので、同時に 2 枚を描かない。 */
+let composeQueue: Promise<unknown> = Promise.resolve();
+function composeExclusively<T>(compose: () => Promise<T>): Promise<T> {
+  const run = composeQueue.then(compose);
+  composeQueue = run.catch(() => undefined);
+  return run;
+}
+
 interface ObjectEntry {
   div: HTMLDivElement;
   /** §5.4f トラックマット塗り時は inner（transform+content）。それ以外は div。 */
@@ -200,8 +218,11 @@ interface ObjectEntry {
   rasterCanvas: HTMLCanvasElement | null;
   contentHidden: boolean;
   rasterRunKey: string;
-  rasterInFlightKey: string | null;
   rasterCompletedKey: string | null;
+  /** 焼き込みの実行中か。実行中に来た依頼は最新の 1 件だけ rasterQueued に残す（§27.12）。 */
+  rasterRunning: boolean;
+  rasterWork: Promise<void> | null;
+  rasterQueued: (() => Promise<void>) | null;
   /** 調整レイヤー raster 合成時に背面へ隠したレイヤーを指す adjustment object id */
   suppressedForAdjustment: string | null;
   /** §27.3 displacement filter region 用（applyEffects で設定） */
@@ -241,11 +262,6 @@ interface ObjectEntry {
    */
   lastTransform: string | null;
   lastOpacity: string | null;
-}
-
-interface RasterWorkItem {
-  effect: ResolvedEffect;
-  def: NonNullable<ReturnType<typeof globalPluginRegistry.getEffectDef>>;
 }
 
 function directVideoCaptureWithElement(entry: ObjectEntry): DirectVideoCaptureSource | null {
@@ -360,6 +376,10 @@ export class DomRenderer implements Renderer {
 
   // §26.4 テキスト品質モード
   private textQuality: "draft" | "precise" = "precise";
+  /** 今フレームで写し取りがあるか（frameNeedsCapture）。 */
+  private captureFrame = false;
+  /** 写し取った画には document の @font-face が効かないので、写し取るフレームは文字を輪郭で描く。 */
+  private frameTextQuality: "draft" | "precise" = "precise";
   private fontCache: FontOutlineCache | null = null;
   private imageCache: ImageAssetCache | null = null;
   private frameRenderCache: FrameRenderCache | null = null;
@@ -392,12 +412,10 @@ export class DomRenderer implements Renderer {
     this.geom3dPixelScale = opts.pixelScale;
   }
   /** §27.12 hold-last raster（full displacement 用）。 */
-  private holdLastRaster = false;
   /** §27.4 auto_raster_mp4 — mp4/png export 時に Live調整も comp 背面 capture へ回す
    *  （backdrop-filter は foreignObject ラスタ化で消えるため）。web bundle/preview では false。 */
   private forceAdjustmentRaster = false;
   /** §27.4.1 export — Live 調整 bake を zOrder 直列化（preview compositor 相当） */
-  private exportAdjustmentQueue: Promise<void> = Promise.resolve();
   /** §27.4 export — オフDOM コンポジタ（exportComposite.ts）が調整合成を担う。true の間、
    *  調整レイヤーは live DOM を破壊せず effect chain を entry.exportChain に保存するだけ。 */
   private exportCompositeMode = false;
@@ -424,7 +442,6 @@ export class DomRenderer implements Renderer {
   private lastRenderedFrame: Frame | null = null;
 
   setPreviewRenderOptions(opts: {
-    holdLastRaster?: boolean;
     forceAdjustmentRaster?: boolean;
     exportCompositeMode?: boolean;
     previewVideoPlayback?: boolean;
@@ -435,7 +452,6 @@ export class DomRenderer implements Renderer {
     loop?: { enabled: boolean; loopStart: Frame; loopEnd: Frame };
   }): void {
     const previousMode = [
-      this.holdLastRaster,
       this.forceAdjustmentRaster,
       this.exportCompositeMode,
       this.previewVideoPlayback,
@@ -446,7 +462,6 @@ export class DomRenderer implements Renderer {
       this.previewLoop.loopStart,
       this.previewLoop.loopEnd,
     ];
-    if (opts.holdLastRaster !== undefined) this.holdLastRaster = opts.holdLastRaster;
     if (opts.forceAdjustmentRaster !== undefined) this.forceAdjustmentRaster = opts.forceAdjustmentRaster;
     if (opts.exportCompositeMode !== undefined) this.exportCompositeMode = opts.exportCompositeMode;
     if (opts.exportVideoStep !== undefined) this.exportVideoStep = opts.exportVideoStep;
@@ -462,7 +477,6 @@ export class DomRenderer implements Renderer {
       this.previewVideoPlayback = opts.previewVideoPlayback;
     }
     const nextMode = [
-      this.holdLastRaster,
       this.forceAdjustmentRaster,
       this.exportCompositeMode,
       this.previewVideoPlayback,
@@ -538,6 +552,10 @@ export class DomRenderer implements Renderer {
       "isolation:isolate",
     ].join(";");
     if (comp.background) root.style.background = rgbaCss(comp.background);
+    root.setAttribute(ROOT_ATTR, "");
+    const style = document.createElement("style");
+    style.textContent = `[${ROOT_ATTR}]>[${UNDER_ADJUSTMENT_ATTR}]{visibility:hidden}`;
+    root.appendChild(style);
     container.appendChild(root);
     this.root = root;
     this.currentComp = comp;
@@ -554,9 +572,10 @@ export class DomRenderer implements Renderer {
       previousRenderedFrame > frame &&
       frame === this.previewLoop.loopStart;
 
-    if (this.forceAdjustmentRaster) {
-      this.exportAdjustmentQueue = Promise.resolve();
-    }
+    const captureFrame = !this.exportCompositeMode && this.frameNeedsCapture(scene);
+    if (captureFrame !== this.captureFrame) this.nestedModeEpoch++;
+    this.captureFrame = captureFrame;
+    this.frameTextQuality = captureFrame ? "precise" : this.textQuality;
 
     this.compHasAdjustmentDisplace = scene.objects.some(
       (o) =>
@@ -637,8 +656,10 @@ export class DomRenderer implements Renderer {
           rasterCanvas: null,
           contentHidden: false,
           rasterRunKey: "",
-          rasterInFlightKey: null,
           rasterCompletedKey: null,
+          rasterRunning: false,
+          rasterWork: null,
+          rasterQueued: null,
           suppressedForAdjustment: null,
           fxLayerW: 0,
           fxLayerH: 0,
@@ -1166,9 +1187,9 @@ export class DomRenderer implements Renderer {
   }
 
   /** export 前に video seek / decode 完了を待つ（foreignObject は video を描けない）。 */
-  async flushVideoFrames(timeoutMs?: number): Promise<void> {
-    if (!this.root) return;
-    const videos = [...this.root.querySelectorAll("video")];
+  async flushVideoFrames(timeoutMs?: number, scope: HTMLElement | null = this.root): Promise<void> {
+    if (!scope) return;
+    const videos = [...scope.querySelectorAll("video")];
     if (videos.length === 0) return;
     await Promise.all(videos.map((v) => {
       const raw = v.getAttribute(EXPORT_VIDEO_TARGET_ATTR);
@@ -1331,68 +1352,9 @@ export class DomRenderer implements Renderer {
     return samples;
   }
 
-  /**
-   * §11.2 / §27.4.1 — mp4/png export 用 composite flush。
-   * 非調整 raster を並列待ちした後、Live 調整 bake（forceAdjustmentRaster）を zOrder 直列キューで待つ。
-   */
-  async flushExportComposite(): Promise<void> {
-    await this.flushRasterEffects();
-    await this.exportAdjustmentQueue;
-  }
-
-  private trackRasterWork(work: Promise<void>, serialExportAdjustment: boolean): void {
-    const tracked = work.finally(() => {
-      if (!serialExportAdjustment) this.rasterPending.delete(tracked);
-    });
-    if (serialExportAdjustment) {
-      this.exportAdjustmentQueue = this.exportAdjustmentQueue.then(() => tracked);
-    } else {
-      this.rasterPending.add(tracked);
-    }
-  }
-
-  /** §27.4.1 — 調整 backdrop capture 前の visibility。確定済み（suppressed）下位は再表示しない。 */
-  private prepareAdjustmentBackdropForCapture(
-    adjustObjId: string,
-    adjustZ: number,
-  ): { hiddenForCapture: HTMLElement[]; restoreCaptureVisibility: () => void } {
-    const hiddenForCapture: HTMLElement[] = [];
-
-    for (const [id, other] of this.entries) {
-      const z = parseInt(other.div.style.zIndex, 10);
-      if (id === adjustObjId || z <= adjustZ) continue;
-      hiddenForCapture.push(other.div);
-      other.div.style.visibility = "hidden";
-    }
-    const selfEntry = this.entries.get(adjustObjId);
-    if (selfEntry) {
-      hiddenForCapture.push(selfEntry.div);
-      selfEntry.div.style.visibility = "hidden";
-    }
-
-    for (const [id, other] of this.entries) {
-      const z = parseInt(other.div.style.zIndex, 10);
-      if (id === adjustObjId || z >= adjustZ) continue;
-      if (other.suppressedForAdjustment !== null) {
-        other.div.style.visibility = "hidden";
-        continue;
-      }
-      other.div.style.visibility = "visible";
-    }
-
-    return {
-      hiddenForCapture,
-      restoreCaptureVisibility: () => {
-        for (const div of hiddenForCapture) div.style.visibility = "";
-      },
-    };
-  }
-
-  private shouldSerialExportAdjustment(obj: ResolvedObject): boolean {
-    return (
-      obj.isAdjustment === true &&
-      (obj.adjustmentMode === "raster" || this.forceAdjustmentRaster === true)
-    );
+  private trackRasterWork(work: Promise<void>): void {
+    const tracked = work.finally(() => { this.rasterPending.delete(tracked); });
+    this.rasterPending.add(tracked);
   }
 
   dispose(): void {
@@ -1581,7 +1543,7 @@ export class DomRenderer implements Renderer {
         }
         const persistentlyMuted = this.persistentlyMutedVideoIds?.has(obj.id) ?? false;
         const geom3dCamera = this.geom3dContext(this.geom3dPlan, obj, this.cameraPre, this.cameraFov, compW, compH);
-        updateComponentEl(el, c.type, c.props, this.textQuality, this.fontCache, this.imageCache, frame, hostInPoint, fps, this.previewVideoPlayback, this.exportVideoStep, forceSeek, this.muteVideoPlayback, this.timelineRunsFree, persistentlyMuted, geom3dCamera);
+        updateComponentEl(el, c.type, c.props, this.frameTextQuality, this.fontCache, this.imageCache, frame, hostInPoint, fps, this.previewVideoPlayback, this.exportVideoStep, forceSeek, this.muteVideoPlayback, this.timelineRunsFree, persistentlyMuted, geom3dCamera);
       }
 
       // Plugin component: registry から ComponentDef.render を呼ぶ（組み込み型は未登録でスキップ）
@@ -1784,7 +1746,6 @@ export class DomRenderer implements Renderer {
       entry.fxSig = fxSig;
       entry.svgFiltersKey = null;
       entry.rasterCompletedKey = null;
-      entry.rasterInFlightKey = null;
     }
 
     // §27.4 export — オフDOM コンポジタ（exportComposite.ts）が背面 master へ焼くための解決済み chain を保存。
@@ -1817,64 +1778,97 @@ export class DomRenderer implements Renderer {
       entry.exportChain = null;
     }
 
-    if (rasterChain.length === 0) {
-      const allTokens = [...preTokens, ...postTokens];
-      const allSvgFilters = [...preSvgFilters, ...postSvgFilters];
-      // §27.4: Raster調整は live effect（blur/tint/wipe）も backdrop-filter ではなく
-      // comp 背面 capture で焼く。export（forceAdjustmentRaster）では Live調整も同様に raster 化
-      // （auto_raster_mp4）。mosaicLite は direct foreignObject capture が空白化するため、
-      // export composite の通常レイヤーだけ同じ SVG filter を焼いてから合成する。
-      const forceMosaicLiteExportCapture =
-        this.exportCompositeMode &&
-        obj.isAdjustment !== true &&
-        (obj.effects ?? []).some((effect) => effect.enabled && effect.type === "mosaicLite");
-      const needsCapture = forceMosaicLiteExportCapture || needsSvgDisplaceCapture({
-        isAdjustment: obj.isAdjustment,
-        adjustmentMode: obj.adjustmentMode,
-        forceAdjustmentRaster: this.forceAdjustmentRaster,
-        effects: obj.effects,
-        hasLiveFilterTokens: allTokens.length > 0,
-      });
-      if (needsCapture) {
-        const filterStr = allTokens.join(" ");
-        const rasterRunKey = `${fxSig}|f${frame}`;
-        entry.rasterRunKey = rasterRunKey;
-        if (entry.rasterCompletedKey === rasterRunKey && entry.rasterCanvas) {
-          this.finalizeRasterPresentation(entry, obj, "", []);
-          return;
-        }
-        if (entry.rasterInFlightKey === rasterRunKey) {
-          return;
-        }
-        const work = obj.isAdjustment
-          ? this.runAdjustmentSvgDisplacePipeline(entry, obj, ctx, filterStr, allSvgFilters, rasterRunKey)
-          : this.runDirectSvgDisplacePipeline(entry, obj, ctx, filterStr, allSvgFilters, rasterRunKey);
-        this.trackRasterWork(work, this.shouldSerialExportAdjustment(obj));
-        return;
-      }
+    const allTokens = [...preTokens, ...postTokens];
+    // §27.4: Raster調整は live effect（blur/tint/wipe）も背面 capture で焼く。
+    // mosaicLite は direct foreignObject capture が空白化するため、export composite の
+    // 通常レイヤーだけ同じ SVG filter を焼いてから合成する。
+    const forceMosaicLiteExportCapture =
+      this.exportCompositeMode &&
+      obj.isAdjustment !== true &&
+      effects.some((effect) => effect.enabled && effect.type === "mosaicLite");
+    const displaceCapture = allTokens.length > 0 && (forceMosaicLiteExportCapture || this.needsDisplaceCapture(obj));
+
+    if (rasterChain.length === 0 && !displaceCapture) {
+      entry.rasterRunKey = "";
+      entry.rasterQueued = null;
       this.clearRasterOverlay(entry);
       if (obj.isAdjustment) this.restoreAdjustmentSuppression(obj.id);
-      this.applyFilterTokens(entry, obj, allTokens, allSvgFilters);
+      this.applyFilterTokens(entry, obj, allTokens, [...preSvgFilters, ...postSvgFilters]);
       return;
     }
 
-    this.applyFilterTokens(entry, obj, preTokens, preSvgFilters);
-    const postFilterStr = postTokens.join(" ");
-    const rasterRunKey = `${fxSig}|f${frame}`;
+    if (obj.isAdjustment) {
+      // 背面の中身が変わっても焼き直せるよう、描画のたびに実行する。
+      entry.rasterRunKey = `${fxSig}|f${frame}`;
+      const liveFallback = () => this.applyFilterTokens(entry, obj, allTokens, [...preSvgFilters, ...postSvgFilters]);
+      this.runLatestRaster(entry, () => this.runAdjustmentPipeline(entry, obj, liveFallback));
+      return;
+    }
+
+    // 変位・レンズは post も含めて画素へ焼く。それ以外の raster の後段は従来どおり CSS filter で重ねる。
+    const bakePost = displaceCapture;
+    const presentation = { filter: bakePost ? "" : postTokens.join(" "), svgFilters: bakePost ? [] : postSvgFilters };
+    const contentKey = [
+      fxSig, `${entry.fxLayerW}x${entry.fxLayerH}`, this.nestedResourceEpoch, this.frameTextQuality,
+      layerOpacity, JSON.stringify(obj.components),
+    ].join("|");
+    const rasterRunKey = `${contentKey}|f${frame}`;
     entry.rasterRunKey = rasterRunKey;
-
     if (entry.rasterCompletedKey === rasterRunKey && entry.rasterCanvas) {
-      this.finalizeRasterPresentation(entry, obj, postFilterStr, postSvgFilters);
+      entry.rasterQueued = null;
+      this.finalizeRasterPresentation(entry, obj, presentation.filter, presentation.svgFilters);
       return;
     }
-    if (entry.rasterInFlightKey === rasterRunKey) {
-      return;
-    }
+    if (rasterChain.length > 0 && !entry.rasterCanvas) this.applyFilterTokens(entry, obj, preTokens, preSvgFilters);
+    this.runLatestRaster(entry, () => this.runLayerRasterPipeline(
+      entry, obj, ctx, chain, bakePost, presentation, contentKey, rasterRunKey,
+    ));
+  }
 
-    const work = obj.isAdjustment
-      ? this.runAdjustmentRasterPipeline(entry, obj, ctx, rasterChain, postFilterStr, postSvgFilters, rasterRunKey)
-      : this.runRasterPipeline(entry, obj, ctx, rasterChain, postFilterStr, postSvgFilters, rasterRunKey);
-    this.trackRasterWork(work, this.shouldSerialExportAdjustment(obj));
+  /** 変位・レンズを画素へ焼く経路に載せるか。トラックマットの塗りは host 構造があるためレンズだけ live のまま。 */
+  private needsDisplaceCapture(obj: ResolvedObject): boolean {
+    return needsSvgDisplaceCapture({
+      isAdjustment: obj.isAdjustment,
+      adjustmentMode: obj.adjustmentMode,
+      forceAdjustmentRaster: this.forceAdjustmentRaster,
+      hasTrackMatte: obj.trackMatte !== undefined,
+      effects: obj.effects,
+      hasLiveFilterTokens: true,
+    });
+  }
+
+  /** 画素へ焼くレイヤーが今フレームにあるか。背面・子の写し取りに必要な準備（文字の輪郭化・ネストの印）を決める。 */
+  private frameNeedsCapture(scene: ResolvedScene): boolean {
+    return scene.objects.some((obj) => (obj.effects ?? []).some((e) => e.enabled) && (
+      this.needsDisplaceCapture(obj)
+      || (obj.effects ?? []).some((e) => e.enabled && globalPluginRegistry.getEffectDef(e.type)?.processPixels !== undefined)
+      || (obj.isAdjustment === true && obj.adjustmentMode === "raster")
+    ));
+  }
+
+  /**
+   * 焼き込みは 1 レイヤーにつき同時に 1 本。実行中に来た依頼は最新だけ残し、終わりしだい続ける。
+   * 再生が焼き込みより速くても、できた画から順に出せる（古い依頼を捨て続けて止まることがない）。
+   */
+  private runLatestRaster(entry: ObjectEntry, job: () => Promise<void>): void {
+    entry.rasterQueued = job;
+    if (entry.rasterRunning) return;
+    entry.rasterRunning = true;
+    const work = (async () => {
+      try {
+        // renderFrame が全レイヤーの更新を終えてから写し取る。
+        await Promise.resolve();
+        while (entry.rasterQueued) {
+          const next = entry.rasterQueued;
+          entry.rasterQueued = null;
+          await next();
+        }
+      } finally {
+        entry.rasterRunning = false;
+      }
+    })();
+    entry.rasterWork = work;
+    this.trackRasterWork(work);
   }
 
   private pushFilterPiece(
@@ -1983,161 +1977,127 @@ export class DomRenderer implements Renderer {
     return filter;
   }
 
-  /** 通常レイヤー + SVG displacement — 子コンテンツをキャプチャし SVG filter 適用（CSS filter ドリフト回避）。 */
-  private async runDirectSvgDisplacePipeline(
+  /** 通常レイヤーの中身を写し取り、effect を画素へ掛けて canvas で出す（§27.12）。 */
+  private async runLayerRasterPipeline(
     entry: ObjectEntry,
     obj: ResolvedObject,
     ctx: { width: number; height: number; frame: number },
-    filterStr: string,
-    svgFilters: { id: string; primitives: string }[],
+    chain: ResolvedEffectChain,
+    bakePost: boolean,
+    presentation: { filter: string; svgFilters: { id: string; primitives: string }[] },
+    contentKey: string,
     rasterRunKey: string,
   ): Promise<void> {
-    if (!filterStr) return;
     const w = Math.max(1, Math.round(ctx.width));
     const h = Math.max(1, Math.round(ctx.height));
-    if (w === 0 || h === 0) return;
-
-    entry.rasterInFlightKey = rasterRunKey;
-    if (!this.holdLastRaster) {
-      entry.div.style.filter = "";
-      entry.div.style.backdropFilter = "";
-      (entry.div.style as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter = "";
-    }
-
     try {
-      const propsHash = entry.fxSig;
       // §28.10: layer-local frame をキーにすることで、レイヤーのスライド（move）で
       // comp フレームがずれても内容不変なら再ラスタせず再利用する。
-      const cacheKey = { objectId: obj.id, frame: Math.max(0, ctx.frame - obj.inPoint), propsHash };
+      const cacheKey = { objectId: obj.id, frame: Math.max(0, ctx.frame - obj.inPoint), propsHash: contentKey };
       const cached = await this.frameRenderCache?.get(cacheKey);
-      if (cached?.data) {
-        this.presentRasterCanvas(entry, cached.data, w, h);
-        entry.rasterCompletedKey = rasterRunKey;
-        this.finalizeRasterPresentation(entry, obj, "", []);
-        return;
+      let buffer: RasterBuffer | undefined = cached?.data;
+      if (!buffer) {
+        await this.settleSeekingVideos(entry.div);
+        // 待つ間に DOM が次のフレームへ進んでいたら、積まれている依頼に任せる。
+        if (entry.rasterRunKey !== rasterRunKey) return;
+        let work: RasterBuffer = canvasToRasterBuffer(await this.captureLayerContent(entry, w, h));
+        const region = { fxLayerW: w, fxLayerH: h, fxMaxDisplaceScale: chain.fxMaxDisplaceScale, fxUseBackdropDisplace: false };
+        const applyFilters = async (
+          input: RasterBuffer, tokens: string[], svgFilters: { id: string; primitives: string }[], list: ResolvedEffect[],
+        ): Promise<RasterBuffer> => tokens.length === 0 ? input : applyFilterChainToBuffer(
+          input, w, h, tokens.join(" "), svgFilters, region, { list, frame: ctx.frame, layerOpacity: obj.opacity },
+        );
+        work = await applyFilters(work, chain.preTokens, chain.preSvgFilters, chain.preFilterEffects);
+        work = await processRasterChainAsync(work, chain.rasterChain, ctx);
+        if (bakePost) work = await applyFilters(work, chain.postTokens, chain.postSvgFilters, chain.postFilterEffects);
+        if (!this.bufferHasVisiblePixels(work)) throw new Error("layer raster capture empty");
+        void this.frameRenderCache?.put(cacheKey, { data: work });
+        buffer = work;
       }
-
-      const captureEl = document.createElement("div");
-      captureEl.style.cssText = `position:relative;width:${w}px;height:${h}px;overflow:hidden;`;
-      for (const child of entry.children) {
-        const clone = child.cloneNode(true) as HTMLElement;
-        clone.style.visibility = "visible";
-        captureEl.appendChild(clone);
-      }
-
-      const canvas = await captureElementToCanvas(captureEl, w, h, "transparent");
-      let buffer = canvasToRasterBuffer(canvas);
-      const filterEntry: Pick<ObjectEntry, "fxLayerW" | "fxLayerH" | "fxMaxDisplaceScale" | "fxUseBackdropDisplace"> = {
-        fxLayerW: w,
-        fxLayerH: h,
-        fxMaxDisplaceScale: entry.fxMaxDisplaceScale,
-        fxUseBackdropDisplace: false,
-      };
-      buffer = await applyFilterChainToBuffer(buffer, w, h, filterStr, svgFilters, filterEntry, {
-        list: obj.effects ?? [], frame: ctx.frame, layerOpacity: obj.opacity,
-      });
-
-      if (entry.rasterRunKey !== rasterRunKey) return;
-      if (!this.bufferHasVisiblePixels(buffer)) {
-        throw new Error("direct svg displace capture empty");
-      }
-
-      this.presentRasterCanvas(entry, buffer, w, h);
+      if (entry.rasterRunKey === "") return;
+      this.presentRasterCanvas(entry, rasterBufferToCanvas(buffer));
       entry.rasterCompletedKey = rasterRunKey;
-      void this.frameRenderCache?.put(cacheKey, { data: buffer });
-      this.finalizeRasterPresentation(entry, obj, "", []);
+      this.finalizeRasterPresentation(entry, obj, presentation.filter, presentation.svgFilters);
     } catch {
-      if (entry.rasterCompletedKey !== rasterRunKey) {
-        this.clearRasterOverlay(entry);
-      }
-    } finally {
-      if (entry.rasterInFlightKey === rasterRunKey) entry.rasterInFlightKey = null;
+      this.clearRasterOverlay(entry);
     }
   }
 
-  /** 調整レイヤー + SVG displacement — backdrop ではなく comp キャプチャ + filter で適用（ドリフト低減）。 */
-  private async runAdjustmentSvgDisplacePipeline(
-    entry: ObjectEntry,
-    obj: ResolvedObject,
-    ctx: { width: number; height: number; frame: number },
-    filterStr: string,
-    svgFilters: { id: string; primitives: string }[],
-    rasterRunKey: string,
-  ): Promise<void> {
-    if (!this.root || !filterStr) return;
-    const w = Math.max(1, Math.round(ctx.width));
-    const h = Math.max(1, Math.round(ctx.height));
-    const adjustZ = Math.round(obj.zOrder * BASE_Z);
+  /** 停止中・書き出し中は、シーク先の画が出てから写し取る。再生中は今出ている画を使う。 */
+  private async settleSeekingVideos(scope: HTMLElement): Promise<void> {
+    if (this.previewVideoPlayback) return;
+    const waiting = [...scope.querySelectorAll("video")].some((v) => !v.error && v.getAttribute("src") && (v.seeking || v.readyState < 2));
+    if (waiting) await this.flushVideoFrames(1000, scope);
+  }
 
-    entry.rasterInFlightKey = rasterRunKey;
-    if (!this.holdLastRaster) {
-      entry.div.style.filter = "";
-      entry.div.style.backdropFilter = "";
-      (entry.div.style as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter = "";
-    }
+  /** レイヤーの中身の要素。透過動画の合成先 canvas（video の兄弟）も含む。 */
+  private contentElements(entry: ObjectEntry): HTMLElement[] {
+    return [...entry.contentRoot.children].filter((el): el is HTMLElement => (
+      el instanceof HTMLElement && el !== entry.rasterCanvas));
+  }
 
-    const { restoreCaptureVisibility } = this.prepareAdjustmentBackdropForCapture(obj.id, adjustZ);
-
-    try {
-      const propsHash = entry.fxSig;
-      // §28.10: layer-local frame をキーにすることで、レイヤーのスライド（move）で
-      // comp フレームがずれても内容不変なら再ラスタせず再利用する。
-      const cacheKey = { objectId: obj.id, frame: Math.max(0, ctx.frame - obj.inPoint), propsHash };
-      const cached = await this.frameRenderCache?.get(cacheKey);
-      if (cached?.data) {
-        restoreCaptureVisibility();
-        this.presentRasterCanvas(entry, cached.data, w, h);
-        entry.rasterCompletedKey = rasterRunKey;
-        this.finalizeRasterPresentation(entry, obj, "", []);
-        return;
-      }
-
-      const canvas = await this.captureAdjustmentBackdrop(w, h);
-      restoreCaptureVisibility();
-
-      let buffer = canvasToRasterBuffer(canvas);
-      const filterEntry: Pick<ObjectEntry, "fxLayerW" | "fxLayerH" | "fxMaxDisplaceScale" | "fxUseBackdropDisplace"> = {
-        fxLayerW: w,
-        fxLayerH: h,
-        fxMaxDisplaceScale: entry.fxMaxDisplaceScale,
-        fxUseBackdropDisplace: false,
-      };
-      buffer = await applyFilterChainToBuffer(buffer, w, h, filterStr, svgFilters, filterEntry, {
-        list: obj.effects ?? [], frame: ctx.frame, layerOpacity: obj.opacity,
-      });
-
-      if (entry.rasterRunKey !== rasterRunKey) return;
-      if (!this.bufferHasVisiblePixels(buffer)) {
-        throw new Error("adjustment svg displace capture empty");
-      }
-
-      this.presentRasterCanvas(entry, buffer, w, h);
-      entry.rasterCompletedKey = rasterRunKey;
-      void this.frameRenderCache?.put(cacheKey, { data: buffer });
-      this.finalizeRasterPresentation(entry, obj, "", []);
-    } catch {
-      restoreCaptureVisibility();
-      if (entry.rasterCompletedKey === rasterRunKey && entry.rasterCanvas) {
-        this.reapplyAdjustmentSuppression(obj.id, adjustZ);
-      } else if (entry.rasterCompletedKey !== rasterRunKey) {
-        this.clearRasterOverlay(entry);
-        this.restoreAdjustmentSuppression(obj.id);
-      }
-    } finally {
-      if (entry.rasterInFlightKey === rasterRunKey) entry.rasterInFlightKey = null;
-    }
+  /** レイヤーの中身（effect を除く）を等倍で写し取る。動画・canvas は表示中の要素から読む。 */
+  private async captureLayerContent(entry: ObjectEntry, w: number, h: number): Promise<HTMLCanvasElement> {
+    const captures = this.contentElements(entry).map((child) => {
+      // 写し取りの複製は呼び出しと同時に作られるので、画面には出ない。
+      const { visibility } = child.style;
+      child.style.visibility = "";
+      const capture = captureLayerNode(child, "", "50% 50%", w, h);
+      child.style.visibility = visibility;
+      return capture;
+    });
+    const canvases = await Promise.all(captures);
+    if (canvases.length === 1) return canvases[0]!;
+    const out = document.createElement("canvas");
+    out.width = w;
+    out.height = h;
+    const ctx = out.getContext("2d")!;
+    for (const canvas of canvases) ctx.drawImage(canvas, 0, 0);
+    return out;
   }
 
   /**
-   * §11.2 export — 調整レイヤーの背面 capture。
-   * captureElementToCanvas（foreignObject）は CSS 3D transform / perspective も含めて root を
-   * そのままラスタ化できる（Comp 10 f100 のネスト 3D comp で実証済み）。かつて下位 3D 層を
-   * 個別 capture→img 置換していたが、それ自体が 3D コンテンツを空 img に潰し「消える」症状の
-   * 原因だった。root を直接 capture すればコンテンツも effect も preview に一致する。
+   * §27.4 / §27.12 調整レイヤー — 背面と effect を書き出しと同じ合成器で 1 枚に描き、背面の代わりに出す。
+   * 背面の Live 調整・ネスト・描画モードも書き出しと同じ順で掛かる。
    */
-  private async captureAdjustmentBackdrop(w: number, h: number): Promise<HTMLCanvasElement> {
-    if (!this.root) throw new Error("captureAdjustmentBackdrop: no root");
-    return captureElementToCanvas(this.root, w, h, "transparent");
+  private async runAdjustmentPipeline(entry: ObjectEntry, obj: ResolvedObject, liveFallback: () => void): Promise<void> {
+    try {
+      const comp = this.currentComp;
+      if (!this.root || !comp) return;
+      await this.settleSeekingVideos(this.root);
+      await this.flushTrackMattes();
+      const lower = [...this.entries.values()].filter((e) => e !== entry && !e.isAdjustment && e.rasterRunning);
+      if (lower.length > 0 && !this.previewVideoPlayback) await Promise.all(lower.map((e) => e.rasterWork));
+      if (entry.rasterRunKey === "" || !this.root) return;
+
+      const layers = this.getExportLayers();
+      const own = layers.findIndex((layer) => layer.div === entry.div);
+      if (own < 0) return;
+      // 半透明の背景は root にも残っているので、二重に塗らない。
+      const bg = comp.background && comp.background.a >= 1 ? rgbaCss(comp.background) : "transparent";
+      const canvas = await composeExclusively(() => compositeExportFrame({
+        getRoot: () => this.root,
+        getExportLayers: () => layers.slice(0, own + 1),
+        hasAdjustmentLayers: () => true,
+        hasCssBlendLayers: () => true,
+        hasNestedComposite: () => true,
+        hasThreeDContent: () => true,
+      }, comp.width, comp.height, comp.width, comp.height, bg, {
+        enableGpuCompositor: true,
+        directVideoCaptures: true,
+        directSolidCaptures: true,
+        directImageCaptures: true,
+        directTextCaptures: true,
+      }));
+      if (entry.rasterRunKey === "") return;
+      this.presentRasterCanvas(entry, canvas);
+      this.finalizeRasterPresentation(entry, obj, "", []);
+    } catch {
+      if (entry.rasterRunKey === "") return;
+      this.clearRasterOverlay(entry);
+      this.restoreAdjustmentSuppression(obj.id);
+      liveFallback();
+    }
   }
 
   private reapplyAdjustmentSuppression(adjustmentId: string, adjustZ: number): void {
@@ -2145,7 +2105,8 @@ export class DomRenderer implements Renderer {
       if (id === adjustmentId) continue;
       const z = parseInt(other.div.style.zIndex, 10);
       if (z < adjustZ) {
-        other.div.style.visibility = "hidden";
+        // 写し取り用の複製には効かないよう、root 配下だけに効く印で隠す。
+        other.div.setAttribute(UNDER_ADJUSTMENT_ATTR, "");
         other.suppressedForAdjustment = adjustmentId;
       }
     }
@@ -2160,9 +2121,12 @@ export class DomRenderer implements Renderer {
   ): void {
     if (obj.isAdjustment) {
       this.restoreAdjustmentSuppression(obj.id);
-      this.reapplyAdjustmentSuppression(obj.id, Math.round(obj.zOrder * BASE_Z));
-    } else if (!entry.contentHidden) {
-      for (const child of entry.children) {
+      // 半透明の調整は、元の画の上に重ねて混ぜる。
+      if (obj.opacity >= 1) this.reapplyAdjustmentSuppression(obj.id, Math.round(obj.zOrder * BASE_Z));
+      entry.div.style.backdropFilter = "";
+      (entry.div.style as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter = "";
+    } else {
+      for (const child of this.contentElements(entry)) {
         child.style.visibility = "hidden";
       }
       entry.contentHidden = true;
@@ -2174,30 +2138,17 @@ export class DomRenderer implements Renderer {
   private restoreAdjustmentSuppression(adjustmentId: string): void {
     for (const [, other] of this.entries) {
       if (other.suppressedForAdjustment === adjustmentId) {
-        other.div.style.visibility = "";
+        other.div.removeAttribute(UNDER_ADJUSTMENT_ATTR);
         other.suppressedForAdjustment = null;
       }
     }
   }
 
-  private presentRasterCanvas(
-    entry: ObjectEntry,
-    buffer: { data: Uint8ClampedArray; width: number; height: number },
-    w: number,
-    h: number,
-  ): void {
-    if (!entry.rasterCanvas) {
-      entry.rasterCanvas = rasterBufferToCanvas(buffer);
-      entry.rasterCanvas.style.cssText = "position:absolute;top:0;left:0;pointer-events:none";
-      entry.div.appendChild(entry.rasterCanvas);
-    } else {
-      entry.rasterCanvas.width = w;
-      entry.rasterCanvas.height = h;
-      const ctx2d = entry.rasterCanvas.getContext("2d");
-      if (ctx2d) {
-        ctx2d.putImageData(new ImageData(new Uint8ClampedArray(buffer.data), w, h), 0, 0);
-      }
-    }
+  private presentRasterCanvas(entry: ObjectEntry, canvas: HTMLCanvasElement): void {
+    canvas.style.cssText = "position:absolute;top:0;left:0;pointer-events:none";
+    if (entry.rasterCanvas) entry.rasterCanvas.replaceWith(canvas);
+    else entry.div.appendChild(canvas);
+    entry.rasterCanvas = canvas;
   }
 
   private bufferHasVisiblePixels(buffer: { data: Uint8ClampedArray; width: number; height: number }): boolean {
@@ -2214,135 +2165,12 @@ export class DomRenderer implements Renderer {
       entry.rasterCanvas = null;
     }
     if (entry.contentHidden) {
-      for (const child of entry.children) {
+      for (const child of this.contentElements(entry)) {
         child.style.visibility = "";
       }
       entry.contentHidden = false;
     }
     entry.rasterCompletedKey = null;
-    entry.rasterInFlightKey = null;
-  }
-
-  private async runRasterPipeline(
-    entry: ObjectEntry,
-    obj: ResolvedObject,
-    ctx: { width: number; height: number; frame: number },
-    rasterChain: RasterWorkItem[],
-    postFilterStr: string,
-    postSvgFilters: { id: string; primitives: string }[],
-    rasterRunKey: string,
-  ): Promise<void> {
-    const w = Math.max(1, Math.round(ctx.width));
-    const h = Math.max(1, Math.round(ctx.height));
-    if (w === 0 || h === 0) return;
-
-    entry.rasterInFlightKey = rasterRunKey;
-    try {
-      const propsHash = entry.fxSig;
-      // §28.10: layer-local frame をキーにすることで、レイヤーのスライド（move）で
-      // comp フレームがずれても内容不変なら再ラスタせず再利用する。
-      const cacheKey = { objectId: obj.id, frame: Math.max(0, ctx.frame - obj.inPoint), propsHash };
-      const cached = await this.frameRenderCache?.get(cacheKey);
-      if (cached?.data) {
-        this.presentRasterCanvas(entry, cached.data, w, h);
-        entry.rasterCompletedKey = rasterRunKey;
-        this.finalizeRasterPresentation(entry, obj, postFilterStr, postSvgFilters);
-        return;
-      }
-
-      const captureEl = document.createElement("div");
-      captureEl.style.cssText = `position:relative;width:${w}px;height:${h}px;overflow:hidden;`;
-      captureEl.style.filter = entry.div.style.filter;
-      for (const child of entry.children) {
-        const clone = child.cloneNode(true) as HTMLElement;
-        clone.style.visibility = "visible";
-        captureEl.appendChild(clone);
-      }
-      if (entry.svgRoot) {
-        captureEl.insertBefore(entry.svgRoot.cloneNode(true), captureEl.firstChild);
-      }
-
-      const canvas = await captureElementToCanvas(captureEl, w, h, "transparent");
-      let buffer = canvasToRasterBuffer(canvas);
-
-      buffer = await processRasterChainAsync(buffer, rasterChain, ctx);
-
-      if (entry.rasterRunKey !== rasterRunKey) return;
-      if (!this.bufferHasVisiblePixels(buffer)) {
-        throw new Error("raster capture empty");
-      }
-
-      this.presentRasterCanvas(entry, buffer, w, h);
-      entry.rasterCompletedKey = rasterRunKey;
-      void this.frameRenderCache?.put(cacheKey, { data: buffer });
-      this.finalizeRasterPresentation(entry, obj, postFilterStr, postSvgFilters);
-    } catch {
-      if (entry.rasterCompletedKey !== rasterRunKey) {
-        this.clearRasterOverlay(entry);
-      }
-    } finally {
-      if (entry.rasterInFlightKey === rasterRunKey) entry.rasterInFlightKey = null;
-    }
-  }
-
-  /** §27.4 調整レイヤー — 背面合成を comp 解像度で raster 化して buffer→buffer を適用。 */
-  private async runAdjustmentRasterPipeline(
-    entry: ObjectEntry,
-    obj: ResolvedObject,
-    ctx: { width: number; height: number; frame: number },
-    rasterChain: RasterWorkItem[],
-    postFilterStr: string,
-    postSvgFilters: { id: string; primitives: string }[],
-    rasterRunKey: string,
-  ): Promise<void> {
-    if (!this.root) return;
-    const w = Math.max(1, Math.round(ctx.width));
-    const h = Math.max(1, Math.round(ctx.height));
-    const adjustZ = Math.round(obj.zOrder * BASE_Z);
-
-    entry.rasterInFlightKey = rasterRunKey;
-    const { restoreCaptureVisibility } = this.prepareAdjustmentBackdropForCapture(obj.id, adjustZ);
-
-    try {
-      const propsHash = entry.fxSig;
-      // §28.10: layer-local frame をキーにすることで、レイヤーのスライド（move）で
-      // comp フレームがずれても内容不変なら再ラスタせず再利用する。
-      const cacheKey = { objectId: obj.id, frame: Math.max(0, ctx.frame - obj.inPoint), propsHash };
-      const cached = await this.frameRenderCache?.get(cacheKey);
-      if (cached?.data) {
-        restoreCaptureVisibility();
-        this.presentRasterCanvas(entry, cached.data, w, h);
-        entry.rasterCompletedKey = rasterRunKey;
-        this.finalizeRasterPresentation(entry, obj, postFilterStr, postSvgFilters);
-        return;
-      }
-
-      const canvas = await this.captureAdjustmentBackdrop(w, h);
-      restoreCaptureVisibility();
-
-      let buffer = canvasToRasterBuffer(canvas);
-      buffer = await processRasterChainAsync(buffer, rasterChain, ctx);
-
-      if (entry.rasterRunKey !== rasterRunKey) return;
-      if (!this.bufferHasVisiblePixels(buffer)) {
-        throw new Error("adjustment raster capture empty");
-      }
-
-      this.presentRasterCanvas(entry, buffer, w, h);
-      entry.rasterCompletedKey = rasterRunKey;
-      void this.frameRenderCache?.put(cacheKey, { data: buffer });
-      this.finalizeRasterPresentation(entry, obj, postFilterStr, postSvgFilters);
-    } catch {
-      restoreCaptureVisibility();
-      if (entry.rasterCompletedKey === rasterRunKey && entry.rasterCanvas) {
-        this.reapplyAdjustmentSuppression(obj.id, adjustZ);
-      } else if (entry.rasterCompletedKey !== rasterRunKey) {
-        this.clearRasterOverlay(entry);
-        this.restoreAdjustmentSuppression(obj.id);
-      }
-    } finally {
-      if (entry.rasterInFlightKey === rasterRunKey) entry.rasterInFlightKey = null;
-    }
   }
 
   // html comp のメタ情報を DomRenderer に注入する（ProximityPanel / store から呼ぶ）。
@@ -2421,7 +2249,8 @@ export class DomRenderer implements Renderer {
     if (!isCompNestDepthAllowed(depth)) return;
 
     // §28.11 — ラスター化対象のネスト comp は comp 単位画像（blob URL）で描く。
-    if (this.nestedCompRasterizer?.isRasterized(childComp.id)) {
+    // 写し取るフレームでは使わない（blob URL の画像は写し取れない。書き出しと同じく中身を描く）。
+    if (!this.captureFrame && this.nestedCompRasterizer?.isRasterized(childComp.id)) {
       this.renderNestedCompRaster(container, childComp, childFrame);
       return;
     }
@@ -2619,7 +2448,7 @@ export class DomRenderer implements Renderer {
           const nestedGeom3dCamera = this.geom3dContext(
             geom3dPlan, obj, cameraPre, childScene.camera?.fov ?? null, childComp.width, childComp.height,
           );
-          updateComponentEl(el, c.type, c.props, this.textQuality, this.fontCache, this.imageCache, childFrame, hostInPoint, childComp.fps, this.previewVideoPlayback, this.exportVideoStep, false, this.muteVideoPlayback, this.timelineRunsFree, nestedPersistentlyMuted, nestedGeom3dCamera);
+          updateComponentEl(el, c.type, c.props, this.frameTextQuality, this.fontCache, this.imageCache, childFrame, hostInPoint, childComp.fps, this.previewVideoPlayback, this.exportVideoStep, false, this.muteVideoPlayback, this.timelineRunsFree, nestedPersistentlyMuted, nestedGeom3dCamera);
         }
       }
       // WP-2: このフレーム touch しなかった旧子要素を除去する（isAdj トグルで content div から
@@ -2640,7 +2469,7 @@ export class DomRenderer implements Renderer {
       // §23.3a: トップレベルと挙動を揃える（ラスタ無し・append 後に実測サイズで filter region 決定）。
       setBlendModeStyle(div, obj.blendMode);
 
-      if (this.exportCompositeMode) {
+      if (this.exportCompositeMode || this.captureFrame) {
         // §23.3d export — backdrop-filter は foreignObject で落ちるため、調整は live に立てず
         // 解決済み chain をレイヤメタに保存し、exportComposite が子座標系で背面 master へ焼く。
         let exportChain: ExportChain | null = null;
@@ -2669,6 +2498,8 @@ export class DomRenderer implements Renderer {
             frame: childFrame,
           };
           needsComposite = true;
+          // preview では画面にも出ているので、live の調整も掛けておく。
+          if (!this.exportCompositeMode) this.applyNestedLiveEffects(div, obj, childFrame, childComp.width, childComp.height);
         } else {
           // 通常レイヤーの live filter は foreignObject で焼けるので従来どおり適用。
           this.applyNestedLiveEffects(div, obj, childFrame, childComp.width, childComp.height);
@@ -2693,7 +2524,7 @@ export class DomRenderer implements Renderer {
     }
     this.nestedElReuse.set(container, nextEls);
 
-    if (this.exportCompositeMode) {
+    if (this.exportCompositeMode || this.captureFrame) {
       const meta: NestedCompositeMeta = {
         needsComposite,
         perspective: container.style.perspective,

@@ -1,6 +1,18 @@
 
 # Progress
 
+### 2026-12-30（Claude Code）— プレビューのレンズ補正を MV と同じ画にし、ピクセルソートを MV と同じ計算にする
+
+- **依頼**: 「レンズ歪み補正がガビガビになって MV の仕様と一致しない」「ピクセルソートも MV と同じに」。
+- **原因**: 式は MV と同じだったが、プレビューは `backdrop-filter` の `feDisplacementMap` で描いていた。これは素材を最近傍で読むので、拡大される縁が階段状になる（Chrome の CPU / GPU raster の両方で確認）。編集画面の市松模様も一緒に歪んでいた。
+- **レンズ**: 写し取って GPU pass（線形補間）で描く経路に移した（spec §27.3 / §27.12）。調整レイヤーの焼き込みは、書き出しと同じ `compositeExportFrame` に統一した（wave / ripple / turbulent / pixelSorter / Raster 調整も同じ経路）。§5 型 / INV / project.json 不変。
+- **一緒に直ったこと**: 焼き込み中に下のレイヤーを動かしても反映されない、背面の Live 調整やネスト内の調整が焼き込みで落ちる、動画や 3D 文字のレイヤーに wave 等を直接掛けると写し取れない、再生中に焼き込みが追いつかないと結果を捨て続ける。
+- **ピクセルソート**: MV の `pixel-sort.wgsl` と同じ並べ替え（方向・基準・範囲の判定値・反転・mix）。MV の検査用の参照実装と全画素一致を単体テストで固定。旧版の Angle / Length / Sort Blocks などは廃止し、**既存作品のこの effect は見た目が変わる**。
+- **検証**: `verify-lens-parity.mjs` PASS（MV の式を書き写した正解との差はプレビュー・書き出しとも平均 0.1 以下。SVG filter の画は不合格になることも確認）。`verify-effects.mjs` は各項目 PASS で、ページ読み込みの 404 だけで不合格になる（変更前から）。
+- **速さ（GPU なしクラウド・1280x720・24 レイヤー + レンズ）**: 再生中の画面の更新は 25 → 18 回/秒、レンズの画の更新は約 4 回/秒。一度再生すると Auto Cache から出る。**実機は未計測**。
+- **残り**: ネスト comp の中のレンズを親 comp のプレビューで見ると SVG filter のまま粗い（調整レイヤーの書き出しは正しい）。ネスト comp の中の通常レイヤーに直接掛けたレンズは、書き出しでも粗い。
+- **注意**: PR #87 は `DomRenderer.ts` の焼き込み経路と `holdLastRaster`（廃止）に触れているので、取り込むときに衝突する。
+
 ### 2026-12-27（Claude Code）— Electron 版で実フォルダーのプロジェクトを使えるようにする + ビルド修正
 
 - **実装**: spec §11.1 / §20.4c。`NodeFs`（main プロセス）+ `DesktopFolderFs`（IPC）+ `SwitchableFs`（エディタ共有の FS の中身を差し替える）。Project パネルに `ProjectFolderBar`。§5 型 / INV / project.json 不変。web 版の動作は不変。

@@ -1,4 +1,3 @@
-import { phaseToSeed } from "./effectSvg";
 import { parsePixelSortParams } from "./pixelSortParams";
 import { processPixelSort } from "./pixelSort";
 import type { RasterBuffer } from "./plugin";
@@ -49,12 +48,10 @@ class RasterWorkerPool {
   async processPixelSort(
     input: RasterBuffer,
     props: Record<string, unknown>,
-    frame: number,
   ): Promise<RasterBuffer> {
     const params = parsePixelSortParams(props);
-    const seed = phaseToSeed(frame);
     if (!this.isAvailable) {
-      return processPixelSort(input, params, seed);
+      return processPixelSort(input, params);
     }
     const id = this.nextId++;
     const data = new Uint8ClampedArray(input.data);
@@ -62,7 +59,6 @@ class RasterWorkerPool {
       id,
       input: { data, width: input.width, height: input.height },
       params,
-      seed,
     };
     return new Promise<RasterBuffer>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });

@@ -23,7 +23,7 @@ export async function processRasterChainAsync(
   for (const { effect, def } of chain) {
     if (!def.processPixels) continue;
     if (effect.type === "pixelSorter" && globalRasterWorkerPool.isAvailable) {
-      buffer = await globalRasterWorkerPool.processPixelSort(buffer, effect.props, ctx.frame);
+      buffer = await globalRasterWorkerPool.processPixelSort(buffer, effect.props);
     } else {
       buffer = def.processPixels(buffer, effect.props, ctx);
     }

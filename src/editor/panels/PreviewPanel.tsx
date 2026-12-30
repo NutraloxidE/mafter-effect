@@ -608,14 +608,13 @@ export function PreviewPanel() {
   const editingLive = previewOverride !== null || draftTransform !== null || previewCamera !== null;
   const draftPlaybackActive = isPlaying && effectiveTextQuality === "draft" && !editingLive;
 
-  // previewVideoPlayback / holdLastRaster の点火は play 開始 async（barrier→render→clock）が正本。
+  // previewVideoPlayback の点火は play 開始 async（barrier→render→clock）が正本。
   // この effect は停止・編集オーバーレイ時にフラグを下ろす専用（点火レース防止）。
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer) return;
     if (!isPlaying || editingLive) {
       renderer.setPreviewRenderOptions({
-        holdLastRaster: false,
         previewVideoPlayback: false,
       });
     }
@@ -792,7 +791,6 @@ export function PreviewPanel() {
         persistentlyMutedVideoIds: audioReady && audioClock ? audioClock.getMutedVideoObjectIds() : null,
         timelineRunsFree: audioReady,
         previewVideoPlayback: true,
-        holdLastRaster: true,
         loop: {
           enabled: cfg.loop,
           loopStart: cfg.loopStart,

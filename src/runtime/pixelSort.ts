@@ -1,23 +1,48 @@
-// §27.3 pixelSorter — buffer→buffer コア（純関数・INV-1）
+// §27.3 pixelSorter — buffer→buffer コア（純関数・INV-1）。
+// MV リポジトリの resources/shared/pixel-sort.wgsl と同じ並べ替え。
 
-import { seededRandom } from "./exprHelpers";
 import type { RasterBuffer } from "./plugin";
 
-export type PixelSortMode = "simple" | "highlights" | "shadows" | "random";
+export const PIXEL_SORT_DIRECTIONS = ["vertical", "horizontal"] as const;
+export const PIXEL_SORT_METRICS = ["luma", "hue", "saturation", "red", "green", "blue"] as const;
+export type PixelSortDirection = (typeof PIXEL_SORT_DIRECTIONS)[number];
+export type PixelSortMetric = (typeof PIXEL_SORT_METRICS)[number];
 
 export interface PixelSortParams {
-  sortingMode: PixelSortMode;
+  direction: PixelSortDirection;
+  /** 並べ替えの基準。 */
+  sortKey: PixelSortMetric;
+  /** しきい値と比べる値。 */
+  maskMetric: PixelSortMetric;
   thresholdLow: number;
   thresholdHigh: number;
-  angle: number;
-  length: number;
-  offset: number;
-  feather: number;
-  sortBlocks: number;
+  reverse: boolean;
+  mix: number;
 }
+
+/** 並べ替えの基準は 10bit に丸める。同じ値の画素は元の順を保つ。 */
+const KEY_MAX = 1023;
 
 export function luminance(r: number, g: number, b: number): number {
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+}
+
+export function pixelSortMetric(r: number, g: number, b: number, metric: PixelSortMetric): number {
+  switch (metric) {
+    case "luma": return luminance(r, g, b);
+    case "red": return r / 255;
+    case "green": return g / 255;
+    case "blue": return b / 255;
+    default: {
+      const high = Math.max(r, g, b);
+      const delta = high - Math.min(r, g, b);
+      if (delta === 0) return 0;
+      if (metric === "saturation") return delta / high;
+      const sector = high === r ? (g - b) / delta : high === g ? 2 + (b - r) / delta : 4 + (r - g) / delta;
+      const hue = sector / 6;
+      return hue - Math.floor(hue);
+    }
+  }
 }
 
 function cloneBuffer(buf: RasterBuffer): RasterBuffer {
@@ -39,164 +64,6 @@ function setPixel(data: Uint8ClampedArray, w: number, x: number, y: number, rgba
   data[i + 1] = rgba[1];
   data[i + 2] = rgba[2];
   data[i + 3] = rgba[3];
-}
-
-function maskWeight(l: number, low: number, high: number, featherNorm: number): number {
-  if (low > high) return 0;
-  if (l >= low && l <= high) return 1;
-  if (featherNorm <= 0) return 0;
-  if (l < low) {
-    const d = (low - l) / featherNorm;
-    return d >= 1 ? 0 : 1 - d;
-  }
-  const d = (l - high) / featherNorm;
-  return d >= 1 ? 0 : 1 - d;
-}
-
-function sampleBilinear(
-  data: Uint8ClampedArray,
-  w: number,
-  h: number,
-  fx: number,
-  fy: number,
-): [number, number, number, number] {
-  const x0 = Math.floor(fx);
-  const y0 = Math.floor(fy);
-  const x1 = Math.min(w - 1, x0 + 1);
-  const y1 = Math.min(h - 1, y0 + 1);
-  const tx = fx - x0;
-  const ty = fy - y0;
-  const c00 = getPixel(data, w, Math.max(0, x0), Math.max(0, y0));
-  const c10 = getPixel(data, w, x1, Math.max(0, y0));
-  const c01 = getPixel(data, w, Math.max(0, x0), y1);
-  const c11 = getPixel(data, w, x1, y1);
-  const out: [number, number, number, number] = [0, 0, 0, 0];
-  for (let c = 0; c < 4; c++) {
-    const top = c00[c]! * (1 - tx) + c10[c]! * tx;
-    const bot = c01[c]! * (1 - tx) + c11[c]! * tx;
-    out[c] = Math.round(top * (1 - ty) + bot * ty);
-  }
-  return out;
-}
-
-function rotateBuffer(buf: RasterBuffer, degrees: number): RasterBuffer {
-  if (degrees === 0 || buf.width === 0 || buf.height === 0) return cloneBuffer(buf);
-  const rad = (degrees * Math.PI) / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
-  const w = buf.width;
-  const h = buf.height;
-  const cx = (w - 1) / 2;
-  const cy = (h - 1) / 2;
-  const out = new Uint8ClampedArray(buf.data.length);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const dx = x - cx;
-      const dy = y - cy;
-      const sx = cos * dx + sin * dy + cx;
-      const sy = -sin * dx + cos * dy + cy;
-      const rgba = sampleBilinear(buf.data, w, h, sx, sy);
-      setPixel(out, w, x, y, rgba);
-    }
-  }
-  return { data: out, width: w, height: h };
-}
-
-interface SpanPixel {
-  x: number;
-  rgba: [number, number, number, number];
-  lum: number;
-  weight: number;
-}
-
-function sortSpanPixels(
-  pixels: SpanPixel[],
-  mode: PixelSortMode,
-  length: number,
-  offset: number,
-  seed: number,
-): void {
-  if (pixels.length < 2) return;
-  const start = Math.min(offset, pixels.length - 1);
-  const end = length > 0 ? Math.min(pixels.length, start + length) : pixels.length;
-  const slice = pixels.slice(start, end);
-  if (slice.length < 2) return;
-
-  const sortedRgba: [number, number, number, number][] = [];
-
-  if (mode === "random") {
-    const rng = seededRandom(seed >>> 0);
-    const indices = slice.map((_, i) => i);
-    for (let i = indices.length - 1; i > 0; i--) {
-      const j = Math.floor(rng() * (i + 1));
-      const tmp = indices[i]!;
-      indices[i] = indices[j]!;
-      indices[j] = tmp;
-    }
-    for (const idx of indices) sortedRgba.push(slice[idx]!.rgba);
-  } else if (mode === "highlights") {
-    const mid = (slice[0]!.lum + slice[slice.length - 1]!.lum) / 2;
-    const bright = slice.filter((p) => p.lum >= mid);
-    const dark = slice.filter((p) => p.lum < mid);
-    bright.sort((a, b) => a.lum - b.lum);
-    for (const p of dark) sortedRgba.push(p.rgba);
-    for (const p of bright) sortedRgba.push(p.rgba);
-  } else if (mode === "shadows") {
-    const mid = (slice[0]!.lum + slice[slice.length - 1]!.lum) / 2;
-    const dark = slice.filter((p) => p.lum < mid);
-    const bright = slice.filter((p) => p.lum >= mid);
-    dark.sort((a, b) => a.lum - b.lum);
-    for (const p of dark) sortedRgba.push(p.rgba);
-    for (const p of bright) sortedRgba.push(p.rgba);
-  } else {
-    slice.sort((a, b) => a.lum - b.lum);
-    for (const p of slice) sortedRgba.push(p.rgba);
-  }
-
-  for (let i = 0; i < sortedRgba.length; i++) {
-    const target = pixels[start + i]!;
-    const src = sortedRgba[i]!;
-    const w = target.weight;
-    if (w >= 1) {
-      target.rgba = src;
-    } else if (w > 0) {
-      target.rgba = [
-        Math.round(target.rgba[0] * (1 - w) + src[0] * w),
-        Math.round(target.rgba[1] * (1 - w) + src[1] * w),
-        Math.round(target.rgba[2] * (1 - w) + src[2] * w),
-        Math.round(target.rgba[3] * (1 - w) + src[3] * w),
-      ];
-    }
-  }
-}
-
-function sortHorizontalScanlines(buf: RasterBuffer, params: PixelSortParams, seed: number): void {
-  const { data, width: w, height: h } = buf;
-  const low = Math.min(params.thresholdLow, params.thresholdHigh);
-  const high = Math.max(params.thresholdLow, params.thresholdHigh);
-  const featherNorm = params.feather > 0 ? params.feather / 255 : 0;
-
-  for (let y = 0; y < h; y++) {
-    let span: SpanPixel[] = [];
-
-    const flushSpan = (): void => {
-      if (span.length > 1) sortSpanPixels(span, params.sortingMode, params.length, params.offset, seed + y);
-      for (const p of span) setPixel(data, w, p.x, y, p.rgba);
-      span = [];
-    };
-
-    for (let x = 0; x < w; x++) {
-      const rgba = getPixel(data, w, x, y);
-      const lum = luminance(rgba[0], rgba[1], rgba[2]);
-      const weight = maskWeight(lum, low, high, featherNorm);
-      if (weight > 0.01) {
-        span.push({ x, rgba, lum, weight });
-      } else {
-        flushSpan();
-      }
-    }
-    flushSpan();
-  }
 }
 
 export function blockAverage(buf: RasterBuffer, blockSize: number): RasterBuffer {
@@ -238,26 +105,64 @@ export function blockAverage(buf: RasterBuffer, blockSize: number): RasterBuffer
 }
 
 export function isPixelSortIdentity(params: PixelSortParams): boolean {
-  if (params.thresholdLow > params.thresholdHigh && params.feather === 0) return true;
-  const low = Math.min(params.thresholdLow, params.thresholdHigh);
-  const high = Math.max(params.thresholdLow, params.thresholdHigh);
-  if (low >= high && params.feather === 0) return true;
-  return false;
+  return params.mix <= 0 || params.thresholdLow > params.thresholdHigh;
 }
 
-export function processPixelSort(input: RasterBuffer, params: PixelSortParams, seed: number): RasterBuffer {
-  if (input.width === 0 || input.height === 0) return input;
-  if (isPixelSortIdentity(params)) return cloneBuffer(input);
+/**
+ * 行または列ごとに、しきい値の範囲に入った画素の連なりを基準の昇順に並べ替える。
+ * 連なりは範囲外の画素でだけ切れる。alpha は元の位置に残す。
+ */
+export function processPixelSort(input: RasterBuffer, params: PixelSortParams): RasterBuffer {
+  const out = cloneBuffer(input);
+  const { data, width: w, height: h } = input;
+  if (w === 0 || h === 0 || isPixelSortIdentity(params)) return out;
 
-  let buf = cloneBuffer(input);
-  if (params.sortBlocks > 1) {
-    buf = blockAverage(buf, params.sortBlocks);
+  const vertical = params.direction === "vertical";
+  const length = vertical ? h : w;
+  const lines = vertical ? w : h;
+  const step = 4 * (vertical ? w : 1);
+  const lineStep = 4 * (vertical ? 1 : w);
+  // GPU 版と同じく 32bit 浮動小数で比べる（境界の値を含む）。
+  const low = Math.fround(params.thresholdLow);
+  const high = Math.fround(params.thresholdHigh);
+  const { sortKey, maskMetric, reverse } = params;
+  const mix = Math.min(1, params.mix);
+  // 上位に基準、下位に元の位置を詰めると、数値の昇順がそのまま安定な並べ替えになる。
+  const packed = new Float64Array(length);
+
+  for (let line = 0; line < lines; line++) {
+    const origin = line * lineStep;
+    let start = 0;
+    const flush = (end: number): void => {
+      if (end - start > 1) {
+        const run = packed.subarray(start, end).sort();
+        for (let i = 0; i < run.length; i++) {
+          const from = origin + (run[i]! % length) * step;
+          const to = origin + (start + i) * step;
+          for (let c = 0; c < 3; c++) {
+            out.data[to + c] = mix === 1
+              ? data[from + c]!
+              : Math.round(data[to + c]! * (1 - mix) + data[from + c]! * mix);
+          }
+        }
+      }
+      start = end + 1;
+    };
+    for (let i = 0; i < length; i++) {
+      const o = origin + i * step;
+      const r = data[o]!, g = data[o + 1]!, b = data[o + 2]!;
+      const mask = pixelSortMetric(r, g, b, maskMetric);
+      const f = Math.fround(mask);
+      if (f < low || f > high) {
+        flush(i);
+        continue;
+      }
+      const key = Math.round(KEY_MAX * (sortKey === maskMetric ? mask : pixelSortMetric(r, g, b, sortKey)));
+      packed[i] = (reverse ? KEY_MAX - key : key) * length + i;
+    }
+    flush(length);
   }
-
-  const rotated = rotateBuffer(buf, -params.angle);
-  sortHorizontalScanlines(rotated, params, seed);
-  const result = rotateBuffer(rotated, params.angle);
-  return result;
+  return out;
 }
 
 export function canvasToRasterBuffer(canvas: HTMLCanvasElement): RasterBuffer {

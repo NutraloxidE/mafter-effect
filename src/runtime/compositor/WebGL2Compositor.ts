@@ -22,6 +22,7 @@
 
 import type { BlendMode } from "../../core/schema";
 import type { ExportChain } from "../exportComposite";
+import { hasEnabledLens } from "../effectRouting";
 import type { RasterCompositor } from "./RasterCompositor";
 import { GpuFilterRunner, gpuFilterOps } from "./gpuFilters";
 import { TEXT_FRAGMENT_GLSL, TEXT_VERTEX_GLSL, gpuTextMode, recordGpuTextDraw, type GpuTextQuad } from "./gpuText";
@@ -555,11 +556,12 @@ export function canUseGpuText(): boolean {
  * 調整レイヤーの CSS/SVG filter を GPU で掛けるか。CPU で GL を実行する環境では Chrome の filter に任せる。
  * `globalThis.__mafterGpuFilters` = false で常に従来経路、true で常に GPU（非直列化・計測用）。
  */
-export function canUseGpuFilters(): boolean {
+export function canUseGpuFilters(effects: readonly { type: string; enabled: boolean }[]): boolean {
   const flag = (globalThis as { __mafterGpuFilters?: unknown }).__mafterGpuFilters;
   if (flag === false) return false;
   const s = ensureState();
-  return s !== null && (flag === true || !s.software);
+  // レンズは SVG filter だと最近傍で読まれて粗くなるので、CPU で GL を実行する環境でも GPU の式で描く。
+  return s !== null && (flag === true || !s.software || hasEnabledLens(effects));
 }
 
 /** WebGL2 backend が今このフレームで使えるか（context 準備 + 未使用）。 */

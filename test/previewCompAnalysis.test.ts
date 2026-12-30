@@ -99,7 +99,7 @@ describe("previewCompAnalysis", () => {
       effects: [{ id: "FX3", type: "opticsCompensation", enabled: true, props: { fieldOfView: 50 } }],
     };
     expect(compHasFullDisplacementEffect(makeComp([opticsObj]))).toBe(false);
-    expect(compNeedsAutoPreviewCache(makeComp([opticsObj]))).toBe(false);
+    expect(compNeedsAutoPreviewCache(makeComp([opticsObj]))).toBe(true);
     expect(compNeedsAutoPreviewCache(makeComp())).toBe(false);
   });
 

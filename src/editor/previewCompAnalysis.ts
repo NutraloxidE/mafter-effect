@@ -1,5 +1,6 @@
 import type { TimelineComposition } from "../core/schema";
 import { DISPLACEMENT_EFFECT_TYPES, FAST_DISPLACEMENT_EFFECT_TYPES, LIVE_DISPLACEMENT_EFFECT_TYPES } from "../runtime/effectSvg";
+import { hasEnabledLens } from "../runtime/effectRouting";
 import { effectsAreFastDisplacementOnly } from "../runtime/previewDisplacement";
 import { globalPluginRegistry } from "../runtime/pluginRegistry";
 
@@ -74,6 +75,7 @@ export function compNeedsAutoPreviewCache(comp: TimelineComposition): boolean {
   if (compHasProcessPixelsEffect(comp)) return true;
   // Fast* は live（per-frame raster ではない）ため full displacement のみ Auto Cache 対象（§27.12 改定3）。
   if (compHasFullDisplacementEffect(comp)) return true;
+  if (comp.objects.some((obj) => hasEnabledLens(obj.effects))) return true;
   return false;
 }
 

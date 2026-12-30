@@ -12,7 +12,6 @@ import {
   lightPixelSortFilter,
   linearWipeMask,
   lensPrimitives,
-  phaseToSeed,
   rippleDisplaceMap,
   scanlineTilePng,
   sizeToFrequency,
@@ -22,6 +21,8 @@ import {
 import {
   blockAverage,
   isPixelSortIdentity,
+  PIXEL_SORT_DIRECTIONS,
+  PIXEL_SORT_METRICS,
   processPixelSort,
 } from "./pixelSort";
 import { parsePixelSortParams } from "./pixelSortParams";
@@ -554,26 +555,25 @@ const DITHER_DISSOLVE_EFFECT_DEF: EffectDef = {
 
 const PIXEL_SORTER_EFFECT_DEF: EffectDef = {
   type: "pixelSorter",
-  label: "Pixel Sorter (WIP)",
+  label: "Pixel Sorter",
   category: "スタイライズ",
   previewBakeRequired: true,
   executionPath: "raster",
   params: [
-    { key: "sortingMode", label: "Sorting Mode", kind: "enum", default: "simple", animatable: false, options: ["simple", "highlights", "shadows", "random"] },
-    { key: "thresholdLow", label: "Threshold Low", kind: "scalar", default: 0.25, animatable: true, min: 0, max: 1, step: 0.01 },
-    { key: "thresholdHigh", label: "Threshold High", kind: "scalar", default: 0.75, animatable: true, min: 0, max: 1, step: 0.01 },
-    { key: "angle", label: "Angle", kind: "scalar", default: 0, animatable: true, step: 1 },
-    { key: "length", label: "Length", kind: "scalar", default: 256, animatable: true, min: 0, max: 4096, step: 1 },
-    { key: "offset", label: "Offset", kind: "scalar", default: 0, animatable: true, min: 0, max: 4096, step: 1 },
-    { key: "feather", label: "Feather", kind: "scalar", default: 0, animatable: true, min: 0, max: 200, step: 0.1 },
-    { key: "sortBlocks", label: "Sort Blocks", kind: "scalar", default: 1, animatable: true, min: 1, max: 64, step: 1 },
+    { key: "direction", label: "Direction", kind: "enum", default: "vertical", animatable: false, options: [...PIXEL_SORT_DIRECTIONS] },
+    { key: "sortKey", label: "Sort Key", kind: "enum", default: "luma", animatable: false, options: [...PIXEL_SORT_METRICS] },
+    { key: "maskMetric", label: "Mask Metric", kind: "enum", default: "luma", animatable: false, options: [...PIXEL_SORT_METRICS] },
+    { key: "thresholdLow", label: "Threshold Min", kind: "scalar", default: 0.3, animatable: true, min: 0, max: 1, step: 0.01 },
+    { key: "thresholdHigh", label: "Threshold Max", kind: "scalar", default: 0.85, animatable: true, min: 0, max: 1, step: 0.01 },
+    { key: "reverse", label: "Reverse", kind: "bool", default: false, animatable: false },
+    { key: "mix", label: "Mix", kind: "scalar", default: 1, animatable: true, min: 0, max: 1, step: 0.01 },
   ],
   apply(props) {
     if (isPixelSortIdentity(parsePixelSortParams(props))) return null;
     return { kind: "raster" };
   },
-  processPixels(input: RasterBuffer, props, ctx: EffectRenderCtx) {
-    return processPixelSort(input, parsePixelSortParams(props), phaseToSeed(ctx.frame));
+  processPixels(input: RasterBuffer, props) {
+    return processPixelSort(input, parsePixelSortParams(props));
   },
 };
 

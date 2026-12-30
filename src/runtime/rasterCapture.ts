@@ -38,7 +38,7 @@ export function flattenShadow(node: Node): Node {
  * flattenShadow の cloneNode は canvas bitmap を複製しないため、source 側から読む。
  */
 export async function inlineCanvasBitmaps(cloned: HTMLElement, source: HTMLElement): Promise<void> {
-  const sources = [...source.querySelectorAll("canvas")];
+  const sources = source instanceof HTMLCanvasElement ? [source] : [...source.querySelectorAll("canvas")];
   const clones = [...cloned.querySelectorAll("canvas")];
   const loads: Promise<void>[] = [];
   for (let i = 0; i < clones.length; i++) {
@@ -89,7 +89,7 @@ function videoInlineDimensions(video: HTMLVideoElement): { dw: number; dh: numbe
 }
 
 export function inlineVideoFrames(cloned: HTMLElement, source: HTMLElement): void {
-  const sources = [...source.querySelectorAll("video")];
+  const sources = source instanceof HTMLVideoElement ? [source] : [...source.querySelectorAll("video")];
   const clones = [...cloned.querySelectorAll("video")];
   for (let i = 0; i < clones.length; i++) {
     const node = clones[i];

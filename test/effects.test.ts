@@ -460,14 +460,8 @@ describe("builtinEffects apply (§27.3)", () => {
   it("pixelSorter returns null when identity threshold", () => {
     expect(
       PIXEL_SORTER_EFFECT_DEF.apply({
-        sortingMode: "simple",
         thresholdLow: 0.8,
         thresholdHigh: 0.2,
-        angle: 0,
-        length: 256,
-        offset: 0,
-        feather: 0,
-        sortBlocks: 1,
       }, ctx),
     ).toBeNull();
   });
@@ -475,14 +469,8 @@ describe("builtinEffects apply (§27.3)", () => {
   it("pixelSorter returns raster kind when active", () => {
     expect(
       PIXEL_SORTER_EFFECT_DEF.apply({
-        sortingMode: "simple",
         thresholdLow: 0,
         thresholdHigh: 1,
-        angle: 0,
-        length: 256,
-        offset: 0,
-        feather: 0,
-        sortBlocks: 1,
       }, ctx),
     ).toEqual({ kind: "raster" });
   });
@@ -502,14 +490,9 @@ describe("builtinEffects apply (§27.3)", () => {
     const out = PIXEL_SORTER_EFFECT_DEF.processPixels!(
       input,
       {
-        sortingMode: "simple",
+        direction: "horizontal",
         thresholdLow: 0,
         thresholdHigh: 1,
-        angle: 0,
-        length: 0,
-        offset: 0,
-        feather: 0,
-        sortBlocks: 1,
       },
       { ...ctx, frame: 5 },
     );
