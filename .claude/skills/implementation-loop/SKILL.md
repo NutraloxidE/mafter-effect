@@ -226,6 +226,8 @@ Claude Code hook（`rebuild-player-if-needed.mjs`）は Cursor では効かな�
 
 ## 完了チェックリスト（コピーして使う）
 
+- [ ] 作品用 AI 説明書ゲート: 新機能・エフェクト追加、作品制作に影響する変更は `doc/project-folder/claude.md` を同じ PR で更新し §13 の照合を完了。対象外は PR/完了報告に理由を明記（新機能・新エフェクトは免除なし）。
+
 ```
 Phase 0–1
 - [ ] progress.md / spec 該当節を読んだ
