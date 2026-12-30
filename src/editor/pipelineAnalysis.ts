@@ -1,7 +1,7 @@
 // §19.5 / §27.4.1 — comp の live/raster 経路を純関数で算出（DOM/乱数なし・INV-1/7 整合）。
 
 import type { Project, SceneObject, TimelineComposition } from "../core/schema";
-import { hasEnabledFullDisplacement, needsSvgDisplaceCapture } from "../runtime/effectRouting";
+import { hasEnabledFullDisplacement, hasEnabledLens, needsSvgDisplaceCapture } from "../runtime/effectRouting";
 import { isPackedAlphaVideoMeta, isSplitAlphaVideoMeta } from "../runtime/imageAssetCache";
 import { globalPluginRegistry } from "../runtime/pluginRegistry";
 import { resolveGeom3DCanvasHosts, toGeom3DLayerInfo } from "../runtime/geom3d/geom3dCanvasGroup";
@@ -185,9 +185,9 @@ function enabledEffects(obj: SceneObject) {
   return (obj.effects ?? []).filter((e) => e.enabled);
 }
 
-/** raster を強制する displacement = **full** のみ（Fast* は live・§27.12 改定3）。 */
+/** raster を強制する displacement = **full** とレンズ（Fast* は live・§27.12 改定3）。 */
 function hasDisplacement(effects: { type: string; enabled: boolean }[]): boolean {
-  return hasEnabledFullDisplacement(effects);
+  return hasEnabledFullDisplacement(effects) || hasEnabledLens(effects);
 }
 
 function hasRasterExecutionPath(effects: { type: string; enabled: boolean }[]): boolean {

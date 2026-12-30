@@ -242,7 +242,13 @@ export async function captureLayerWithPerspective(
   nw: number,
   nh: number,
 ): Promise<HTMLCanvasElement> {
-  const cloned = flattenShadow(layerDiv) as HTMLElement;
+  let cloned = flattenShadow(layerDiv) as HTMLElement;
+  if (layerDiv instanceof HTMLVideoElement || layerDiv instanceof HTMLCanvasElement) {
+    // 静止画に差し替えるには親が要る。
+    const holder = document.createElement("div");
+    holder.appendChild(cloned);
+    cloned = holder;
+  }
   cloned.setAttribute("xmlns", XHTML);
   await inlineExportMedia(cloned, layerDiv);
   // §5.4f: トラックマットは fillHost 内の destination-in/out（マット子を含む）。
@@ -295,7 +301,7 @@ async function compositeContainer(
  * そのコンテナを子座標系で先に確定 → クローン側でコンテナ中身を確定画像 <img> に差し替えてから
  * capture する（live DOM 非破壊・ステートレス）。無ければ従来の perspective capture。
  */
-async function captureLayerNode(
+export async function captureLayerNode(
   layerDiv: HTMLElement,
   perspective: string,
   perspectiveOrigin: string,
@@ -829,8 +835,8 @@ function opCanvas(o: Extract<GpuOp, { kind: "draw" }>): HTMLCanvasElement {
 function isGpuAdjustmentChain(chain: ExportChain): boolean {
   if (!chain.rasterChain.every((e) => isGpuEffectSupported(e.effect.type))) return false;
   if (!hasFilterEffects(chain)) return true;
-  return [...chain.preFilterEffects, ...chain.postFilterEffects].every((e) => GPU_FILTER_EFFECTS.has(e.type))
-    && canUseGpuFilters();
+  const effects = [...chain.preFilterEffects, ...chain.postFilterEffects];
+  return effects.every((e) => GPU_FILTER_EFFECTS.has(e.type)) && canUseGpuFilters(effects);
 }
 
 function hasFilterEffects(chain: ExportChain): boolean {
@@ -881,9 +887,11 @@ async function compositeGpuOps(
   }
   const hasAdjust = ops.some((o) => o.kind === "adjust");
   const allNormalDraw = !hasAdjust && ops.every((o) => o.kind === "draw" && o.blendMode === "normal");
+  let acquired = false;
   try {
     if (!canUseWebGl2Compositor()) throw new Error("WebGL2 compositor unavailable");
     const gl = new WebGl2Compositor(nw, nh, bg);
+    acquired = true;
     if (allNormalDraw) {
       for (const o of ops) {
         if (o.kind !== "draw" || (o.quad && gl.drawQuad(o.quad, false))) continue;
@@ -902,7 +910,8 @@ async function compositeGpuOps(
     }
     return gl.finish(!directSurface);
   } catch {
-    WebGl2Compositor.releaseLock();
+    // ほかのフレームが使っている最中なら、その lock は外さない。
+    if (acquired) WebGl2Compositor.releaseLock();
     const cpu = new Canvas2DCompositor(nw, nh, bg);
     for (const o of ops) {
       if (o.kind === "draw") {

@@ -43,12 +43,12 @@ describe("effectRouting", () => {
     ).toBe(true);
   });
 
-  it("needsSvgDisplaceCapture: 通常レイヤー + opticsCompensation → false（live）", () => {
-    expect(
-      needsSvgDisplaceCapture({
-        effects: [{ type: "opticsCompensation", enabled: true }],
-      }),
-    ).toBe(false);
+  it("needsSvgDisplaceCapture: opticsCompensation → true（トラックマットの塗りだけ live）", () => {
+    const effects = [{ type: "opticsCompensation", enabled: true }];
+    expect(needsSvgDisplaceCapture({ effects })).toBe(true);
+    expect(needsSvgDisplaceCapture({ effects, isAdjustment: true, adjustmentMode: "live" })).toBe(true);
+    expect(needsSvgDisplaceCapture({ effects, hasTrackMatte: true })).toBe(false);
+    expect(needsSvgDisplaceCapture({ effects: [{ type: "opticsCompensation", enabled: false }] })).toBe(false);
   });
 
   it("needsSvgDisplaceCapture: Live調整 + blur only → false", () => {

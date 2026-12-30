@@ -7,7 +7,6 @@ export interface RasterProcessRequest {
   id: number;
   input: RasterBuffer;
   params: PixelSortParams;
-  seed: number;
 }
 
 export interface RasterProcessResponse {
@@ -17,10 +16,10 @@ export interface RasterProcessResponse {
 }
 
 self.onmessage = (ev: MessageEvent<RasterProcessRequest>) => {
-  const { id, input, params, seed } = ev.data;
+  const { id, input, params } = ev.data;
   try {
     const data = new Uint8ClampedArray(input.data);
-    const output = processPixelSort({ data, width: input.width, height: input.height }, params, seed);
+    const output = processPixelSort({ data, width: input.width, height: input.height }, params);
     const res: RasterProcessResponse = { id, output };
     self.postMessage(res, [output.data.buffer]);
   } catch (e) {

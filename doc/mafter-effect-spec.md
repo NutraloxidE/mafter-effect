@@ -2581,8 +2581,10 @@ interface EffectDef {
   - **自動ズーム**: 歪めた画が素材の外を読まない最小の倍率で拡大する。黒い縁や透明な縁は出ない。倍率は CPU で 1 回だけ求める（MV は画素ごとに 24 回の二分探索をする。結果は同じ）。
 - **旧版との違い**: `reverse` の向きが旧版と逆で、自動ズームも旧版には無い。既存作品のこの effect は見た目が変わる。
 - **GPU 描画**（§27.14）は式をそのまま shader で計算する。
-- **DOM 描画**は `feImage` の PNG map → `feDisplacementMap`。8bit の map は大きな変位で段が見えるため、変位が大きいほど写像を最大 4 段に分けて順に掛ける（段の合成は元の写像と一致する）。
-- **`executionPath`: `"live"`** / **`previewBakeRequired`: `false`** / **`LIVE_DISPLACEMENT_EFFECT_TYPES`**（§27.12・raster capture 対象外）。filter region = layer bounds `(0,0,w,h)` クランプ（§27.12 改定3）。
+- **描画経路（改定 2026-12-30）**: プレビュー・書き出し・HTML player のどれでも、背面（調整レイヤー）または自分の中身を写し取り、MV と同じく**線形補間**で読む GPU pass で描く（§27.12）。SVG の `feDisplacementMap` は素材を最近傍で読むため、拡大される縁が階段状に粗くなる。編集画面の透明の市松模様も歪まない。CPU で GL を実行する環境でも、レンズがある chain は GPU pass を使う。
+- **SVG filter のまま描く場所**: ネスト comp の中を親 comp から live で見るとき、ネスト comp の中の通常レイヤー、トラックマットの塗り、WebGL2 が無い環境。`feImage` の PNG map → `feDisplacementMap`。8bit の map は大きな変位で段が見えるため、変位が大きいほど写像を最大 4 段に分けて順に掛ける（段の合成は元の写像と一致する）。
+- **`executionPath`: `"live"`** / **`previewBakeRequired`: `false`** / **`LIVE_DISPLACEMENT_EFFECT_TYPES`**（§27.12・ネスト内で live に描けることを示す）。Live 調整レイヤーにも追加できる。
+- **検査**: `verify-lens-parity.mjs`（MV の shader の式を書き写した正解と画素で比べる）。
 - **非目標**: AE ピクセル完全一致、Resize、Optimal Pixels、色収差。
 - `fieldOfView === 0` は `null`（恒等）。
 
@@ -2804,29 +2806,26 @@ HTML（live）再生でディストーション 3 種（`wave` / `ripple` / `tur
 - **エフェクト順**: チェーン**末尾推奨**（blur 等の後ろだとエッジがぼける）。
 - **既知制約**: ネスト内で full displacement と併用時は live effect skip（§23.3a）。
 
-#### `pixelSorter` — Pixel Sorter（AEPS2 Phase 1 コア）
+#### `pixelSorter` — Pixel Sorter（MV と同じ並べ替え）
 
 | param key | label | kind | default | range | animatable |
 |---|---|---|---|---|---|
-| `sortingMode` | Sorting Mode | enum | `"simple"` | `simple` / `highlights` / `shadows` / `random` | ❌ |
-| `thresholdLow` | Threshold Low | scalar | `0.25` | 0..1, step 0.01 | ✅ |
-| `thresholdHigh` | Threshold High | scalar | `0.75` | 0..1, step 0.01 | ✅ |
-| `angle` | Angle | scalar | `0` | 無制限（度）, step 1 | ✅ |
-| `length` | Length | scalar | `256` | min 0, max 4096, step 1 | ✅ |
-| `offset` | Offset | scalar | `0` | min 0, max 4096, step 1 | ✅ |
-| `feather` | Feather | scalar | `0` | min 0, max 200, step 0.1 | ✅ |
-| `sortBlocks` | Sort Blocks | scalar | `1` | min 1, max 64, step 1 | ✅ |
+| `direction` | Direction | enum | `"vertical"` | `vertical` / `horizontal` | ❌ |
+| `sortKey` | Sort Key | enum | `"luma"` | `luma` / `hue` / `saturation` / `red` / `green` / `blue` | ❌ |
+| `maskMetric` | Mask Metric | enum | `"luma"` | 同上 | ❌ |
+| `thresholdLow` | Threshold Min | scalar | `0.3` | 0..1, step 0.01 | ✅ |
+| `thresholdHigh` | Threshold Max | scalar | `0.85` | 0..1, step 0.01 | ✅ |
+| `reverse` | Reverse | bool | `false` | — | ❌ |
+| `mix` | Mix | scalar | `1` | 0..1, step 0.01 | ✅ |
 
-- `apply` → `{ kind: "raster" }`（恒等時は `null`）。`processPixels` で [`pixelSort.ts`](../src/runtime/pixelSort.ts) を呼ぶ。
-- **輝度**: `L = 0.2126R + 0.7152G + 0.0722B`（0..1）。
-- **しきい値マスク**: `thresholdLow ≤ L ≤ thresholdHigh` がソート対象。`feather` はマスク端を線形ソフト化（AEPS2 近似）。
-- **Sorting Mode**: `simple`=輝度昇順 / `highlights`=明部のみソート / `shadows`=暗部のみソート / `random`=seeded shuffle（`seededRandom(phaseToSeed(frame))`・INV-1）。
-- **Angle**: バッファを `-angle` 回転 → 水平スキャンラインでスパン検出・ソート → 逆回転（バイリニアサンプリング）。
-- **Length / Offset**: スパン内で `offset` ピクセルスキップ後、最大 `length` ピクセルに制限（`length === 0` = スパン全体）。
-- **Sort Blocks**: `sortBlocks > 1` でブロック代表色をソートしブロック全体に適用（AEPS2 Sorting Blocks 近似）。
-- **恒等**: `thresholdLow >= thresholdHigh` かつ `feather === 0`、または実質変化なし → `null`。
+- **改定（2026-12-30・ユーザー要望「ピクセルソートも MV と同じに」）**: 計算・設定・既定値を MV リポジトリの `resources/shared/pixel-sort.wgsl` / `pixel-sort.js` に合わせた。実装は [`pixelSort.ts`](../src/runtime/pixelSort.ts)（純関数・Worker で実行）。
+- **連なり**: 列（`vertical`）または行（`horizontal`）ごとに、`maskMetric` の値が `thresholdLow` 以上 `thresholdHigh` 以下の画素の連なりを作る。連なりは範囲外の画素でだけ切れ、長さの上限はない。
+- **並べ替え**: 連なりの中を `sortKey` の昇順（`reverse` で降順）に並べる。基準は 10bit（0..1023）に丸め、同じ値は元の順を保つ。
+- **`mix`**: 元の RGB と並べ替えた RGB の線形補間。alpha は元の位置に残す。
+- **値**: luma = `0.2126R + 0.7152G + 0.0722B`。hue と saturation は HSV。無彩色はどちらも 0。
+- **恒等**: `mix === 0`、または `thresholdLow > thresholdHigh` → `null`。
+- **既存データ**: `thresholdLow` / `thresholdHigh` は key を変えずに引き継ぐ。旧版だけの `sortingMode` / `angle` / `length` / `offset` / `feather` / `sortBlocks` は読まない。既存作品のこの effect は見た目が変わる。
 - **カテゴリ**: `"スタイライズ"`。
-- **非目標（Phase 1）**: Gradients 出力 / Random Length / Noise / Mirror / Constraint masks / Stretch / v3+ 機能。**AEPS2 100% 一致は非目標**。
 
 #### `mosaic` — Mosaic（正確なブロック平均）
 
@@ -3295,6 +3294,7 @@ interface PreviewCacheSettings {
 1. `previewBakeRequired === true`（`compRequiresPreviewBake` と同型）
 2. **full** displacement 系（`DISPLACEMENT_EFFECT_TYPES` − `FAST_DISPLACEMENT_EFFECT_TYPES`）。Fast* は live のため対象外（§27.12 改定3）
 3. `processPixels` を持つ effect（raster チェーン）
+4. `opticsCompensation`（§27.12 で写し取るため）
 
 **挙動**:
 
@@ -3311,14 +3311,14 @@ interface PreviewCacheSettings {
 
 > **改定理由（旧 改定2 = 全経路 raster を覆す）**: 旧版はかつての「未エフェクトの素矩形が右下に露出する」ドリフトを raster で隠していた。実機計測スパイク（`verify-fast-drift-spike.mjs`）で**真因は raster の有無ではなく filter region の pad 帯**と判明。`feImage` map は (0,0,w,h) 外で未定義 → pad 帯で channel≈0 → 定数 `−scale/2` 変位が内容を引きずる。raster は出力を W×H にクリップするので隠れていただけ。**region を (0,0,w,h) にクランプすると live CSS filter の centroid drift は raster と小数2桁まで一致**（3 effect × amount 0/50/100/155・turbulent 含む）。よって Fast* は raster コスト（per-frame capture + readback）無しで同等のドリフト無しを達成できる。フル版 displacement（`wave`/`ripple`/`turbulentDisplace`）は raster 維持。
 
-**経路判定 SSOT**: [src/runtime/effectRouting.ts](../src/runtime/effectRouting.ts) の `needsSvgDisplaceCapture()` / `hasEnabledFullDisplacement()`。capture 対象は **full displacement のみ**（`mosaicLite` / Fast* は除外）。DomRenderer・Pipeline 分析の双方がこれを参照する。
+**経路判定 SSOT**: [src/runtime/effectRouting.ts](../src/runtime/effectRouting.ts) の `needsSvgDisplaceCapture()` / `hasEnabledFullDisplacement()`。capture 対象は **full displacement と `opticsCompensation`**（`mosaicLite` / Fast* は除外。レンズはトラックマットの塗りだけ live）。DomRenderer・Pipeline 分析の双方がこれを参照する。
 
 | 条件 | 経路 |
 |---|---|
 | 通常レイヤー・**`mosaicLite` / Fast* のみ** | **live** `filter: url(#fx)`（region = (0,0,w,h)・raster 無し。browser export の `mosaicLite` のみ capture 前に焼く） |
-| 通常レイヤー・**full displacement 含む** | `runDirectSvgDisplacePipeline`（self-capture raster） |
+| 通常レイヤー・**full displacement / レンズを含む** | `runLayerRasterPipeline`（self-capture raster） |
 | Live 調整・**`mosaicLite` / Fast* のみ** | **live** `backdrop-filter: url(#fx)`（region = (0,0,w,h)・raster 無し） |
-| Live 調整・**full displacement 含む** | `runAdjustmentSvgDisplacePipeline`（comp 背面 capture raster） |
+| Live 調整・**full displacement / レンズを含む** | `runAdjustmentPipeline`（書き出しと同じ合成器で背面ごと 1 枚に描く） |
 | Raster 調整（`adjustmentMode="raster"`）| comp 背面 capture（§27.4・明示モード。Fast* も焼く） |
 | Raster 調整 + live effect tokens（blur/tint/wipe）| comp 背面 capture（§27.4） |
 | export `auto_raster_mp4`（Live 調整 + blur 等）| comp 背面 capture（§27.4） |
@@ -3330,13 +3330,17 @@ interface PreviewCacheSettings {
 - **`fastDisplaceDirect`**: **撤去**（live が無条件・opt-in 不要。`setPreviewRenderOptions` から削除）。
 - **Pipeline UI**: 通常レイヤー + `mosaicLite` / Fast* のみ → `live`。full displacement / `mosaic` → `raster`（reason: 自己 capture・ドリフト回避 / buffer 処理）。
 - **`compNeedsAutoPreviewCache`**: `mosaicLite` / fast-only comp は **Auto Cache 対象外**（live・per-frame raster ではない）。full displacement / `mosaic` comp は対象。
-- **再生 UX 補助**: `holdLastRaster` — raster 完了まで前フレームの canvas を保持（full displacement / raster 調整向け）。`draftPlayback` モード（RAF バイパス等）は §28.9 と独立。
+- **焼き込みの実行（改定 2026-12-30）**:
+  - 調整レイヤーは `compositeExportFrame` に「自分より下のレイヤー + 自分」を渡して描く。下の Live 調整・ネスト内の調整・描画モード・3D が、書き出しと同じ順で掛かる。下のレイヤーが変わっても反映するため、描画のたびに実行する。
+  - 1 レイヤーにつき同時に 1 本。実行中に来た依頼は最新の 1 件だけ残し、できた画は必ず出す。再生が焼き込みより速くても、古い依頼を捨て続けて画が止まることはない。それまでは前の画を出したままにする。
+  - 写し取るフレームでは、文字を輪郭（`precise`）で描く。写し取った画には document の `@font-face` が効かないため。ネスト comp は blob URL の画像ではなく中身を描く。
+  - 焼いた調整の下のレイヤーは、`visibility` ではなく root 配下だけに効く属性で隠す。複製には効かないので、写し取りのために画面の表示を切り替えずに済む。
 
 ### §27.14 軽量 GPU effect（2026-12-25）
 
 MV リポジトリの「1 枚の絵に、画面 1 回ずつの shader pass を順に掛ける」方式を builtin effect に広げる。実装は [`gpuFilters.ts`](../src/runtime/compositor/gpuFilters.ts)（op への変換と実行）と [`gpuFilterShaders.ts`](../src/runtime/compositor/gpuFilterShaders.ts)。
 
-- **使う場所**: export の調整レイヤー（§27.4.1）、通常レイヤー / Raster 調整の displacement の焼き込み（`applyFilterChainToBuffer`）。プレビューと bundle player の live effect は、従来どおり CSS/SVG filter。GL を CPU で実行する環境では GPU 版を使わない。
+- **使う場所**: export の調整レイヤー（§27.4.1）、通常レイヤー / Raster 調整の displacement の焼き込み（`applyFilterChainToBuffer`）。プレビューと bundle player の live effect は、従来どおり CSS/SVG filter（レンズは除く・§27.12）。GL を CPU で実行する環境では、レンズを含む chain だけ GPU 版を使う。
 - **対象**: `pixelSorter` 以外の builtin effect すべて。plugin effect は対象外で、従来経路で描く。
 - **近似してよいこと（ユーザー決定 2026-12-25「誤差は許容する」）**: 数式と乱数の列は CSS/SVG 版と同じものを使い、位置・大きさ・模様を合わせる。画素の一致は求めない。違いは次のとおり。
   - 変位系は 8bit map を介さず式を直接計算し、線形補間で読む（CSS/SVG 版は最近傍）。

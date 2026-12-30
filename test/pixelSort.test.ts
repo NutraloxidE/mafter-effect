@@ -1,77 +1,111 @@
 import { describe, expect, it } from "vitest";
 import {
+  PIXEL_SORT_METRICS,
   blockAverage,
   isPixelSortIdentity,
   luminance,
+  pixelSortMetric,
   processPixelSort,
   type PixelSortParams,
 } from "../src/runtime/pixelSort";
+import { parsePixelSortParams } from "../src/runtime/pixelSortParams";
+import { seededRandom } from "../src/runtime/exprHelpers";
 import type { RasterBuffer } from "../src/runtime/plugin";
 
-function makeUnsortedRow(w: number, h: number): RasterBuffer {
-  const data = new Uint8ClampedArray(w * h * 4);
-  const rowPattern = [255, 32, 200, 64, 128, 16];
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const v = rowPattern[x % rowPattern.length]!;
-      const i = (y * w + x) * 4;
-      data[i] = v;
-      data[i + 1] = v;
-      data[i + 2] = v;
-      data[i + 3] = 255;
-    }
-  }
-  return { data, width: w, height: h };
+const defaults = parsePixelSortParams({});
+
+/** 範囲に入る連なりが長短まざる画。 */
+function noise(width: number, height: number): RasterBuffer {
+  const rng = seededRandom(7);
+  const data = new Uint8ClampedArray(width * height * 4).map(() => Math.floor(rng() * 256));
+  return { data, width, height };
 }
 
-const defaultParams: PixelSortParams = {
-  sortingMode: "simple",
-  thresholdLow: 0,
-  thresholdHigh: 1,
-  angle: 0,
-  length: 0,
-  offset: 0,
-  feather: 0,
-  sortBlocks: 1,
-};
+/** 1 行の灰色。 */
+function row(values: number[]): RasterBuffer {
+  return { data: new Uint8ClampedArray(values.flatMap((v) => [v, v, v, 255])), width: values.length, height: 1 };
+}
+const reds = (buf: RasterBuffer): number[] => Array.from(buf.data).filter((_, i) => i % 4 === 0);
 
-describe("pixelSort (§27.3)", () => {
+/** MV リポジトリの tests/pixel-sort.mjs にある reference() と同じ手順（画素ごとに配列を作る素直な版）。 */
+function reference({ data, width, height }: RasterBuffer, p: PixelSortParams): number[] {
+  const output = Array.from(data);
+  const vertical = p.direction === "vertical";
+  const length = vertical ? height : width;
+  for (let line = 0; line < (vertical ? width : height); line++) {
+    const at = (i: number): number => 4 * (vertical ? i * width + line : line * width + i);
+    const metric = (o: number, m: PixelSortParams["sortKey"]): number => pixelSortMetric(data[o]!, data[o + 1]!, data[o + 2]!, m);
+    const eligible = (i: number): boolean => {
+      const value = Math.fround(metric(at(i), p.maskMetric));
+      return value >= Math.fround(p.thresholdLow) && value <= Math.fround(p.thresholdHigh);
+    };
+    for (let i = 0; i < length;) {
+      if (!eligible(i)) { i++; continue; }
+      const start = i;
+      while (i < length && eligible(i)) i++;
+      const run = Array.from({ length: i - start }, (_, k) => {
+        const key = Math.round(1023 * metric(at(start + k), p.sortKey));
+        return { o: at(start + k), key: p.reverse ? 1023 - key : key };
+      }).sort((a, b) => a.key - b.key);
+      run.forEach(({ o }, k) => {
+        for (let c = 0; c < 3; c++) {
+          output[at(start + k) + c] = Math.round(data[at(start + k) + c]! * (1 - p.mix) + data[o + c]! * p.mix);
+        }
+      });
+    }
+  }
+  return output;
+}
+
+describe("pixelSort (§27.3・MV と同じ並べ替え)", () => {
+  it("既定値は MV の PIXEL_SORT_DEFAULTS と同じ", () => {
+    expect(defaults).toEqual({
+      direction: "vertical", sortKey: "luma", maskMetric: "luma",
+      thresholdLow: 0.3, thresholdHigh: 0.85, reverse: false, mix: 1,
+    });
+  });
+
   it("luminance matches BT.709 weights", () => {
     expect(luminance(255, 255, 255)).toBeCloseTo(1, 5);
     expect(luminance(0, 0, 0)).toBeCloseTo(0, 5);
   });
 
-  it("isPixelSortIdentity detects empty threshold range", () => {
-    expect(isPixelSortIdentity({ ...defaultParams, thresholdLow: 0.5, thresholdHigh: 0.3 })).toBe(true);
+  it("MV の参照実装と全画素が一致する", () => {
+    const input = noise(41, 67);
+    for (const direction of ["vertical", "horizontal"] as const) {
+      for (const metric of PIXEL_SORT_METRICS) {
+        for (const extra of [{}, { reverse: true }, { mix: 0.4 }, { thresholdLow: 0, thresholdHigh: 1 }]) {
+          const p: PixelSortParams = { ...defaults, direction, sortKey: metric, maskMetric: "luma", ...extra };
+          expect(Array.from(processPixelSort(input, p).data)).toEqual(reference(input, p));
+          const q: PixelSortParams = { ...p, sortKey: "luma", maskMetric: metric };
+          expect(Array.from(processPixelSort(input, q).data)).toEqual(reference(input, q));
+        }
+      }
+    }
   });
 
-  it("simple mode changes an unsorted row pattern", () => {
-    const input = makeUnsortedRow(64, 8);
-    const output = processPixelSort(input, defaultParams, 42);
-    expect(Array.from(output.data)).not.toEqual(Array.from(input.data));
+  it("範囲外の画素は動かず、連なりをそこで切る", () => {
+    const p: PixelSortParams = { ...defaults, direction: "horizontal", thresholdLow: 0.2, thresholdHigh: 0.8 };
+    expect(reds(processPixelSort(row([200, 100, 0, 150, 60, 255, 90]), p))).toEqual([100, 200, 0, 60, 150, 255, 90]);
+    expect(reds(processPixelSort(row([100, 200, 0]), { ...p, reverse: true }))).toEqual([200, 100, 0]);
   });
 
-  it("is deterministic for same input and seed", () => {
-    const input = makeUnsortedRow(32, 32);
-    const params: PixelSortParams = { ...defaultParams, sortingMode: "random" };
-    const a = processPixelSort(input, params, 99);
-    const b = processPixelSort(input, params, 99);
-    expect(Array.from(a.data)).toEqual(Array.from(b.data));
+  it("alpha は元の位置に残る", () => {
+    const input = noise(16, 16);
+    const out = processPixelSort(input, { ...defaults, thresholdLow: 0, thresholdHigh: 1 });
+    const alphas = (b: RasterBuffer): number[] => Array.from(b.data).filter((_, i) => i % 4 === 3);
+    expect(alphas(out)).toEqual(alphas(input));
   });
 
-  it("angle=90 differs from angle=0 on unsorted pattern", () => {
-    const input = makeUnsortedRow(32, 16);
-    const h0 = processPixelSort(input, defaultParams, 1);
-    const h90 = processPixelSort(input, { ...defaultParams, angle: 90 }, 1);
-    expect(Array.from(h0.data)).not.toEqual(Array.from(h90.data));
+  it("恒等: mix 0 と、下限が上限を超えるとき", () => {
+    expect(isPixelSortIdentity({ ...defaults, mix: 0 })).toBe(true);
+    expect(isPixelSortIdentity({ ...defaults, thresholdLow: 0.5, thresholdHigh: 0.3 })).toBe(true);
+    expect(isPixelSortIdentity(defaults)).toBe(false);
   });
 
-  it("sortBlocks>1 produces uniform blocks within each block cell", () => {
-    const input = makeUnsortedRow(16, 16);
-    const output = processPixelSort(input, { ...defaultParams, sortBlocks: 4 }, 1);
-    const p00 = [output.data[0], output.data[1], output.data[2]];
-    const p03 = [output.data[12], output.data[13], output.data[14]];
-    expect(p03).toEqual(p00);
+  it("旧版の param だけを持つ既存データも読める", () => {
+    expect(parsePixelSortParams({ sortingMode: "random", thresholdLow: 0.1, thresholdHigh: 0.6, angle: 90, sortBlocks: 4 }))
+      .toEqual({ ...defaults, thresholdLow: 0.1, thresholdHigh: 0.6 });
   });
 
   it("blockAverage averages partial edge blocks", () => {

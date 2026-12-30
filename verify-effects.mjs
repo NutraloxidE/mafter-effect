@@ -94,7 +94,7 @@ const report = await page.evaluate(async () => {
   textLayer("ripple", v3(1010, 120), "RIPPLE", "ripple", { amplitude: 26, radius: 300, frequency: 7, centerX: 0.5, centerY: 0.4 }, "raster");
   solidLayer("linearWipe", v3(60, 620), { r: 1, g: 0.5, b: 0.2, a: 1 }, "linearWipe", { completion: 0.5, angle: 0, feather: 12 }, "svgFilter");
   solidLayer("angularWipe", v3(1010, 620), { r: 0.3, g: 1, b: 0.5, a: 1 }, "angularWipe", { completion: 0.3, startAngle: 0, centerX: 0.5, centerY: 0.5, feather: 4 }, "svgFilter");
-  solidLayer("pixelSorter", v3(960, 540), { r: 0.9, g: 0.4, b: 0.1, a: 1 }, "pixelSorter", { sortingMode: "simple", thresholdLow: 0.2, thresholdHigh: 0.85, angle: 45, length: 512, offset: 0, feather: 0, sortBlocks: 1 }, "raster");
+  solidLayer("pixelSorter", v3(960, 540), { r: 0.9, g: 0.4, b: 0.1, a: 1 }, "pixelSorter", { thresholdLow: 0.2, thresholdHigh: 0.85 }, "raster");
   solidLayer("pixelSortLite", v3(960, 200), { r: 0.95, g: 0.55, b: 0.15, a: 1 }, "pixelSortLite", { angle: 90, threshold: 0.5, streakLength: 128, stripWidth: 1, intensity: 1, phase: 0 }, "svgFilter");
   solidLayer("gradA", v3(400, 900), { r: 1, g: 0.25, b: 0.1, a: 1 }, null, null, "plain");
   solidLayer("gradB", v3(1520, 900), { r: 0.15, g: 0.35, b: 1, a: 1 }, null, null, "plain");

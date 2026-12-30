@@ -43,7 +43,7 @@ export function applyEffectsOnGpu(
   ctx: GpuFilterContext,
 ): RasterBuffer | null {
   const { width: w, height: h } = buffer;
-  if (w === 0 || h === 0 || !canUseGpuFilters()) return null;
+  if (w === 0 || h === 0 || !canUseGpuFilters(effects)) return null;
   const ops = gpuFilterOps(effects, ctx);
   if (!ops) return null;
   if (ops.length === 0) return buffer;
