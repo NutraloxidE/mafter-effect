@@ -27,7 +27,7 @@ import type { RasterCompositor } from "./RasterCompositor";
 import { GpuFilterRunner, gpuFilterOps } from "./gpuFilters";
 import type { ResolvedEffect } from "../resolved";
 import { TEXT_FRAGMENT_GLSL, TEXT_VERTEX_GLSL, gpuTextMode, recordGpuTextDraw, type GpuTextQuad } from "./gpuText";
-import { RetainedSourceCache, recordSourceUse } from "./retainedSourceCache";
+import { RetainedSourceCache, recordSourceUse, retainedTextureBudget } from "./retainedSourceCache";
 import { QUAD_FRAGMENT_GLSL, QUAD_VERTEX_GLSL, recordGpuQuadDraw, quadUniforms, type GpuQuad } from "./gpuQuad";
 
 import type { Mat4 } from "../mat4";
@@ -388,7 +388,7 @@ function ensureState(): GlState | null {
       maxViewportDims: gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array,
       broken: false,
     };
-    canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); s.broken = true; });
+    canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); s.broken = true; releaseOwnerResidents(s); s.retained.clear(); });
     state = s;
     return s;
   } catch {
@@ -509,6 +509,7 @@ function disposeState(): void {
   if (!state) return;
   try {
     const { gl } = state;
+    releaseOwnerResidents(state);
     state.retained.clear();
     state.filters?.dispose();
     if (state.textPass) {
@@ -581,8 +582,43 @@ interface ResidentLayer {
   bytes: number;
 }
 const residentLayers = new WeakMap<ResidentLayerLease, ResidentLayer>();
+const ownerResidents = new WeakMap<GlState, Set<ResidentLayerLease>>();
 const residentBytes = new WeakMap<GlState, number>();
 const RESIDENT_LAYER_LIMIT = 64 * 1024 * 1024;
+
+function releaseOwnerResidents(s: GlState): void {
+  for (const lease of ownerResidents.get(s) ?? []) lease.release();
+}
+
+function reserveResident(s: GlState, bytes: number): (() => void) | null {
+  if ((residentBytes.get(s) ?? 0) + bytes > RESIDENT_LAYER_LIMIT) return null;
+  const release = retainedTextureBudget.reserve(bytes);
+  if (!release) return null;
+  residentBytes.set(s, (residentBytes.get(s) ?? 0) + bytes);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    residentBytes.set(s, (residentBytes.get(s) ?? 0) - bytes);
+    release();
+  };
+}
+
+function adoptResident(s: GlState, texture: WebGLTexture, w: number, h: number, release: () => void): ResidentLayerLease {
+  let owned = ownerResidents.get(s);
+  if (!owned) ownerResidents.set(s, owned = new Set());
+  const lease: ResidentLayerLease = Object.freeze({
+    width: w, height: h,
+    release() {
+      if (!residentLayers.delete(lease)) return;
+      owned.delete(lease);
+      try { s.gl.deleteTexture(texture); } finally { release(); }
+    },
+  });
+  residentLayers.set(lease, {owner:s, texture, bytes:w*h*4});
+  owned.add(lease);
+  return lease;
+}
 
 /** One synchronous job, separate result storage (never the runner's scratch texture). */
 export function renderResidentLayer(
@@ -596,10 +632,12 @@ export function renderResidentLayer(
   const s = state;
   if (!s || s.broken || s.gl.isContextLost() || Math.max(w, h) > s.maxTextureSize) return null;
   const bytes = w * h * 4;
-  if ((residentBytes.get(s) ?? 0) + bytes > RESIDENT_LAYER_LIMIT) return null;
   const ops = gpuFilterOps(effects, { w, h, frame, layerOpacity });
   if (!ops?.length || ops.some(op => op.kind === "average" && op.block > 32)) return null;
   const exactOps = ops.map(op => op.kind === "average" ? { ...op, straightExact: true } : op);
+  const release = reserveResident(s,bytes);
+  if (!release) return null;
+  let adopted = false;
   const { gl } = s;
   let input: WebGLTexture | null = null;
   let result: WebGLTexture | null = null;
@@ -622,19 +660,10 @@ export function renderResidentLayer(
     s.filters.run(exactOps, { tex: input, w, h }, fbo);
     if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) return null;
 
-    const texture = result;
-    const lease: ResidentLayerLease = {
-      width: w, height: h,
-      release() {
-        if (!residentLayers.delete(lease)) return;
-        gl.deleteTexture(texture);
-        residentBytes.set(s, Math.max(0, (residentBytes.get(s) ?? 0) - bytes));
-      },
-    };
-    residentLayers.set(lease, { owner: s, texture, bytes });
-    residentBytes.set(s, (residentBytes.get(s) ?? 0) + bytes);
-    result = null; // ownership transferred to lease
-    return Object.freeze(lease);
+    const lease = adoptResident(s,result,w,h,release);
+    adopted = true;
+    result = null;
+    return lease;
   } catch {
     return null;
   } finally {
@@ -646,6 +675,7 @@ export function renderResidentLayer(
       gl.deleteTexture(result);
       s.filters?.releaseTargets();
     } finally {
+      if (!adopted) release();
       inUse = false;
     }
   }
@@ -671,7 +701,7 @@ export class WebGl2Compositor implements RasterCompositor {
   private blendUsed = false;
   private blendReadIdx = 0;
 
-  constructor(nw: number, nh: number, bg: string) {
+  constructor(nw: number, nh: number, bg: string, advanceRetainedFrame = true) {
     const s = ensureState();
     if (!s) throw new Error("WebGl2Compositor: no GL context");
     if (inUse) throw new Error("WebGl2Compositor: re-entrant use unsupported");
@@ -679,7 +709,7 @@ export class WebGl2Compositor implements RasterCompositor {
     this.s = s;
     this.nw = nw;
     this.nh = nh;
-    s.retained.beginFrame();
+    if (advanceRetainedFrame) s.retained.beginFrame();
     const { gl, canvas } = s;
     canvas.width = nw;
     canvas.height = nh;
@@ -1007,6 +1037,35 @@ export class WebGl2Compositor implements RasterCompositor {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     this.blendReadIdx = writeIdx;
+  }
+
+  /** C3: same-owner independent result, with stable replay snapshot. No await after finish. */
+  finishResident(): {lease: ResidentLayerLease; snapshot: HTMLCanvasElement} | null {
+    const {s,nw,nh} = this;
+    const {gl} = s;
+    const release = reserveResident(s,nw*nh*4);
+    if (!release) { this.finish(false); return null; }
+    let texture: WebGLTexture | null = null;
+    let adopted = false;
+    try {
+      const canvas = this.finish(false);
+      if (gl.isContextLost()) return null;
+      gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+      gl.activeTexture(gl.TEXTURE0);
+      texture = makeAccumTexture(gl,nw,nh);
+      gl.copyTexSubImage2D(gl.TEXTURE_2D,0,0,0,0,0,nw,nh);
+      if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) return null;
+      const snapshot = document.createElement("canvas");
+      snapshot.width=nw; snapshot.height=nh;
+      snapshot.getContext("2d")!.drawImage(canvas,0,0);
+      const lease = adoptResident(s,texture,nw,nh,release);
+      adopted = true;
+      texture = null;
+      return {lease,snapshot};
+    } finally {
+      gl.deleteTexture(texture);
+      if (!adopted) release();
+    }
   }
 
   finish(copyToCanvas2d = true): HTMLCanvasElement {

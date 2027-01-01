@@ -1693,10 +1693,12 @@ export class DomRenderer implements Renderer {
         directImageCapture: directImageCaptureWithElement(e),
         directTextCapture: directTextCapture(e),
         residentLayer: this.residentExportLayer(e),
+        nestedResidentCandidate: this.exportCompositeMode && e.childSig === "comp" && !e.threeD && !e.hasTrackMatte
+          && !e.isTrackMatteSource && !e.rasterCanvas && !e.contentHidden && !e.suppressedForAdjustment,
         z: Number(e.div.style.zIndex) || 0,
       }));
     layers.sort((a, b) => a.z - b.z);
-    return layers.map(({ div, blendMode, isAdjustment, exportChain, captureCacheKey, directVideoCapture, directSolidCapture, directImageCapture, directTextCapture, residentLayer }) => ({
+    return layers.map(({ div, blendMode, isAdjustment, exportChain, captureCacheKey, directVideoCapture, directSolidCapture, directImageCapture, directTextCapture, residentLayer, nestedResidentCandidate }) => ({
       div,
       blendMode,
       isAdjustment,
@@ -1707,6 +1709,7 @@ export class DomRenderer implements Renderer {
       directImageCapture,
       directTextCapture,
       residentLayer,
+      nestedResidentCandidate,
     }));
   }
 
@@ -2642,6 +2645,8 @@ export class DomRenderer implements Renderer {
           blendMode: obj.blendMode,
           isAdjustment: isAdj,
           exportChain,
+          nestedResidentCandidate: this.exportCompositeMode && obj.components.length === 1 && obj.components[0]?.type === "comp"
+            && !obj.threeD && !obj.trackMatte && !obj.isTrackMatteSource && !(obj.effects ?? []).some(e => e.enabled),
         };
       } else {
         // preview: 調整は backdrop-filter（region=comp 寸法）、通常は filter（region=実測 div）。

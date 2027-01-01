@@ -22,6 +22,7 @@
 
 import { captureElementToCanvas, flattenShadow, inlineExportMedia, svgToDataUrl } from "./rasterCapture";
 import { type FilterRegion } from "./effectRaster";
+import { retainedTextureBudget } from "./compositor/retainedSourceCache";
 import { Canvas2DCompositor } from "./compositor/Canvas2DCompositor";
 import { WebGl2Compositor, canUseGpuFilters, canUseGpuText, canUseWebGl2Compositor, type ResidentLayerLease } from "./compositor/WebGL2Compositor";
 import { isGpuCompositorEnabled } from "./compositor/gpuCompositorFlag";
@@ -108,6 +109,7 @@ export interface ExportLayer {
   /** browser mp4/webm専用: 1回だけ画像化してGPUで変形できる文字のsource。 */
   directTextCapture?: DirectTextCaptureSource | null;
   residentLayer?: ResidentExportLayer | null;
+  nestedResidentCandidate?: boolean;
 }
 
 /** §23.3d ネスト comp コンテナのメタ（renderNestedComp が export 時に付与）。 */
@@ -307,6 +309,86 @@ async function compositeContainer(
     compositor.drawLayer(sub, layer.blendMode);
   }
   return compositor.finish();
+}
+
+/** C3: only plain translated hosts whose single child requires recursive composition. */
+function nestedPlacement(layer: ExportLayer): {container: HTMLElement; meta: NestedCompositeMeta; x:number; y:number} | null {
+  const div = layer.div;
+  if (!layer.nestedResidentCandidate || layer.isAdjustment || layer.blendMode !== "normal"
+    || div.children.length !== 1 || div.style.filter || div.style.backdropFilter
+    || Number(div.style.opacity || "1") !== 1 || div.style.visibility === "hidden" || div.style.display === "none") return null;
+  const container = div.firstElementChild as ExportTaggedElement;
+  const meta = container.__nestedComposite;
+  // Legacy clone re-paints the container background underneath its baked image. Partial alpha is not equivalent.
+  if (!meta?.needsComposite || (meta.background !== "transparent" && !/^rgba\([^,]+,[^,]+,[^,]+,1\)$/.test(meta.background))
+    || !Number.isSafeInteger(meta.width) || !Number.isSafeInteger(meta.height)
+    || meta.width <= 0 || meta.height <= 0 || container.style.transform || container.style.filter
+    || container.style.visibility === "hidden" || container.style.display === "none"
+    || !["","0px"].includes(container.style.left) || !["","0px"].includes(container.style.top)) return null;
+  try {
+    const m = new DOMMatrixReadOnly(div.style.transform || undefined);
+    if (m.m11!==1 || m.m12!==0 || m.m13!==0 || m.m14!==0 || m.m21!==0 || m.m22!==1 || m.m23!==0 || m.m24!==0
+      || m.m31!==0 || m.m32!==0 || m.m33!==1 || m.m34!==0 || m.m43!==0 || m.m44!==1
+      || !Number.isSafeInteger(m.m41) || !Number.isSafeInteger(m.m42)) return null;
+    return {container,meta,x:m.m41,y:m.m42};
+  } catch { return null; }
+}
+
+function nestedResidentEnabled(): boolean {
+  const g = globalThis as {__mafterResidentNested?: unknown; __mafterResidentExport?: unknown};
+  return g.__mafterResidentNested === true && g.__mafterResidentExport === true && !isWebGpuCompositorEnabled();
+}
+
+async function prepareNestedResident(layer: ExportLayer, nw:number, nh:number): Promise<ResidentExportLayer | null> {
+  const placement = nestedPlacement(layer);
+  if (!placement || !canUseWebGl2Compositor()) return null;
+  const {container,meta,x,y} = placement;
+  if (meta.width*meta.height*4 > retainedTextureBudget.limit-retainedTextureBudget.bytes) return null;
+  const layers = readContainerLayers(container);
+  // No partial conversion for an unsupported adjustment in this child.
+  if (layers.some(l => l.isAdjustment && (!l.exportChain || !isGpuAdjustmentChain(l.exportChain)
+    || hasFilterEffects(l.exportChain) || l.exportChain.rasterChain.some(e => e.effect.type !== "mosaic"
+      || Math.round(Number(e.effect.props["blockSize"] ?? 16)) > 32)))) return null;
+  const ops: GpuOp[] = [];
+  const leases: ResidentLayerLease[] = [];
+  let acquired = false;
+  try {
+    // Capture in child coordinates before acquiring the compositor; recurse bottom-up.
+    for (const l of layers) {
+      if (l.isAdjustment) {
+        ops.push({kind:"adjust",chain:l.exportChain!});
+        continue;
+      }
+      const resident = await prepareNestedResident(l,meta.width,meta.height);
+      if (resident) {
+        leases.push(resident.lease);
+        ops.push({kind:"draw",resident,blendMode:"normal",replay:()=>replayResidentLayer(resident,meta.width,meta.height)});
+      } else {
+        ops.push({kind:"draw",canvas:await captureLayerNode(l.div,meta.perspective,meta.perspectiveOrigin,meta.width,meta.height),blendMode:l.blendMode});
+      }
+    }
+    if (!canUseWebGl2Compositor()) return null;
+    const gl = new WebGl2Compositor(meta.width,meta.height,meta.background,false);
+    acquired = true;
+    const mixed = ops.some(o => o.kind === "adjust" || o.blendMode !== "normal");
+    for (const o of ops) {
+      if (o.kind === "adjust") await gl.applyAdjustment(o.chain,meta.width,meta.height);
+      else if (o.resident && drawResidentExport(gl,o.resident,mixed)) continue;
+      else if (mixed) gl.drawLayerBlend(opCanvas(o),o.blendMode);
+      else gl.drawLayer(opCanvas(o),"normal");
+    }
+    const result = gl.finishResident();
+    acquired = false;
+    if (!result) return null;
+    const stats = (globalThis as {__mafterResidentNestedStats?: {prepared:number}}).__mafterResidentNestedStats;
+    if (stats) stats.prepared++;
+    return {...result, x,y,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,x,y,0,1],opacity:1,compWidth:nw,compHeight:nh};
+  } catch {
+    if (acquired) WebGl2Compositor.releaseLock();
+    return null;
+  } finally {
+    for (const lease of leases) lease.release();
+  }
 }
 
 /**
@@ -690,6 +772,8 @@ export async function compositeExportFrame(
   const useWebGpu = gpuWanted && !needsGpuFilters && isWebGpuCompositorEnabled() && await ensureWebGpuCompositor();
   const gpuEligible = gpuWanted && (useWebGpu || canUseWebGl2Compositor());
 
+  const nestedCandidates = gpuEligible && !useWebGpu && w === nw && h === nh && nestedResidentEnabled()
+    ? layers.map(l => nestedPlacement(l) !== null) : null;
   const nativeEnabled = wantsNativeCapture(options);
   const captureLayer = (layer: ExportLayer) => captureLayerNodeWithCache(
     layer,
@@ -717,7 +801,7 @@ export async function compositeExportFrame(
   // 揃うため、paint 待ちがレイヤ数に比例しない。合成順は下の z 昇順ループで従来どおり。
   // 直接入力時は GPU 分岐側が element source と canvas capture を同じ task でまとめて開始する。
   const preCaptured = nativeEnabled && !directElementInput
-    ? layers.map((layer, index) => (layer.isAdjustment || residentOps?.[index] || quadOps?.[index] || texts[index] ? null : captureLayer(layer)))
+    ? layers.map((layer, index) => (layer.isAdjustment || nestedCandidates?.[index] || residentOps?.[index] || quadOps?.[index] || texts[index] ? null : captureLayer(layer)))
     : null;
   // 失敗した capture の unhandled rejection を防ぐ（エラーは下の await で従来どおり伝播）。
   preCaptured?.forEach((p) => p?.catch(() => undefined));
@@ -738,13 +822,20 @@ export async function compositeExportFrame(
       : null;
     // 直接入力しない層の canvas capture も同じ task で開始する（1 rendering update に揃える）。
     const canvasCaptures = layers.map((layer, index) => (
-      layer.isAdjustment || residentOps?.[index] || quadOps?.[index] || texts[index] || elementSources?.[index] ? null : layerCanvas(layer, index)));
+      layer.isAdjustment || nestedCandidates?.[index] || residentOps?.[index] || quadOps?.[index] || texts[index] || elementSources?.[index] ? null : layerCanvas(layer, index)));
     canvasCaptures.forEach((p) => p?.catch(() => undefined));
     const ops: GpuOp[] = [];
+    const nestedLeases: ResidentLayerLease[] = [];
     try {
       for (const [index, layer] of layers.entries()) {
         if (layer.isAdjustment) {
           if (layer.exportChain) ops.push({ kind: "adjust", chain: layer.exportChain });
+          continue;
+        }
+        const nested = nestedCandidates?.[index] ? await prepareNestedResident(layer,nw,nh) : null;
+        if (nested) {
+          nestedLeases.push(nested.lease);
+          ops.push({kind:"draw",resident:nested,blendMode:"normal",replay:()=>replayResidentLayer(nested,nw,nh)});
           continue;
         }
         const resident = residentOps?.[index];
@@ -777,7 +868,7 @@ export async function compositeExportFrame(
           ops.push({ kind: "draw", canvas: await captureLayer(layer), blendMode: layer.blendMode });
           continue;
         }
-        ops.push({ kind: "draw", canvas: await canvasCaptures[index]!, blendMode: layer.blendMode });
+        ops.push({ kind: "draw", canvas: await (canvasCaptures[index] ?? layerCanvas(layer,index)), blendMode: layer.blendMode });
       }
       master = await compositeGpuOps(
         ops,
@@ -789,6 +880,7 @@ export async function compositeExportFrame(
       );
     } finally {
       // 直接入力 source の所有権はここ（成功・fallback・例外のいずれでも DOM から外す）。
+      for (const lease of nestedLeases) lease.release();
       for (const o of ops) if (o.kind === "draw") o.element?.release();
       for (const p of elementSources ?? []) void p?.then((r) => { if (r.ok) r.source.release(); });
     }

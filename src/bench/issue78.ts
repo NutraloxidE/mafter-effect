@@ -1,3 +1,4 @@
+import { retainedTextureBudget } from "../runtime/compositor/retainedSourceCache";
 import { WebGl2Compositor } from "../runtime/compositor/WebGL2Compositor";
 import { runRasterGenerationProbe } from "./rasterGenerationProbe";
 import { runResidentLayerProbe, runResidentStageProbe } from "./residentLayerProbe";
@@ -33,6 +34,9 @@ const g = globalThis as typeof globalThis & {
   __mafterResidentLayer?: boolean;
   __mafterResidentLayerStats?: {adopted:number;fallback:number};
   __mafterResidentExport?: boolean;
+  __mafterResidentNested?: boolean;
+  __mafterResidentNestedStats?: {prepared:number};
+  __mafterRetainedSources?: boolean;
   __mafterResidentExportStats?: {draws:number;replays:number};
 };
 const button = document.querySelector<HTMLButtonElement>("#run")!;
@@ -277,6 +281,74 @@ async function runResidentExportProbe() {
   } finally {g.__mafterResidentLayer=old.layer;g.__mafterGpuFilters=old.filters;g.__mafterResidentExport=old.direct;g.__mafterResidentExportStats=old.stats;}
 }
 
+async function runNestedResidentProbe() {
+  const old={nested:g.__mafterResidentNested, direct:g.__mafterResidentExport, retained:g.__mafterRetainedSources, stats:g.__mafterResidentExportStats, nestedStats:g.__mafterResidentNestedStats};
+  setup("webgl2",false);
+  g.__mafterResidentExport=true;
+  g.__mafterRetainedSources=false;
+  const cases=[];
+  try {
+    for (const name of ["one","depth2","siblings","different-size","transparent","opacity-fallback","background-fallback","unsupported-fallback","budget-fallback"] as const) {
+      const {project,comp}=makeFixture("smoke","blend");
+      const child=makeFixture("smoke","mosaic").comp;
+      // A partial-alpha child with asymmetric geometry, adjustment and mixed layers.
+      child.background=name==="transparent"?undefined:{r:.12,g:.2,b:.3,a:name==="background-fallback"?.5:1};
+      if(name==="different-size") {child.width=384;child.height=216;}
+      if(name==="unsupported-fallback") child.objects[4]!.effects=[{id:newObjectId(),type:"pixelSorter",enabled:true,props:{}}];
+      project.compositions.push(child);
+      const host=(id:string,x:number,y:number): SceneObject => ({
+        id:newObjectId(),name:"Nested",parent:null,zOrder:5,enabled:true,inPoint:0,outPoint:29,
+        transform:{...defaultTransform(),position:staticProp(vec3(x,y,0))},
+        opacity:staticProp(1),blendMode:"normal",components:[{type:"comp",props:{compId:id,trimStart:0}}],
+      });
+      let childId=child.id;
+      if (name==="depth2") {
+        const middle=makeFixture("smoke","blend").comp;
+        middle.objects=[host(child.id,32,16)]; middle.background=undefined;
+        project.compositions.push(middle); childId=middle.id;
+      }
+      const first=host(childId,-24,12);
+      if(name==="opacity-fallback") first.opacity=staticProp(.5);
+      comp.objects.push(first);
+      if(name==="siblings") {const second=host(child.id,90,66);second.zOrder=6;comp.objects.push(second);}
+      const ctx=await createCompFrameCaptureContext(project,comp.id,new MemoryFs(),{textQuality:"precise"});
+      try {
+        ctx.renderer.renderFrame(resolve(comp,0,{expressions:ctx.evaluator}),0);
+        await ctx.renderer.flushRasterEffects();
+        if (!ctx.renderer.hasNestedComposite()) throw new Error(name+": missing recursive metadata");
+        const bg="rgba(31,26,41,1)";
+        g.__mafterResidentNested=false;
+        const refMonitor=instrumentCanvas();
+        let ref:HTMLCanvasElement;
+        try {ref=await compositeExportFrame(ctx.renderer,ctx.nw,ctx.nh,ctx.nw,ctx.nh,bg);}
+        finally {refMonitor.restore();}
+        const expected=read(ref);
+        const before=retainedTextureBudget.bytes;
+        const hold=name==="budget-fallback" ? retainedTextureBudget.reserve(retainedTextureBudget.limit-before) : null;
+        if(name==="budget-fallback" && !hold) throw new Error("budget pressure setup failed");
+        g.__mafterResidentNested=true;
+        g.__mafterResidentExportStats={draws:0,replays:0};g.__mafterResidentNestedStats={prepared:0};
+        const monitor=instrumentCanvas();
+        let actual:HTMLCanvasElement;
+        try {actual=await compositeExportFrame(ctx.renderer,ctx.nw,ctx.nh,ctx.nw,ctx.nh,bg);}
+        finally {monitor.restore();hold?.();}
+        const parity=diff(expected,read(actual),ctx.nw)!;
+        const prepared=g.__mafterResidentNestedStats.prepared;
+        const draws=g.__mafterResidentExportStats.draws;
+        const wanted=name==="depth2" || name==="siblings" ? 2 : name.endsWith("fallback") ? 0 : 1;
+        if (prepared!==wanted || draws!==wanted || retainedTextureBudget.bytes!==before) throw new Error(name+": adoption/lifetime "+JSON.stringify({prepared,draws,wanted,before,after:retainedTextureBudget.bytes}));
+        if (!parity.pass) throw new Error(name+": parity "+JSON.stringify(parity));
+        if (wanted && (monitor.stats.readCalls!==0 || monitor.stats.writeCalls!==0 || monitor.stats.encodeCalls!==0
+          || refMonitor.stats.encodeCalls===0)) throw new Error(name+": intermediate Canvas2D/encode regression");
+        cases.push({name,status:"PASS",prepared,draws,parity,canvasApi:monitor.stats,referenceCanvasApi:refMonitor.stats,budgetBefore:before,budgetAfter:retainedTextureBudget.bytes});
+      } finally {ctx.dispose();}
+    }
+    return {status:"PASS",cases};
+  } finally {
+    g.__mafterResidentNested=old.nested;g.__mafterResidentExport=old.direct;g.__mafterRetainedSources=old.retained;g.__mafterResidentExportStats=old.stats;g.__mafterResidentNestedStats=old.nestedStats;
+  }
+}
+
 let json = "";
 async function run() {
   button.disabled=true; select.disabled=true; download.disabled=true;
@@ -293,6 +365,9 @@ async function run() {
     userAgent:navigator.userAgent,adapter:null,selection,rows:[],
   };
   try {
+    if(query.get("c3") === "1") {
+      const result=await runNestedResidentProbe();report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — nested resident";return;
+    }
     if(query.get("c2") === "1") {
       const result=await runResidentExportProbe();
       report.rows.push(result);

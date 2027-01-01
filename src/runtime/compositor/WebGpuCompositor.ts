@@ -479,6 +479,8 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
   };
   void device.lost.then((info) => {
     s.broken = true;
+    s.retained.clear();
+    s.images.clear();
     s.lastError = `device-lost:${info.reason}`;
     recordWebGpuFailure("device-lost");
   });

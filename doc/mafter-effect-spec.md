@@ -3412,6 +3412,13 @@ readback=1 の場合だけ native-upload/direct の出力選択を readback に�
 - descriptor は不変 2D matrix / opacity / snapshot を持ち、失効時は同じ変換と globalAlpha で replay。非有限・縮退・3D・他 backend は従来経路。
 - 各 geometry の C1 参照との maxAbs≤3 / meanAbs≤0.5 parity gate を維持し、未検証または不一致の geometry は直接合成から除外する。初期対象は軸平行の等倍・拡大（反転可）・小数 XY・opacity。回転/shear/縮小は従来経路。既定 OFF。
 
+### §27.14.8 #78 C3 — nested result lease / aggregate retained budget
+
+- `__mafterResidentExport=true` + `__mafterResidentNested=true` の full-res WebGL2 export のみ、再帰合成必須の単一 precomp コンポーネントを同 owner texture へ確定し親へ直接渡す。初期対象は normal・整数 XY・opacity1・2D・matte/host effect なし、子背景は透明または不透明のみ（半透明は旧 clone 背景の二重描画と異なるため従来経路）。子 adjustment は CSS/SVG filter なし、mosaic block≤32 のみ。未対応は従来 capture。子→親の順で capture/合成を行い GL lock 中の再帰 capture を禁止。
+- 子 result は独立した premultiplied RGBA8 texture と immutable canvas snapshot。子/孫 lease は frame-local、成功・失敗の finally で release。失効時は snapshot replay、別 API への texture 移送禁止。既定 OFF。子内の素材 capture と snapshot は残る。
+- retained image/canvas/text および resident result を WebGL2/WebGPU 共通の 256 MiB 予算で管理（resident owner 上限64 MiBも維持）。確保前 reserve、失敗/release/lossで返却。保持済みの texture を実行中に追い出さず、予算超過は従来経路。見積もりは永続 texture の論理バイトのみ、scratch/driver overhead/CPU canvas は範囲外。
+- C3 bench は depth 1/2、siblings、unsupported fallback、budget/loss と frame-local cleanup、C1/C2 の既存 gate を確認する。
+
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 
 §27.4 の 2 モードを実装するための変更点（spec 確定済み・Cursor 主導）。**先に spec（本節）、次に実装**の順を守る。

@@ -112,6 +112,25 @@ try {
   }
   assert.deepEqual(errors,[]);
   console.log("C2:",JSON.stringify(c2.rows[0]));
+  await page.goto(`http://127.0.0.1:${server.address().port}/gpu-bench.html?autorun=1&c3=1`);
+  await page.waitForFunction(() => /計測終了|中断/.test(document.querySelector("#status")?.textContent ?? ""), {}, {timeout:180000});
+  const c3Status=await page.locator("#status").textContent();
+  assert.ok(c3Status.includes("計測終了"),c3Status);
+  const c3Event=page.waitForEvent("download");
+  await page.locator("#download").click();
+  const c3=JSON.parse(await readFile(await (await c3Event).path(),"utf8"));
+  assert.equal(c3.rows[0].status,"PASS");
+  assert.equal(c3.rows[0].cases.length,9);
+  for (const test of c3.rows[0].cases) {
+    assert.equal(test.budgetBefore,test.budgetAfter);
+    if (test.prepared>0) {
+      assert.equal(test.canvasApi.readCalls,0); assert.equal(test.canvasApi.writeCalls,0);
+      assert.equal(test.canvasApi.encodeCalls,0);
+      assert.ok(test.referenceCanvasApi.encodeCalls>0);
+    }
+  }
+  assert.deepEqual(errors,[]);
+  console.log("C3:",JSON.stringify(c3.rows[0]));
   console.log("PASS — page execution, CPU references, JSON download; GPU parity is diagnostic");
 } finally {
   await browser?.close();
