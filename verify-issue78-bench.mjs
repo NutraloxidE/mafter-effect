@@ -105,7 +105,7 @@ try {
   await page.locator("#download").click();
   const c2=JSON.parse(await readFile(await (await c2Event).path(),"utf8"));
   assert.equal(c2.rows[0].status,"PASS");
-  assert.equal(c2.rows[0].cases.length,6);
+  assert.equal(c2.rows[0].cases.length,11);
   for (const test of c2.rows[0].cases.filter(c=>c.stats.draws===1)) {
     assert.equal(test.canvasApi.readCalls,0); assert.equal(test.canvasApi.writeCalls,0);
     assert.ok(test.canvasApi.encodeCalls<test.referenceCanvasApi.encodeCalls);

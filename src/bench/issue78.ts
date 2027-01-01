@@ -215,19 +215,24 @@ async function runResidentExportProbe() {
   g.__mafterResidentLayer=true; g.__mafterGpuFilters=true;
   const cases=[];
   try {
-    for(const name of ["mixed","clipped","normal","fractional","opacity","released"] as const) {
+    for(const name of ["mixed","clipped","normal","fractional","opacity","rotation","scale","mirrored","shrink","released","released-scale"] as const) {
       g.__mafterResidentExport=true;
       const {project,comp}=makeFixture("smoke","layer-raster");
       if(name==="clipped") comp.objects[3]!.transform.position=staticProp(vec3(-40,55,0));
       if(name==="fractional") comp.objects[3]!.transform.position=staticProp(vec3(192.5,54,0));
-      if(name==="opacity") comp.objects[3]!.opacity=staticProp(.5);
+      if(name==="rotation") comp.objects[3]!.transform.rotation=staticProp(vec3(0,0,20));
+      if(name==="scale" || name==="released-scale") comp.objects[3]!.transform.scale=staticProp(vec3(1.5,1.25,1));
+      if(name==="shrink") comp.objects[3]!.transform.scale=staticProp(vec3(.5,.5,1));
+      if(name==="mirrored") comp.objects[3]!.transform.scale=staticProp(vec3(-1,1,1));
+      if(name==="released-scale") comp.objects[3]!.transform.position=staticProp(vec3(192.5,54.5,0));
+      if(name==="opacity" || name.startsWith("released")) comp.objects[3]!.opacity=staticProp(.5);
       if(name==="normal") for(const obj of comp.objects) obj.blendMode="normal";
       const ctx=await createCompFrameCaptureContext(project,comp.id,new MemoryFs(),{textQuality:"precise"});
       try {
         ctx.renderer.renderFrame(resolve(comp,0,{expressions:ctx.evaluator}),0);
         await ctx.renderer.flushRasterEffects();
         const layer=ctx.renderer.getExportLayers().find(l=>l.residentLayer)?.residentLayer;
-        const unsupported=name==="fractional" || name==="opacity";
+        const unsupported=name==="rotation" || name==="shrink";
         if(unsupported===Boolean(layer)) throw new Error(name+": unexpected eligibility");
         g.__mafterWebGpuCompositor=true;
         try {if(ctx.renderer.getExportLayers().some(l=>l.residentLayer)) throw new Error(name+": GL descriptor leaked to WebGPU");}
@@ -240,7 +245,7 @@ async function runResidentExportProbe() {
         finally {referenceMonitor.restore();}
         const reference=read(referenceCanvas);
         g.__mafterResidentExport=true;
-        if(name==="released") layer!.lease.release();
+        if(name.startsWith("released")) layer!.lease.release();
         const monitor=instrumentCanvas();
         g.__mafterResidentExportStats={draws:0,replays:0};
         let result:HTMLCanvasElement;
@@ -248,7 +253,7 @@ async function runResidentExportProbe() {
         finally {monitor.restore();}
         const parity=diff(reference,read(result),ctx.nw)!;
         const stats={...g.__mafterResidentExportStats};
-        if(unsupported ? stats.draws!==0 || stats.replays!==0 : name==="released" ? stats.draws!==0 || stats.replays!==1 : stats.draws!==1 || stats.replays!==0)
+        if(unsupported ? stats.draws!==0 || stats.replays!==0 : name.startsWith("released") ? stats.draws!==0 || stats.replays!==1 : stats.draws!==1 || stats.replays!==0)
           throw new Error(name+": direct adoption mismatch "+JSON.stringify(stats));
         if(!parity.pass) throw new Error(name+": parity "+JSON.stringify(parity));
         if(layer) {

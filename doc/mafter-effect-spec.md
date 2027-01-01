@@ -3406,6 +3406,12 @@ readback=1 の場合だけ native-upload/direct の出力選択を readback に�
 - WebGL2 同 owner の texture を viewport で layer-local 位置から直接 bind/draw、clip は framebuffer viewport、次の draw 前に viewport 復元。無効/released/異 owner/busy/loss では stable snapshot を同一整数 XY に Canvas2D drawImage で replay。元ソース capture と stable snapshot は残る。完全GPU常駐と主張しない。回転/scale/subpixel/host opacity/resize/nested は後続。
 - Bench は同一 scene/frame の C1 stable snapshot 参照と C2 output を比較し、GPU direct draw 採用数、fallback 数、Canvas2D full pixel API/encode を独立記録。新世代による lease release、失効時 replay、混在 blend と clip を検証。既定 OFF、既存 render backend / schema 変更なし。
 
+### §27.14.7 #78 C2b — resident affine / opacity
+
+- 同 owner premultiplied texture を既存 WebGL2 quad shader に渡す。render target は下原点なので texel fetch の Y のみ反転。opacity を RGBA 全体に掛ける。整数 XY opacity1 は C2a のまま。
+- descriptor は不変 2D matrix / opacity / snapshot を持ち、失効時は同じ変換と globalAlpha で replay。非有限・縮退・3D・他 backend は従来経路。
+- 各 geometry の C1 参照との maxAbs≤3 / meanAbs≤0.5 parity gate を維持し、未検証または不一致の geometry は直接合成から除外する。初期対象は軸平行の等倍・拡大（反転可）・小数 XY・opacity。回転/shear/縮小は従来経路。既定 OFF。
+
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 
 §27.4 の 2 モードを実装するための変更点（spec 確定済み・Cursor 主導）。**先に spec（本節）、次に実装**の順を守る。

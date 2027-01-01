@@ -32,7 +32,7 @@ export interface GpuQuad {
    *   [2] 外接矩形の右下 px / 出力の幅, 高さ
    *   [3] 素材の切り抜き x, y, 幅, 高さ（texel）
    *   [4] 掛ける色（premultiplied・不透明度込み）
-   *   [5] x = 縁を滑らかにするなら 1
+   *   [5] x = 縁を滑らかにするなら 1、y = WebGL resident 下原点 texture なら 1
    */
   uniforms: Float32Array<ArrayBuffer>;
 }
@@ -190,6 +190,11 @@ float coverage(vec2 uv) {
   return near.x * near.y * far.x * far.y;
 }
 
+vec4 residentTexel(ivec2 p, ivec2 hi) {
+  if (q[5].y > 0.5) p.y = hi.y - p.y;
+  return texelFetch(uTex, p, 0);
+}
+
 void main() {
   vec2 px = vec2(gl_FragCoord.x, q[2].w - gl_FragCoord.y);
   vec2 uv = vec2(dot(q[0].xy, px), dot(q[0].zw, px)) + q[1].xy;
@@ -200,8 +205,8 @@ void main() {
   ivec2 i0 = clamp(ivec2(floor(t)), ivec2(0), hi);
   ivec2 i1 = min(i0 + 1, hi);
   vec2 f = clamp(t - vec2(i0), 0.0, 1.0);
-  vec4 top = mix(texelFetch(uTex, i0, 0), texelFetch(uTex, ivec2(i1.x, i0.y), 0), f.x);
-  vec4 bottom = mix(texelFetch(uTex, ivec2(i0.x, i1.y), 0), texelFetch(uTex, i1, 0), f.x);
+  vec4 top = mix(residentTexel(i0, hi), residentTexel(ivec2(i1.x, i0.y), hi), f.x);
+  vec4 bottom = mix(residentTexel(ivec2(i0.x, i1.y), hi), residentTexel(i1, hi), f.x);
   fragColor = mix(top, bottom, f.y) * q[4] * cov;
 }`;
 

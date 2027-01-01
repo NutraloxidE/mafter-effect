@@ -1717,15 +1717,20 @@ export class DomRenderer implements Renderer {
     if (!enabled || !this.exportCompositeMode || !comp || !entry.residentLease || !entry.rasterCanvas
       || entry.rasterCompletedKey !== entry.rasterRunKey || !entry.contentHidden
       || entry.div.parentElement !== this.root || entry.threeD || entry.hasTrackMatte || entry.isTrackMatteSource
-      || entry.isAdjustment || entry.blendMode !== "normal" || entry.div.style.opacity !== "1"
+      || entry.isAdjustment || entry.blendMode !== "normal"
       || entry.div.style.filter || entry.div.style.backdropFilter || entry.suppressedForAdjustment) return null;
     try {
       const m = new DOMMatrixReadOnly(entry.div.style.transform);
-      if (m.m11 !== 1 || m.m12 !== 0 || m.m13 !== 0 || m.m14 !== 0
-        || m.m21 !== 0 || m.m22 !== 1 || m.m23 !== 0 || m.m24 !== 0
-        || m.m31 !== 0 || m.m32 !== 0 || m.m33 !== 1 || m.m34 !== 0
-        || m.m43 !== 0 || m.m44 !== 1 || !Number.isSafeInteger(m.m41) || !Number.isSafeInteger(m.m42)) return null;
-      return {lease:entry.residentLease,snapshot:entry.rasterCanvas,x:m.m41,y:m.m42,compWidth:comp.width,compHeight:comp.height};
+      const opacity = Number(entry.div.style.opacity || "1");
+      if (m.m13 !== 0 || m.m14 !== 0 || m.m23 !== 0 || m.m24 !== 0
+        || m.m31 !== 0 || m.m32 !== 0 || m.m33 !== 1 || m.m34 !== 0 || m.m43 !== 0 || m.m44 !== 1
+        || ![m.m11,m.m12,m.m21,m.m22,m.m41,m.m42,opacity].every(Number.isFinite)
+        || opacity < 0 || opacity > 1
+        // C2b: rotated edges exceeded the pixel gate; minification is not validated.
+        || m.m12 !== 0 || m.m21 !== 0 || Math.abs(m.m11) < 1 || Math.abs(m.m22) < 1) return null;
+      return {lease:entry.residentLease,snapshot:entry.rasterCanvas,x:m.m41,y:m.m42,
+        matrix:[m.m11,m.m12,0,0,m.m21,m.m22,0,0,0,0,1,0,m.m41,m.m42,0,1],opacity,
+        compWidth:comp.width,compHeight:comp.height};
     } catch { return null; }
   }
 

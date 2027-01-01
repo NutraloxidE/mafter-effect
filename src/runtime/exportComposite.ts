@@ -85,6 +85,8 @@ export interface ResidentExportLayer {
   snapshot: HTMLCanvasElement;
   x: number;
   y: number;
+  matrix: import("./mat4").Mat4;
+  opacity: number;
   compWidth: number;
   compHeight: number;
 }
@@ -852,12 +854,18 @@ function replayResidentLayer(layer: ResidentExportLayer, nw: number, nh: number)
   if (g.__mafterResidentExportStats) g.__mafterResidentExportStats.replays++;
   const canvas=document.createElement("canvas");
   canvas.width=nw; canvas.height=nh;
-  canvas.getContext("2d")!.drawImage(layer.snapshot,layer.x,layer.y);
+  const ctx=canvas.getContext("2d")!;
+  const m=layer.matrix;
+  ctx.setTransform(m[0],m[1],m[4],m[5],m[12],m[13]);
+  ctx.globalAlpha=layer.opacity;
+  ctx.drawImage(layer.snapshot,0,0);
   return canvas;
 }
 
 function drawResidentExport(gl: WebGl2Compositor, layer: ResidentExportLayer, mixed: boolean): boolean {
-  const ok=gl.drawResidentLayerAt(layer.lease,layer.x,layer.y,mixed);
+  const m=layer.matrix;
+  const simple=m[0]===1 && m[1]===0 && m[4]===0 && m[5]===1 && Number.isSafeInteger(layer.x) && Number.isSafeInteger(layer.y) && layer.opacity===1;
+  const ok=simple ? gl.drawResidentLayerAt(layer.lease,layer.x,layer.y,mixed) : gl.drawResidentLayerQuad(layer.lease,m,layer.opacity,mixed);
   const g=globalThis as { __mafterResidentExportStats?: {draws:number;replays:number} };
   if(ok && g.__mafterResidentExportStats) g.__mafterResidentExportStats.draws++;
   return ok;

@@ -28,7 +28,9 @@ import { GpuFilterRunner, gpuFilterOps } from "./gpuFilters";
 import type { ResolvedEffect } from "../resolved";
 import { TEXT_FRAGMENT_GLSL, TEXT_VERTEX_GLSL, gpuTextMode, recordGpuTextDraw, type GpuTextQuad } from "./gpuText";
 import { RetainedSourceCache, recordSourceUse } from "./retainedSourceCache";
-import { QUAD_FRAGMENT_GLSL, QUAD_VERTEX_GLSL, recordGpuQuadDraw, type GpuQuad } from "./gpuQuad";
+import { QUAD_FRAGMENT_GLSL, QUAD_VERTEX_GLSL, recordGpuQuadDraw, quadUniforms, type GpuQuad } from "./gpuQuad";
+
+import type { Mat4 } from "../mat4";
 
 const VERTEX_SRC = `#version 300 es
 in vec2 aPos;
@@ -743,6 +745,34 @@ export class WebGl2Compositor implements RasterCompositor {
     } finally {
       gl.viewport(0, 0, this.nw, this.nh);
     }
+  }
+
+  /** C2b: direct sampling of the same owner's bottom-origin premultiplied texture. */
+  drawResidentLayerQuad(lease: ResidentLayerLease, matrix: Mat4, opacity: number, mixed: boolean): boolean {
+    const layer = residentLayers.get(lease);
+    if (this.done || !layer || layer.owner !== this.s || this.s.broken
+      || (!mixed && this.blendUsed) || !Number.isFinite(opacity) || opacity < 0 || opacity > 1) return false;
+    const rect = {x:0,y:0,w:lease.width,h:lease.height};
+    const uniforms = quadUniforms(matrix,rect,rect,[opacity,opacity,opacity,opacity],this.nw,this.nh,false);
+    if (!uniforms || !uniforms.every(Number.isFinite)) return false;
+    uniforms[21] = 1;
+    const {gl} = this.s;
+    if (gl.isContextLost()) throw new Error("resident compositor context lost");
+    const pass = ensureQuadPass(this.s);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, mixed ? this.ensureBlendInit().fbo[this.blendReadIdx]! : null);
+    gl.viewport(0,0,this.nw,this.nh);
+    gl.useProgram(pass.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D,layer.texture);
+    gl.uniform1i(pass.uTex,0);
+    gl.uniform4fv(pass.uQ,uniforms);
+    gl.enable(gl.BLEND);
+    gl.bindVertexArray(pass.vao);
+    try {
+      gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+      if (gl.isContextLost()) throw new Error("resident compositor context lost");
+      return true;
+    } finally { gl.bindVertexArray(null); }
   }
 
   /**
