@@ -3399,6 +3399,13 @@ readback=1 の場合だけ native-upload/direct の出力選択を readback に�
 - resident job の `average` は専用の straight exact pass を選び、premultiplied RGBA8 から 8bit straight を復元→実際の block 全 texel（端部分を clamp）を集計→RGBA 各 channel を 8bit 丸め→premultiply して既存 blocks pass で展開する。初期対応 block ≤32、超過は null で legacy fallback。従来 GPU adjustment/bridge の average と既存 schema は変更しない。GPU blur と CSS blur の別差分は検収を継続、既定 OFF。
 - 同一 captured source の mosaic-only と GPU blur→CPU mosaic を正準参照にする。旧 approximate bridge との差は診断記録し、同じ式でないため今後の gate にはしない。旧 bridge の既存経路は別途 regression 維持。
 
+### §27.14.6 #78 C2a — resident 正常 layer の実座標での直接合成（試験用）
+
+- `__mafterResidentLayer=true` に加えて `__mafterResidentExport=true` を明示した export context のみ、stable overlay snapshot と同 owner result lease を保持する。新 request、overlay replacement/clear、entry removal、dispose で release。descriptor はその時点の不変 snapshot/位置/lease を持ち、別 render で lease が無効化されても snapshot から replay し、変更済み DOM を再 capture しない。
+- 初期 eligibility: full-resolution、normal blend、2D、host opacity 1、整数 XY translation のみ、post CSS filter/matte/adjustment/3D なし、最新完成 key と一致。周囲の非 normal layer は既存 mixed accumulator。WebGPU が有効な場合この op を使わず従来 dispatch (GL texture を WebGPU に渡さない)。
+- WebGL2 同 owner の texture を viewport で layer-local 位置から直接 bind/draw、clip は framebuffer viewport、次の draw 前に viewport 復元。無効/released/異 owner/busy/loss では stable snapshot を同一整数 XY に Canvas2D drawImage で replay。元ソース capture と stable snapshot は残る。完全GPU常駐と主張しない。回転/scale/subpixel/host opacity/resize/nested は後続。
+- Bench は同一 scene/frame の C1 stable snapshot 参照と C2 output を比較し、GPU direct draw 採用数、fallback 数、Canvas2D full pixel API/encode を独立記録。新世代による lease release、失効時 replay、混在 blend と clip を検証。既定 OFF、既存 render backend / schema 変更なし。
+
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 
 §27.4 の 2 モードを実装するための変更点（spec 確定済み・Cursor 主導）。**先に spec（本節）、次に実装**の順を守る。

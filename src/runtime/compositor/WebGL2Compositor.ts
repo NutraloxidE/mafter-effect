@@ -291,6 +291,7 @@ interface GlState {
   /** CPU で GL を実行する環境か（広い blur は Chrome の filter より遅い）。 */
   software: boolean;
   maxTextureSize: number;
+  maxViewportDims: Int32Array;
   broken: boolean;
 }
 
@@ -382,6 +383,7 @@ function ensureState(): GlState | null {
       filters: null,
       software: isSoftwareGl(gl),
       maxTextureSize: gl.getParameter(gl.MAX_TEXTURE_SIZE) as number,
+      maxViewportDims: gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array,
       broken: false,
     };
     canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); s.broken = true; });
@@ -709,22 +711,38 @@ export class WebGl2Compositor implements RasterCompositor {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  /** C1/C2 seam: full-frame normal blend, without uploading or reading back the resident result. */
+  /** C1 seam: full-frame normal blend. */
   drawResidentLayer(lease: ResidentLayerLease, mixed = false): boolean {
+    if (lease.width !== this.nw || lease.height !== this.nh || this.s.gl.isContextLost()) return false;
+    return this.drawResidentLayerAt(lease, 0, 0, mixed);
+  }
+
+  /** C2a: integer top-left translation, direct same-owner premultiplied binding. */
+  drawResidentLayerAt(lease: ResidentLayerLease, x: number, y: number, mixed = false): boolean {
     const layer = residentLayers.get(lease);
-    if (this.done || !layer || layer.owner !== this.s || this.s.broken || this.s.gl.isContextLost()
-      || lease.width !== this.nw || lease.height !== this.nh || (!mixed && this.blendUsed)) return false;
+    if (this.done || !layer || layer.owner !== this.s || this.s.broken
+      || !Number.isSafeInteger(x) || !Number.isSafeInteger(y) || (!mixed && this.blendUsed)) return false;
     const { gl, program, aPos, aUv, uTex } = this.s;
+    if (gl.isContextLost()) throw new Error("resident compositor context lost");
+    // Fully clipped layers do not need to set a viewport (which is GLint sized).
+    if (x >= this.nw || y >= this.nh || x + lease.width <= 0 || y + lease.height <= 0) return true;
+    const max = this.s.maxViewportDims;
+    if (lease.width > max[0]! || lease.height > max[1]!) return false;
     gl.bindFramebuffer(gl.FRAMEBUFFER, mixed ? this.ensureBlendInit().fbo[this.blendReadIdx]! : null);
-    gl.viewport(0, 0, this.nw, this.nh);
-    gl.useProgram(program);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, layer.texture);
-    gl.uniform1i(uTex, 0);
-    this.bindQuad(aPos, aUv);
-    gl.enable(gl.BLEND);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    return !gl.isContextLost();
+    gl.viewport(x, this.nh - y - lease.height, lease.width, lease.height);
+    try {
+      gl.useProgram(program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, layer.texture);
+      gl.uniform1i(uTex, 0);
+      this.bindQuad(aPos, aUv);
+      gl.enable(gl.BLEND);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      if (gl.isContextLost()) throw new Error("resident compositor context lost");
+      return true;
+    } finally {
+      gl.viewport(0, 0, this.nw, this.nh);
+    }
   }
 
   /**

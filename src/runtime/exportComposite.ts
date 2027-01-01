@@ -23,7 +23,7 @@
 import { captureElementToCanvas, flattenShadow, inlineExportMedia, svgToDataUrl } from "./rasterCapture";
 import { type FilterRegion } from "./effectRaster";
 import { Canvas2DCompositor } from "./compositor/Canvas2DCompositor";
-import { WebGl2Compositor, canUseGpuFilters, canUseGpuText, canUseWebGl2Compositor } from "./compositor/WebGL2Compositor";
+import { WebGl2Compositor, canUseGpuFilters, canUseGpuText, canUseWebGl2Compositor, type ResidentLayerLease } from "./compositor/WebGL2Compositor";
 import { isGpuCompositorEnabled } from "./compositor/gpuCompositorFlag";
 import { isGpuEffectSupported } from "./compositor/gpuEffectRegistry";
 import { GPU_FILTER_EFFECTS } from "./compositor/gpuFilters";
@@ -79,6 +79,16 @@ export interface ExportChain {
 }
 
 /** §27.4.1 z 順合成用のレイヤ記述。 */
+/** Immutable C2a descriptor. Renderer owns the lease; snapshot remains valid after release. */
+export interface ResidentExportLayer {
+  lease: ResidentLayerLease;
+  snapshot: HTMLCanvasElement;
+  x: number;
+  y: number;
+  compWidth: number;
+  compHeight: number;
+}
+
 export interface ExportLayer {
   div: HTMLElement;
   blendMode: BlendMode;
@@ -95,6 +105,7 @@ export interface ExportLayer {
   directImageCapture?: DirectImageCaptureSource | null;
   /** browser mp4/webm専用: 1回だけ画像化してGPUで変形できる文字のsource。 */
   directTextCapture?: DirectTextCaptureSource | null;
+  residentLayer?: ResidentExportLayer | null;
 }
 
 /** §23.3d ネスト comp コンテナのメタ（renderNestedComp が export 時に付与）。 */
@@ -628,6 +639,16 @@ export async function compositeExportFrame(
     || (useDirectImage && layer.directImageCapture)
   ));
 
+  // C2a: never bridge a GL lease to WebGPU. Only opt-in native-size 2D integer placements.
+  const residentOps = layers.some(l => l.residentLayer != null) && !isWebGpuCompositorEnabled()
+    && (options.enableGpuCompositor === true || isGpuCompositorEnabled())
+    && layers.every(l => !l.isAdjustment || (l.exportChain != null && isGpuAdjustmentChain(l.exportChain)))
+    && canUseWebGl2Compositor()
+    ? layers.map(l => l.residentLayer && l.blendMode === "normal" && l.residentLayer.compWidth === nw
+      && l.residentLayer.compHeight === nh && w === nw && h === nh ? l.residentLayer : null)
+    : null;
+  const wantsResident = residentOps?.some(Boolean) === true;
+
   // 高速経路: 調整 / blend / 再帰合成 / threeD が無いフレームは root を 1 枚 capture。
   // threeD は per-layer perspective capture が必要（root 一括 foreignObject は 3D を潰す）。
   if (
@@ -639,6 +660,7 @@ export async function compositeExportFrame(
     && !useDirectSolid
     && !useDirectImage
     && !allLayersOnGpu
+    && !wantsResident
   ) {
     if (wantsNativeCapture(options)) {
       const r = await captureElementNative(root, { nw, nh, bg, kind: "root" });
@@ -685,15 +707,15 @@ export async function compositeExportFrame(
   const quadOps = gpuEligible
     ? layers.map((layer) => quadOp(layer, nw, nh, useDirectSolid, useDirectImage))
     : null;
-  const texts = layers.map((layer) => (
-    gpuEligible && wantsText && layer.directTextCapture && layer.blendMode === "normal"
+  const texts = layers.map((layer,index) => (
+    gpuEligible && !residentOps?.[index] && wantsText && layer.directTextCapture && layer.blendMode === "normal"
       ? prepareText(layer.directTextCapture, perspective, nw, nh, nativeEnabled)
       : null));
   // native 時は全レイヤの capture を同じ task で開始する。clone の接続が 1 回の rendering update に
   // 揃うため、paint 待ちがレイヤ数に比例しない。合成順は下の z 昇順ループで従来どおり。
   // 直接入力時は GPU 分岐側が element source と canvas capture を同じ task でまとめて開始する。
   const preCaptured = nativeEnabled && !directElementInput
-    ? layers.map((layer, index) => (layer.isAdjustment || quadOps?.[index] || texts[index] ? null : captureLayer(layer)))
+    ? layers.map((layer, index) => (layer.isAdjustment || residentOps?.[index] || quadOps?.[index] || texts[index] ? null : captureLayer(layer)))
     : null;
   // 失敗した capture の unhandled rejection を防ぐ（エラーは下の await で従来どおり伝播）。
   preCaptured?.forEach((p) => p?.catch(() => undefined));
@@ -714,13 +736,18 @@ export async function compositeExportFrame(
       : null;
     // 直接入力しない層の canvas capture も同じ task で開始する（1 rendering update に揃える）。
     const canvasCaptures = layers.map((layer, index) => (
-      layer.isAdjustment || quadOps?.[index] || texts[index] || elementSources?.[index] ? null : layerCanvas(layer, index)));
+      layer.isAdjustment || residentOps?.[index] || quadOps?.[index] || texts[index] || elementSources?.[index] ? null : layerCanvas(layer, index)));
     canvasCaptures.forEach((p) => p?.catch(() => undefined));
     const ops: GpuOp[] = [];
     try {
       for (const [index, layer] of layers.entries()) {
         if (layer.isAdjustment) {
           if (layer.exportChain) ops.push({ kind: "adjust", chain: layer.exportChain });
+          continue;
+        }
+        const resident = residentOps?.[index];
+        if (resident) {
+          ops.push({kind:"draw",resident,blendMode:"normal",replay:()=>replayResidentLayer(resident,nw,nh)});
           continue;
         }
         const quad = quadOps?.[index];
@@ -770,7 +797,8 @@ export async function compositeExportFrame(
         if (layer.exportChain) await compositor.applyAdjustment(layer.exportChain, nw, nh);
         continue;
       }
-      const sub = await layerCanvas(layer, index);
+      const resident = residentOps?.[index];
+      const sub = resident ? replayResidentLayer(resident,nw,nh) : await layerCanvas(layer, index);
       compositor.drawLayer(sub, layer.blendMode);
     }
     master = compositor.finish();
@@ -793,6 +821,7 @@ type GpuOp =
     replay?: () => HTMLCanvasElement | null;
     /** 保持 texture で描く文字（gpuText.ts）。使えないときは `recapture` で従来どおり写し取る。 */
     text?: GpuTextQuad;
+    resident?: ResidentExportLayer;
     recapture?: () => Promise<HTMLCanvasElement>;
     blendMode: BlendMode;
   }
@@ -816,6 +845,22 @@ function wantsElementSource(
 /** GPU で描けなかった文字を従来の写し取りで canvas にしておく。 */
 async function ensureTextCanvas(o: Extract<GpuOp, { kind: "draw" }>): Promise<void> {
   if (o.text && !o.canvas && o.recapture) o.canvas = await o.recapture();
+}
+
+function replayResidentLayer(layer: ResidentExportLayer, nw: number, nh: number): HTMLCanvasElement {
+  const g = globalThis as { __mafterResidentExportStats?: {draws:number;replays:number} };
+  if (g.__mafterResidentExportStats) g.__mafterResidentExportStats.replays++;
+  const canvas=document.createElement("canvas");
+  canvas.width=nw; canvas.height=nh;
+  canvas.getContext("2d")!.drawImage(layer.snapshot,layer.x,layer.y);
+  return canvas;
+}
+
+function drawResidentExport(gl: WebGl2Compositor, layer: ResidentExportLayer, mixed: boolean): boolean {
+  const ok=gl.drawResidentLayerAt(layer.lease,layer.x,layer.y,mixed);
+  const g=globalThis as { __mafterResidentExportStats?: {draws:number;replays:number} };
+  if(ok && g.__mafterResidentExportStats) g.__mafterResidentExportStats.draws++;
+  return ok;
 }
 
 /** GPU op の canvas（element source なら同じ snapshot を replay して canvas 化・1 回だけ）。 */
@@ -865,7 +910,7 @@ async function compositeGpuOps(
           await gpu.applyAdjustment(o.chain, nw, nh);
         } else if (o.quad && gpu.drawQuad(o.quad)) {
           continue;
-        } else if (o.canvas || o.quad) {
+        } else if (o.canvas || o.quad || o.resident) {
           gpu.drawLayer(opCanvas(o), o.blendMode);
         } else if (o.element) {
           try {
@@ -895,6 +940,7 @@ async function compositeGpuOps(
     if (allNormalDraw) {
       for (const o of ops) {
         if (o.kind !== "draw" || (o.quad && gl.drawQuad(o.quad, false))) continue;
+        if (o.resident && drawResidentExport(gl,o.resident,false)) continue;
         if (o.text && gl.drawText(o.text, false)) continue;
         await ensureTextCanvas(o);
         gl.drawLayer(opCanvas(o), "normal");
@@ -902,6 +948,7 @@ async function compositeGpuOps(
     } else {
       for (const o of ops) {
         if (o.kind === "adjust") await gl.applyAdjustment(o.chain, nw, nh);
+        else if (o.resident && drawResidentExport(gl,o.resident,true)) continue;
         else if (o.text ? !gl.drawText(o.text, true) : !o.quad || !gl.drawQuad(o.quad, true)) {
           await ensureTextCanvas(o);
           gl.drawLayerBlend(opCanvas(o), o.blendMode);

@@ -1,3 +1,4 @@
+import { WebGl2Compositor } from "../runtime/compositor/WebGL2Compositor";
 import { runRasterGenerationProbe } from "./rasterGenerationProbe";
 import { runResidentLayerProbe, runResidentStageProbe } from "./residentLayerProbe";
 import { createProject } from "../core/createProject";
@@ -31,6 +32,8 @@ const g = globalThis as typeof globalThis & {
   __mafterGpuFilters?: boolean;
   __mafterResidentLayer?: boolean;
   __mafterResidentLayerStats?: {adopted:number;fallback:number};
+  __mafterResidentExport?: boolean;
+  __mafterResidentExportStats?: {draws:number;replays:number};
 };
 const button = document.querySelector<HTMLButtonElement>("#run")!;
 const download = document.querySelector<HTMLButtonElement>("#download")!;
@@ -205,6 +208,70 @@ async function runMode(mode: Mode, size: Size, fixture: Fixture, forceNativeRead
   } finally { ctx.dispose(); g.__mafterGpuFilters=oldFilters; g.__mafterResidentLayer=oldResident; g.__mafterResidentLayerStats=oldStats; }
 }
 
+/** Same C1 snapshot reference vs actual C2 dispatcher, including invalidated lease replay. */
+async function runResidentExportProbe() {
+  const old={layer:g.__mafterResidentLayer,filters:g.__mafterGpuFilters,direct:g.__mafterResidentExport,stats:g.__mafterResidentExportStats};
+  setup("webgl2",false);
+  g.__mafterResidentLayer=true; g.__mafterGpuFilters=true;
+  const cases=[];
+  try {
+    for(const name of ["mixed","clipped","normal","fractional","opacity","released"] as const) {
+      g.__mafterResidentExport=true;
+      const {project,comp}=makeFixture("smoke","layer-raster");
+      if(name==="clipped") comp.objects[3]!.transform.position=staticProp(vec3(-40,55,0));
+      if(name==="fractional") comp.objects[3]!.transform.position=staticProp(vec3(192.5,54,0));
+      if(name==="opacity") comp.objects[3]!.opacity=staticProp(.5);
+      if(name==="normal") for(const obj of comp.objects) obj.blendMode="normal";
+      const ctx=await createCompFrameCaptureContext(project,comp.id,new MemoryFs(),{textQuality:"precise"});
+      try {
+        ctx.renderer.renderFrame(resolve(comp,0,{expressions:ctx.evaluator}),0);
+        await ctx.renderer.flushRasterEffects();
+        const layer=ctx.renderer.getExportLayers().find(l=>l.residentLayer)?.residentLayer;
+        const unsupported=name==="fractional" || name==="opacity";
+        if(unsupported===Boolean(layer)) throw new Error(name+": unexpected eligibility");
+        g.__mafterWebGpuCompositor=true;
+        try {if(ctx.renderer.getExportLayers().some(l=>l.residentLayer)) throw new Error(name+": GL descriptor leaked to WebGPU");}
+        finally {g.__mafterWebGpuCompositor=false;}
+        const bg="rgba(31,26,41,1)";
+        g.__mafterResidentExport=false;
+        const referenceMonitor=instrumentCanvas();
+        let referenceCanvas:HTMLCanvasElement;
+        try {referenceCanvas=await compositeExportFrame(ctx.renderer,ctx.nw,ctx.nh,ctx.nw,ctx.nh,bg);}
+        finally {referenceMonitor.restore();}
+        const reference=read(referenceCanvas);
+        g.__mafterResidentExport=true;
+        if(name==="released") layer!.lease.release();
+        const monitor=instrumentCanvas();
+        g.__mafterResidentExportStats={draws:0,replays:0};
+        let result:HTMLCanvasElement;
+        try {result=await compositeExportFrame(ctx.renderer,ctx.nw,ctx.nh,ctx.nw,ctx.nh,bg);}
+        finally {monitor.restore();}
+        const parity=diff(reference,read(result),ctx.nw)!;
+        const stats={...g.__mafterResidentExportStats};
+        if(unsupported ? stats.draws!==0 || stats.replays!==0 : name==="released" ? stats.draws!==0 || stats.replays!==1 : stats.draws!==1 || stats.replays!==0)
+          throw new Error(name+": direct adoption mismatch "+JSON.stringify(stats));
+        if(!parity.pass) throw new Error(name+": parity "+JSON.stringify(parity));
+        if(layer) {
+          // Request a new generation. The old descriptor's texture must be gone; its snapshot remains.
+          ctx.renderer.renderFrame(resolve(comp,1,{expressions:ctx.evaluator}),1);
+          await ctx.renderer.flushRasterEffects();
+          const gl=new WebGl2Compositor(ctx.nw,ctx.nh,bg);
+          try {if(gl.drawResidentLayerAt(layer.lease,layer.x,layer.y)) throw new Error(name+": previous lease survived new request");}
+          finally {gl.finish();}
+          const newLayer=ctx.renderer.getExportLayers().find(l=>l.residentLayer)?.residentLayer;
+          if(!newLayer) throw new Error(name+": new lease missing");
+          ctx.renderer.dispose();
+          const afterDispose=new WebGl2Compositor(ctx.nw,ctx.nh,bg);
+          try {if(afterDispose.drawResidentLayerAt(newLayer.lease,newLayer.x,newLayer.y)) throw new Error(name+": lease survived dispose");}
+          finally {afterDispose.finish();}
+        }
+        cases.push({name,status:"PASS",stats,canvasApi:monitor.stats,referenceCanvasApi:referenceMonitor.stats,parity});
+      } finally {ctx.dispose();}
+    }
+    return {status:"PASS",cases};
+  } finally {g.__mafterResidentLayer=old.layer;g.__mafterGpuFilters=old.filters;g.__mafterResidentExport=old.direct;g.__mafterResidentExportStats=old.stats;}
+}
+
 let json = "";
 async function run() {
   button.disabled=true; select.disabled=true; download.disabled=true;
@@ -221,6 +288,13 @@ async function run() {
     userAgent:navigator.userAgent,adapter:null,selection,rows:[],
   };
   try {
+    if(query.get("c2") === "1") {
+      const result=await runResidentExportProbe();
+      report.rows.push(result);
+      results.textContent=JSON.stringify(result,null,2);
+      status.textContent="計測終了 — resident export";
+      return;
+    }
     if (query.get("generation") === "1") {
       setup("cpu",false);
       g.__mafterResidentLayer=false;

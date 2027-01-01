@@ -97,6 +97,21 @@ try {
     console.log(probe+":",JSON.stringify(probeReport.rows[0]));
   }
   assert.deepEqual(errors, []);
+  await page.goto(`http://127.0.0.1:${server.address().port}/gpu-bench.html?autorun=1&c2=1`);
+  await page.waitForFunction(() => /計測終了|中断/.test(document.querySelector("#status")?.textContent ?? ""), {}, {timeout:180000});
+  const c2Status=await page.locator("#status").textContent();
+  assert.ok(c2Status.includes("計測終了"),c2Status);
+  const c2Event=page.waitForEvent("download");
+  await page.locator("#download").click();
+  const c2=JSON.parse(await readFile(await (await c2Event).path(),"utf8"));
+  assert.equal(c2.rows[0].status,"PASS");
+  assert.equal(c2.rows[0].cases.length,6);
+  for (const test of c2.rows[0].cases.filter(c=>c.stats.draws===1)) {
+    assert.equal(test.canvasApi.readCalls,0); assert.equal(test.canvasApi.writeCalls,0);
+    assert.ok(test.canvasApi.encodeCalls<test.referenceCanvasApi.encodeCalls);
+  }
+  assert.deepEqual(errors,[]);
+  console.log("C2:",JSON.stringify(c2.rows[0]));
   console.log("PASS — page execution, CPU references, JSON download; GPU parity is diagnostic");
 } finally {
   await browser?.close();
