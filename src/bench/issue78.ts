@@ -27,6 +27,9 @@ const g = globalThis as typeof globalThis & {
   __mafterWebGpuDirectInput?: boolean;
   __mafterWebGpuOutput?: "canvas" | "readback";
   __mafterGpuCompositorFrames?: number;
+  __mafterGpuFilters?: boolean;
+  __mafterResidentLayer?: boolean;
+  __mafterResidentLayerStats?: {adopted:number;fallback:number};
 };
 const button = document.querySelector<HTMLButtonElement>("#run")!;
 const download = document.querySelector<HTMLButtonElement>("#download")!;
@@ -136,6 +139,13 @@ function instrumentCanvas() {
 
 async function runMode(mode: Mode, size: Size, fixture: Fixture, forceNativeReadback: boolean) {
   setup(mode, forceNativeReadback);
+  const oldFilters = g.__mafterGpuFilters;
+  const oldResident = g.__mafterResidentLayer;
+  const oldStats = g.__mafterResidentLayerStats;
+  const testResident = query.get("layerResident") === "1" && mode === "webgl2" && fixture === "layer-raster";
+  g.__mafterResidentLayer = testResident;
+  if (testResident) g.__mafterGpuFilters = true;
+  g.__mafterResidentLayerStats = {adopted:0,fallback:0};
   const {project, comp} = makeFixture(size, fixture);
   const ctx = await createCompFrameCaptureContext(project, comp.id, new MemoryFs(), {textQuality:"precise"});
   const bg = "rgba(31,26,41,1)";
@@ -159,6 +169,7 @@ async function runMode(mode: Mode, size: Size, fixture: Fixture, forceNativeRead
   try {
     await render(0);
     wg.resetWebGpuCompositorStats(); nc.resetNativeCaptureStats();
+    g.__mafterResidentLayerStats = {adopted:0,fallback:0};
     glStart = g.__mafterGpuCompositorFrames ?? 0;
     for (const frame of frames) {
       if (document.hidden) throw new Error("Tab hidden; rerun in foreground.");
@@ -187,10 +198,10 @@ async function runMode(mode: Mode, size: Size, fixture: Fixture, forceNativeRead
       }
       return false;
     });
-    return {pixels, metrics:{samples,p50Ms:p(.5),p95Ms:p(.95),nonUniform,webgpu,native,glFrames,canvasApi:api,backendVerified:expected,
+    return {pixels, metrics:{samples,p50Ms:p(.5),p95Ms:p(.95),nonUniform,webgpu,native,glFrames,canvasApi:api,residentLayer:g.__mafterResidentLayerStats,backendVerified:expected && (!testResident || g.__mafterResidentLayerStats.adopted > 0),
       // API calls are not proof of physical transfers; WebGPU RGBA lower bound excludes row padding.
       webgpuReadbackBytesLowerBound:webgpu.readbackFrames*ctx.nw*ctx.nh*4}};
-  } finally { ctx.dispose(); }
+  } finally { ctx.dispose(); g.__mafterGpuFilters=oldFilters; g.__mafterResidentLayer=oldResident; g.__mafterResidentLayerStats=oldStats; }
 }
 
 let json = "";

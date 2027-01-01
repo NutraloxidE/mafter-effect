@@ -3382,6 +3382,11 @@ readback=1 の場合だけ native-upload/direct の出力選択を readback に�
 - 独立 browser probe で複数 lease の独立性、release、owner lock、別 frame 後の再利用、legacy GPU bridge との画素比較を検証。診断 readback は末尾だけ、最終出力以外の CPU pixel API はゼロを検査する。
 
 
+### §27.14.3 #78 C1b — generation guard と通常 layer の opt-in 接続
+
+- 各 entry の request token は同じ key に戻っても新世代を発行。root/entry identity、resource epoch、mode epoch を照合し、通常 layer の同一 pending key のみ coalesce する。調整は描画ごとに新世代（背面依存）。await 前後、cache put、表示、例外処理で古い依頼を落とす。legacy cache の内容契約は維持。
+- `globalThis.__mafterResidentLayer = true` の試験フラグで、通常 layer の raster section が mosaic のみの場合、pre/raster/baked post の全 list を同 owner GPU runner に委譲する。未対応 chain、owner busy/loss は従来経路。成功時は stable canvas snapshot を作り lease release、CPU buffer cache/visibility scan を通さない。post CSS が残る場合は従来の presentation を保持。source capture 自体は従来経路（PNG/DOM capture を含み得る）。黒/透明の判定差・高速再生・CPU reference parity・実機は後続検収、既定 OFF。
+
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 
 §27.4 の 2 モードを実装するための変更点（spec 確定済み・Cursor 主導）。**先に spec（本節）、次に実装**の順を守る。

@@ -66,6 +66,18 @@ try {
   const residentReport = JSON.parse(await readFile(await (await residentEvent).path(), "utf8"));
   assert.equal(residentReport.rows[0].status, "PASS");
   console.log("Resident seam:", JSON.stringify(residentReport.rows[0]));
+  await page.goto(`http://127.0.0.1:${server.address().port}/gpu-bench.html?autorun=1&fixture=layer-raster&mode=webgl2&layerResident=1`);
+  await page.waitForFunction(() => document.querySelector("#status")?.textContent?.includes("計測終了"), {}, {timeout:180000});
+  const layerEvent = page.waitForEvent("download");
+  await page.locator("#download").click();
+  const layerReport = JSON.parse(await readFile(await (await layerEvent).path(), "utf8"));
+  const layer = layerReport.rows.find(r => r.mode === "webgl2");
+  assert.ok(layer.residentLayer.adopted > 0, JSON.stringify(layer));
+  assert.equal(layer.residentLayer.fallback, 0);
+  assert.ok(layer.canvasApi.readCalls < layerReport.rows[0].canvasApi.readCalls);
+  assert.ok(layer.canvasApi.writeCalls < layerReport.rows[0].canvasApi.writeCalls);
+  assert.deepEqual(errors, []);
+  console.log("Resident normal layer:", layer.status, JSON.stringify({residentLayer:layer.residentLayer,canvasApi:layer.canvasApi,parity:layer.parity}));
   console.log("PASS — page execution, CPU references, JSON download; GPU parity is diagnostic");
 } finally {
   await browser?.close();
