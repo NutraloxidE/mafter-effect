@@ -75,13 +75,13 @@ function makeFixture(size: Size, fixture: Fixture) {
   return { project, comp };
 }
 
-function setup(mode: Mode) {
+function setup(mode: Mode, forceNativeReadback: boolean) {
   wg.__disposeWebGpuCompositor();
   g.__mafterGpuCompositor = mode !== "cpu" && mode !== "cpu-native";
   g.__mafterWebGpuCompositor = mode.startsWith("webgpu") || mode === "native-upload" || mode === "direct";
   g.__mafterNativeCapture = ["cpu-native", "native-upload", "direct"].includes(mode) ? undefined : false;
   g.__mafterWebGpuDirectInput = mode === "direct" ? undefined : false;
-  g.__mafterWebGpuOutput = mode === "webgpu-canvas" ? "canvas" : mode === "webgpu-readback" ? "readback" : undefined;
+  g.__mafterWebGpuOutput = mode === "webgpu-canvas" ? "canvas" : mode === "webgpu-readback" || (forceNativeReadback && (mode === "native-upload" || mode === "direct")) ? "readback" : undefined;
 }
 
 function read(canvas: HTMLCanvasElement) {
@@ -92,19 +92,25 @@ function read(canvas: HTMLCanvasElement) {
   return ctx.getImageData(0, 0, c.width, c.height).data;
 }
 
-function diff(a: Uint8ClampedArray | undefined, b: Uint8ClampedArray) {
+function diff(a: Uint8ClampedArray | undefined, b: Uint8ClampedArray, width: number) {
   if (!a || a.length !== b.length) return null;
   let maxAbs = 0, total = 0, over = 0;
+  let minX = width, minY = b.length / 4 / width, maxX = -1, maxY = -1;
   for (let i = 0; i < a.length; i += 4) {
     let px = 0;
     for (let c = 0; c < 4; c++) {
       const d = Math.abs(a[i+c]! - b[i+c]!);
       total += d; maxAbs = Math.max(maxAbs, d); px = Math.max(px, d);
     }
-    if (px > 3) over++;
+    if (px > 3) {
+      over++;
+      const x = i / 4 % width, y = Math.floor(i / 4 / width);
+      minX = Math.min(minX, x); minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+    }
   }
   const mean = total / a.length;
-  return {maxAbs, mean, overPixels:over, pass:maxAbs<=3 && mean<=.5};
+  return {maxAbs, mean, overPixels:over, bbox:over ? {minX,minY,maxX,maxY} : null, pass:maxAbs<=3 && mean<=.5};
 }
 
 function instrumentCanvas() {
@@ -127,8 +133,8 @@ function instrumentCanvas() {
   return {stats, restore() {proto.getImageData=get; proto.putImageData=put; canvas.toBlob=blob; canvas.toDataURL=data;}};
 }
 
-async function runMode(mode: Mode, size: Size, fixture: Fixture) {
-  setup(mode);
+async function runMode(mode: Mode, size: Size, fixture: Fixture, forceNativeReadback: boolean) {
+  setup(mode, forceNativeReadback);
   const {project, comp} = makeFixture(size, fixture);
   const ctx = await createCompFrameCaptureContext(project, comp.id, new MemoryFs(), {textQuality:"precise"});
   const bg = "rgba(31,26,41,1)";
@@ -170,7 +176,8 @@ async function runMode(mode: Mode, size: Size, fixture: Fixture) {
       : mode === "webgl2" ? glFrames>0 && webgpu.frames===0
       : webgpu.frames===frames.length && (mode === "webgpu-canvas" ? webgpu.readbackFrames===0 && webgpu.elementUploads===0 && webgpu.output==="canvas"
         : mode === "webgpu-readback" ? webgpu.readbackFrames===frames.length && webgpu.elementUploads===0
-        : mode === "direct" ? webgpu.elementUploads>0 : native.hits>0 && webgpu.elementUploads===0);
+        : mode === "direct" ? webgpu.elementUploads>0 : native.hits>0 && webgpu.elementUploads===0)
+        && (!forceNativeReadback || (mode !== "direct" && mode !== "native-upload") || webgpu.readbackFrames === frames.length);
     const timings = samples.map(s => s.resolveMs + s.renderFlushMs + s.compositeMs).sort((a,b)=>a-b);
     const p = (fraction:number) => timings[Math.ceil(timings.length*fraction)-1]!;
     const nonUniform = [...pixels.values()].every(data => {
@@ -190,24 +197,30 @@ async function run() {
   button.disabled=true; select.disabled=true; download.disabled=true;
   results.textContent="";
   const size = select.value as Size;
-  const report: {version:string; timestamp:string; size:Size; dimensions:readonly number[]; userAgent:string; adapter:unknown; rows:unknown[]} = {
-    version:"issue78-v2",timestamp:new Date().toISOString(),size,dimensions:SIZES[size],
-    userAgent:navigator.userAgent,adapter:null,rows:[],
+  const requestedFixture = query.get("fixture");
+  const requestedMode = query.get("mode");
+  const fixtures = FIXTURES.filter(f => !FIXTURES.some(known => known === requestedFixture) || f === requestedFixture);
+  const modes = MODES.filter(m => !MODES.some(known => known === requestedMode) || m === requestedMode || m === "cpu" || m === "cpu-native");
+  const forceNativeReadback = query.get("readback") === "1";
+  const selection = {fixtures,modes,forceNativeReadback};
+  const report: {version:string; timestamp:string; size:Size; dimensions:readonly number[]; userAgent:string; adapter:unknown; selection:typeof selection; rows:unknown[]} = {
+    version:"issue78-v3",timestamp:new Date().toISOString(),size,dimensions:SIZES[size],
+    userAgent:navigator.userAgent,adapter:null,selection,rows:[],
   };
   try {
     const adapter = await navigator.gpu?.requestAdapter();
     report.adapter = adapter ? {vendor:adapter.info.vendor,architecture:adapter.info.architecture,device:adapter.info.device,
       description:adapter.info.description,isFallbackAdapter:adapter.info.isFallbackAdapter} : null;
-    for (const fixture of FIXTURES) {
+    for (const fixture of fixtures) {
       const refs = new Map<Mode, Map<number,Uint8ClampedArray>>();
-      for (const mode of MODES) {
+      for (const mode of modes) {
         status.textContent = fixture+" / "+mode+" …";
         await tick();
         try {
-          const {pixels,metrics} = await runMode(mode,size,fixture);
+          const {pixels,metrics} = await runMode(mode,size,fixture,forceNativeReadback);
           if ((mode==="cpu" || mode==="cpu-native") && metrics.backendVerified && metrics.nonUniform) refs.set(mode,pixels);
           const parity = [...pixels].map(([frame,p]) => ({
-            frame, vsCpu:diff(refs.get("cpu")?.get(frame),p), vsCpuNative:diff(refs.get("cpu-native")?.get(frame),p),
+            frame, vsCpu:diff(refs.get("cpu")?.get(frame),p,SIZES[size][0]), vsCpuNative:diff(refs.get("cpu-native")?.get(frame),p,SIZES[size][0]),
           }));
           const pass = metrics.nonUniform && metrics.backendVerified && parity.every(p=>p.vsCpu?.pass);
           report.rows.push({fixture,mode,status:!metrics.nonUniform?"EMPTY":!metrics.backendVerified?"FALLBACK / UNSUPPORTED":pass?"PASS":"DIFF",...metrics,parity});

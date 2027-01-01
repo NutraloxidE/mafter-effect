@@ -3716,3 +3716,9 @@ GPT 5.6 指摘（ユーザー経由）を採用。`ImageAssetCache` の症状（
 - §27.14.1 に先行追記、issue78-v2: blend/mosaic に text blur→raster mosaic fixture（layer-raster）を追加、Canvas2D putImageData 回数/byte を監視。診断 readback は除外、21行。既定 runtime / schema / INV / player 不変。
 - Work: npx tsc --noEmit、npx vite build --config vite.gpu-bench.config.ts、PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/tmp/chromium node verify-issue78-bench.mjs PASS。layer-raster CPU 3 samples read=4 calls/98,560 B、write=4 calls/98,560 B、encode=5。CPU/native CPU/GL/readback PASS、native-upload DIFF、forced canvas EMPTY/direct fallback。全21行の個別 PASS ではない。画像エンコード回数は toBlob/toDataURL API 観測値。
 - Next: 物理GPUの smoke/1080p/4K の layer-raster 追加計測、C1 共有 GL owner seam + generation guard の小PRを作る前に既知 native-upload DIFF を切り分ける。C1 resident path は未着手、A0/E1 encoder・nested 計測も未完。残量計測 API エラーのため今回は1単位で停止。
+
+### 2027-01-01（Codex）— #78 B2 native-upload 切り分け
+- v2 CI preview deploy 53080740218 success。Work Chromium 158 / SwiftShader fallback adapter で v2 layer-raster native-upload の frame 0 のみ差を再現。maxAbs73、mean .645934、6136 px、bbox [192,54]–[367,88]（文字 raster 全域）。CPU-native/CPU は全frame diff0。
+- §27.14.1 → issue78-v3: fixture/mode URL selection は CPU/CPU-native reference を必ず残す。readback=1 は native-upload/direct のみ強制。全21行の default 実行を維持、JSON に selection/bbox（閾値超のみ）を記録。判定閾値不変、runtime/production/player 不変。
+- Work tsc / isolated build / full21 + targeted3 browser smoke PASS。追加 A/B: 同じ fixture/mode の別 page で auto native-upload は readback に落ちるが probe失敗1・frame0 max73（残り≤1）、forced readback native-upload は全3frames max≤1（frame0=0）。probe起因の software GPU 副作用を疑う。原因を完全確定したわけではない。direct forced readback は 3 device-lost/3 frame-fallback、frame10 全面差、他は同じ文字bbox 差。direct の gate は閉じたまま。
+- Next: B2 の probe/失敗時 replay 調査は独立。fallback adapter の auto canvas probe skip を候補とし、実GPU canvas採用は変えない。C1 既存GL owner seam検証は B2 WebGPU default 化を待たず開始可能（#78 §3並列実装ルール）。次回は計測拡張ではなく C1 owner/lease の小PRを優先。実機試験は v3 full/targeted で状況を分離。残量APIエラーのため今回も1単位で停止。

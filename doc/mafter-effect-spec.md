@@ -3368,6 +3368,10 @@ A0/C1 の境界計測として、通常の text layer に blur → raster mosaic
 既存2 fixture は維持し、Canvas2D putImageData の回数と入力バイト数も観測する。
 診断 readback を除外した frame 内 API 観測値であり、物理的な GPU 転送量ではない。
 CPU fixture の read/write が正数であることを回帰ゲートにし、C1 の前後比較基準とする。
+B2 切り分けでは URL の fixture/mode（CPU および CPU-native 基準は必ず実行）で対象を絞り、
+readback=1 の場合だけ native-upload/direct の出力選択を readback に固定する。全試験の既定条件は変更しない。
+差が閾値を超えた画素の comp-space bbox と実行設定も JSON に保存する。
+経路を絞った結果は全 mode の連続検証と別扱いにし、出力固定で差が消えても原因確定とはしない。
 
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 

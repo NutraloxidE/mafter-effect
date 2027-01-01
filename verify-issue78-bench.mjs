@@ -31,7 +31,8 @@ try {
   await page.locator("#download").click();
   const download = await event;
   const report = JSON.parse(await readFile(await download.path(), "utf8"));
-  assert.equal(report.version, "issue78-v2");
+  assert.equal(report.version, "issue78-v3");
+  assert.equal(report.selection.forceNativeReadback, false);
   assert.equal(report.rows.length, 21);
   assert.deepEqual(errors, []);
   for (const row of report.rows.filter(r => r.mode === "cpu")) {
@@ -44,6 +45,18 @@ try {
   assert.ok(raster.canvasApi.writeCalls > 0 && raster.canvasApi.writeBytes > 0, "raster fixture must exercise putImageData");
   console.log("Layer raster CPU API baseline:", raster.canvasApi);
   console.log(report.rows.map(r => `${r.fixture}/${r.mode}: ${r.status}`).join("\n"));
+  // A targeted A/B must retain both CPU references and record the requested output mode.
+  await page.goto(`http://127.0.0.1:${server.address().port}/gpu-bench.html?autorun=1&fixture=layer-raster&mode=native-upload&readback=1`);
+  await page.waitForFunction(() => document.querySelector("#status")?.textContent?.includes("計測終了"), {}, {timeout:180000});
+  const targetedEvent = page.waitForEvent("download");
+  await page.locator("#download").click();
+  const targeted = JSON.parse(await readFile(await (await targetedEvent).path(), "utf8"));
+  assert.deepEqual(targeted.selection, {fixtures:["layer-raster"],modes:["cpu","cpu-native","native-upload"],forceNativeReadback:true});
+  assert.deepEqual(targeted.rows.map(r=>r.mode), targeted.selection.modes);
+  assert.equal(targeted.rows[0].status, "PASS");
+  assert.equal(targeted.rows[0].parity[0].vsCpu.bbox, null);
+  assert.deepEqual(errors, []);
+  console.log("Targeted native-upload:", targeted.rows[2].status, JSON.stringify(targeted.rows[2].parity));
   console.log("PASS — page execution, CPU references, JSON download; GPU parity is diagnostic");
 } finally {
   await browser?.close();

@@ -30,3 +30,8 @@
 - 実機 Maxwell smoke v1 14/14 PASS。Work Chromium 158 native capture 8/8 PASS、GPU filter 77/77 PASS。旧 WebGPU parity は一部完了証跡なし。software canvas EMPTY/direct fallback は別扱い。
 - 新 diagnostic fixture normal text layer blur→mosaic、Canvas2D writeCalls/writeBytes を追加。21 rows、CPU fixture の read/write >0 を smoke gate にした。Work typecheck/build/browser smoke PASS、layer-raster CPU read/write 各4回/98,560 B、encode 5回。CPU/native CPU/GL/readback PASS、native-upload DIFF（未調査）、canvas EMPTY/direct fallback。物理転送量ではない。
 - 次に実機 v2 を同じサイズで再計測し、native-upload DIFF の帰属を切り分け。C1 は同 compositor owner と generation guard を含む小PR、CPU bridge baseline を維持し、eligible resident path の中間 API calls=0 を比較する。C1 本体・1080p/4K・nested/encoder baseline は未完。production は変えない。
+
+## 2027-01-01 B2 continuation — issue78-v3
+- v2 CI deploy success。Work v3 full21+targeted3 smoke PASS; native-upload auto mode frame0 max73/6136 px bbox (192,54)-(367,88) on SwiftShader, forced readback max≤1 across 3 samples (frame0=0). Both output readback in observed runs, auto has failed canvas probe. Direct forced readback still device-lost/fallback and sometimes EMPTY. Do not loosen parity or change WebGPU default.
+- Test selection URLs: `?autorun=1&fixture=layer-raster&mode=native-upload` versus same + `&readback=1`; direct with `mode=direct&readback=1`. Report v3 records selection and bbox; CPU references always run. Full URL unchanged.
+- Next **C1 owner/lease seam implementation in small PR**, not further mandatory bench extensions; #78 §3 allows existingGL seam independently of WebGPU default. Probe/fallback replay investigation is separate; no production change applied. Physical GPU speed/1080p/4K, A0 encode/preview/nested and C1 full chain still outstanding.
