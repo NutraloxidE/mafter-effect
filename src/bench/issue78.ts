@@ -15,6 +15,8 @@ registerBuiltinComponents();
 registerBuiltinEffects();
 const MODES = ["cpu", "cpu-native", "webgl2", "webgpu-canvas", "webgpu-readback", "native-upload", "direct"] as const;
 type Mode = typeof MODES[number];
+const FIXTURES = ["blend", "mosaic", "layer-raster"] as const;
+type Fixture = typeof FIXTURES[number];
 const SIZES = { smoke: [640, 360, 30], "1080": [1920, 1080, 60], "4k": [3840, 2160, 30] } as const;
 type Size = keyof typeof SIZES;
 const g = globalThis as typeof globalThis & {
@@ -32,7 +34,7 @@ const status = document.querySelector<HTMLElement>("#status")!;
 const results = document.querySelector<HTMLElement>("#results")!;
 const tick = () => new Promise<void>(r => setTimeout(r, 0));
 
-function makeFixture(size: Size, adjustment: boolean) {
+function makeFixture(size: Size, fixture: Fixture) {
   const [width, height, fps] = SIZES[size];
   const project = createProject({ width, height, fps, durationSeconds: 1 });
   const comp = project.compositions[0]!;
@@ -59,7 +61,13 @@ function makeFixture(size: Size, adjustment: boolean) {
     name: "Text", transform: {...defaultTransform(), position: staticProp(vec3(width * .3, height * .15))},
     components: [{type:"text", props: {text:"MAFTER #78", size: Math.round(height * .08)}}],
   });
-  if (adjustment) comp.objects.push({
+  if (fixture === "layer-raster") {
+    comp.objects[3]!.effects = [
+      {id:newObjectId(), type:"blur", enabled:true, props:{blurriness:staticProp(6)}},
+      {id:newObjectId(), type:"mosaic", enabled:true, props:{blockSize:staticProp(8)}},
+    ];
+  }
+  if (fixture === "mosaic") comp.objects.push({
     ...layer(4, {r:1,g:1,b:1,a:1}, "normal", .5, .5),
     name: "Mosaic adjustment", components: [], isAdjustment: true, adjustmentMode: "raster",
     effects: [{id:newObjectId(), type:"mosaic", enabled:true, props:{blockSize:staticProp(16)}}],
@@ -102,21 +110,26 @@ function diff(a: Uint8ClampedArray | undefined, b: Uint8ClampedArray) {
 function instrumentCanvas() {
   const proto = CanvasRenderingContext2D.prototype;
   const canvas = HTMLCanvasElement.prototype;
-  const get = proto.getImageData, blob = canvas.toBlob, data = canvas.toDataURL;
-  const stats = {readCalls:0, readBytes:0, encodeCalls:0};
+  const get = proto.getImageData, put = proto.putImageData, blob = canvas.toBlob, data = canvas.toDataURL;
+  const stats = {readCalls:0, readBytes:0, writeCalls:0, writeBytes:0, encodeCalls:0};
   proto.getImageData = function(...args: Parameters<typeof get>) {
     stats.readCalls++;
     stats.readBytes += Math.abs(args[2] * args[3]) * 4;
     return get.apply(this,args);
   };
+  proto.putImageData = function(this: CanvasRenderingContext2D, ...args: Parameters<typeof put>) {
+    stats.writeCalls++;
+    stats.writeBytes += args[0].data.byteLength;
+    return Reflect.apply(put, this, args);
+  } as typeof put;
   canvas.toBlob = function(...args: Parameters<typeof blob>) { stats.encodeCalls++; return blob.apply(this,args); };
   canvas.toDataURL = function(...args: Parameters<typeof data>) { stats.encodeCalls++; return data.apply(this,args); };
-  return {stats, restore() {proto.getImageData=get; canvas.toBlob=blob; canvas.toDataURL=data;}};
+  return {stats, restore() {proto.getImageData=get; proto.putImageData=put; canvas.toBlob=blob; canvas.toDataURL=data;}};
 }
 
-async function runMode(mode: Mode, size: Size, adjustment: boolean) {
+async function runMode(mode: Mode, size: Size, fixture: Fixture) {
   setup(mode);
-  const {project, comp} = makeFixture(size, adjustment);
+  const {project, comp} = makeFixture(size, fixture);
   const ctx = await createCompFrameCaptureContext(project, comp.id, new MemoryFs(), {textQuality:"precise"});
   const bg = "rgba(31,26,41,1)";
   const samples = [];
@@ -135,7 +148,7 @@ async function runMode(mode: Mode, size: Size, adjustment: boolean) {
     return {canvas, resolveMs:t1-t0, renderFlushMs:t2-t1, compositeMs:performance.now()-t2};
   };
   let glStart = 0;
-  const api = {readCalls:0, readBytes:0, encodeCalls:0};
+  const api = {readCalls:0, readBytes:0, writeCalls:0, writeBytes:0, encodeCalls:0};
   try {
     await render(0);
     wg.resetWebGpuCompositorStats(); nc.resetNativeCaptureStats();
@@ -178,29 +191,29 @@ async function run() {
   results.textContent="";
   const size = select.value as Size;
   const report: {version:string; timestamp:string; size:Size; dimensions:readonly number[]; userAgent:string; adapter:unknown; rows:unknown[]} = {
-    version:"issue78-v1",timestamp:new Date().toISOString(),size,dimensions:SIZES[size],
+    version:"issue78-v2",timestamp:new Date().toISOString(),size,dimensions:SIZES[size],
     userAgent:navigator.userAgent,adapter:null,rows:[],
   };
   try {
     const adapter = await navigator.gpu?.requestAdapter();
     report.adapter = adapter ? {vendor:adapter.info.vendor,architecture:adapter.info.architecture,device:adapter.info.device,
       description:adapter.info.description,isFallbackAdapter:adapter.info.isFallbackAdapter} : null;
-    for (const adjustment of [false,true]) {
+    for (const fixture of FIXTURES) {
       const refs = new Map<Mode, Map<number,Uint8ClampedArray>>();
       for (const mode of MODES) {
-        status.textContent = (adjustment?"Mosaic":"Blend")+" / "+mode+" …";
+        status.textContent = fixture+" / "+mode+" …";
         await tick();
         try {
-          const {pixels,metrics} = await runMode(mode,size,adjustment);
+          const {pixels,metrics} = await runMode(mode,size,fixture);
           if ((mode==="cpu" || mode==="cpu-native") && metrics.backendVerified && metrics.nonUniform) refs.set(mode,pixels);
           const parity = [...pixels].map(([frame,p]) => ({
             frame, vsCpu:diff(refs.get("cpu")?.get(frame),p), vsCpuNative:diff(refs.get("cpu-native")?.get(frame),p),
           }));
           const pass = metrics.nonUniform && metrics.backendVerified && parity.every(p=>p.vsCpu?.pass);
-          report.rows.push({fixture:adjustment?"mosaic":"blend",mode,status:!metrics.nonUniform?"EMPTY":!metrics.backendVerified?"FALLBACK / UNSUPPORTED":pass?"PASS":"DIFF",...metrics,parity});
-        } catch (e) { report.rows.push({fixture:adjustment?"mosaic":"blend",mode,status:"ERROR",error:String(e)}); }
+          report.rows.push({fixture,mode,status:!metrics.nonUniform?"EMPTY":!metrics.backendVerified?"FALLBACK / UNSUPPORTED":pass?"PASS":"DIFF",...metrics,parity});
+        } catch (e) { report.rows.push({fixture,mode,status:"ERROR",error:String(e)}); }
         const row = report.rows.at(-1) as {status:string};
-        results.textContent += (adjustment?"Mosaic":"Blend")+" / "+mode+": "+row.status+"\n";
+        results.textContent += fixture+" / "+mode+": "+row.status+"\n";
       }
     }
     status.textContent="計測終了 — JSON を保存して #78 に共有してください。";

@@ -3710,3 +3710,9 @@ GPT 5.6 指摘（ユーザー経由）を採用。`ImageAssetCache` の症状（
 - spec §27.14.1 → 独立 Vite benchmark（GPU modes 7 × 2 fixtures × 3 解像度選択、実績・画素差・JSON）→ branch 限定 preview workflow。runtime / schema / INV / project.json / production は不変。
 - ローカル: tsc、Vite build、directSolidCapture/nativeElementCapture/rasterCapture の 13 tests PASS。Chromium 実体がなく browser 起動不可、Playwright CDN はアクセス不可。CI smoke と実機計測は未確認。
 - Next: CI smoke の結果をチェック、preview を起動して 1080p / 4K と CPU-native 比較の JSON を #78 に集約。A0 の全体 timings / encode / nested / preview / PNG を追完してから B/C の変更へ。WebGPU を既定化しない。
+
+### 2027-01-01（Codex）— #78 A0/C1 通常レイヤー計測
+- 先行実機 smoke (Maxwell) 14/14 PASS、旧 Work Chromium 158 native capture 全8 fixture PASS（video worstMean .25、tol 3）、GPU filters 77/77 PASS。旧 WebGPU parity log は normal3d/blend15/mosaic/transparent の CPU-native maxAbs 0、readback maxAbs ≤2、強制 canvas/direct は software GPU device-lost/EMPTY/fallback。一部 fixture の完了証跡なし。実機性能合格にはしない。
+- §27.14.1 に先行追記、issue78-v2: blend/mosaic に text blur→raster mosaic fixture（layer-raster）を追加、Canvas2D putImageData 回数/byte を監視。診断 readback は除外、21行。既定 runtime / schema / INV / player 不変。
+- Work: npx tsc --noEmit、npx vite build --config vite.gpu-bench.config.ts、PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/tmp/chromium node verify-issue78-bench.mjs PASS。layer-raster CPU 3 samples read=4 calls/98,560 B、write=4 calls/98,560 B、encode=5。CPU/native CPU/GL/readback PASS、native-upload DIFF、forced canvas EMPTY/direct fallback。全21行の個別 PASS ではない。画像エンコード回数は toBlob/toDataURL API 観測値。
+- Next: 物理GPUの smoke/1080p/4K の layer-raster 追加計測、C1 共有 GL owner seam + generation guard の小PRを作る前に既知 native-upload DIFF を切り分ける。C1 resident path は未着手、A0/E1 encoder・nested 計測も未完。残量計測 API エラーのため今回は1単位で停止。

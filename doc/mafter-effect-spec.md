@@ -3364,6 +3364,10 @@ WebGPU/native の実績カウンタ、WebGL2 の増分、CPU Canvas API の読�
 解像度は 640×360 の smoke、1080p60、4K30 を選べる。調整 layer は別 fixture とし
 WebGPU 非対応の fallback を区別する。本体や本番 deploy に影響しない preview branch のみに配備する。
 これは A0/B2 の切り分け補助であり、動画 encode、全 effect、nested、実 GPU の速度合格は別途検証する。
+A0/C1 の境界計測として、通常の text layer に blur → raster mosaic を適用する fixture を追加する。
+既存2 fixture は維持し、Canvas2D putImageData の回数と入力バイト数も観測する。
+診断 readback を除外した frame 内 API 観測値であり、物理的な GPU 転送量ではない。
+CPU fixture の read/write が正数であることを回帰ゲートにし、C1 の前後比較基準とする。
 
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 

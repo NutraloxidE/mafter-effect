@@ -25,3 +25,8 @@
 - Native capture may be unavailable without browser support/flags. The mosaic route can intentionally select WebGL2; inspect counters, do not force WebGPU or loosen tolerance. Compare native against native reference only when that reference is verified. A0 must still cover WebCodecs encoder queue, actual output parity, nested mixed paths, resource lifetime.
 - Known prior Iris Xe result: WebGL2 1.1–4.7ms, WebGPU 5.5–26.2ms, direct 26.4–38.6ms; native vs foreignObject maxAbs 72. Do not claim a speedup until measured with same fixture/device.
 - Next agent: read #78 body and comments first, collect CI/real-device reports, fix any smoke failures on this branch, then extend A0. Preserve existing WebGL2 default until performance and pixel gates pass. Commit each phase and append exact commands/results/remaining tasks to progress.md.
+
+## 2027-01-01 continuation — issue78-v2
+- 実機 Maxwell smoke v1 14/14 PASS。Work Chromium 158 native capture 8/8 PASS、GPU filter 77/77 PASS。旧 WebGPU parity は一部完了証跡なし。software canvas EMPTY/direct fallback は別扱い。
+- 新 diagnostic fixture normal text layer blur→mosaic、Canvas2D writeCalls/writeBytes を追加。21 rows、CPU fixture の read/write >0 を smoke gate にした。Work typecheck/build/browser smoke PASS、layer-raster CPU read/write 各4回/98,560 B、encode 5回。CPU/native CPU/GL/readback PASS、native-upload DIFF（未調査）、canvas EMPTY/direct fallback。物理転送量ではない。
+- 次に実機 v2 を同じサイズで再計測し、native-upload DIFF の帰属を切り分け。C1 は同 compositor owner と generation guard を含む小PR、CPU bridge baseline を維持し、eligible resident path の中間 API calls=0 を比較する。C1 本体・1080p/4K・nested/encoder baseline は未完。production は変えない。

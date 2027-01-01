@@ -31,13 +31,18 @@ try {
   await page.locator("#download").click();
   const download = await event;
   const report = JSON.parse(await readFile(await download.path(), "utf8"));
-  assert.equal(report.rows.length, 14);
+  assert.equal(report.version, "issue78-v2");
+  assert.equal(report.rows.length, 21);
   assert.deepEqual(errors, []);
   for (const row of report.rows.filter(r => r.mode === "cpu")) {
     assert.equal(row.status, "PASS", JSON.stringify(row));
     assert.equal(row.samples.length, 3);
   }
-  assert.equal(report.rows.filter(r => r.mode === "cpu").length, 2);
+  assert.equal(report.rows.filter(r => r.mode === "cpu").length, 3);
+  const raster = report.rows.find(r => r.fixture === "layer-raster" && r.mode === "cpu");
+  assert.ok(raster.canvasApi.readCalls > 0 && raster.canvasApi.readBytes > 0, "raster fixture must exercise CPU readback");
+  assert.ok(raster.canvasApi.writeCalls > 0 && raster.canvasApi.writeBytes > 0, "raster fixture must exercise putImageData");
+  console.log("Layer raster CPU API baseline:", raster.canvasApi);
   console.log(report.rows.map(r => `${r.fixture}/${r.mode}: ${r.status}`).join("\n"));
   console.log("PASS — page execution, CPU references, JSON download; GPU parity is diagnostic");
 } finally {
