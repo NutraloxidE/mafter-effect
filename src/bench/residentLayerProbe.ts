@@ -1,6 +1,7 @@
 import { WebGl2Compositor, renderResidentLayer, type ResidentLayerLease } from "../runtime/compositor/WebGL2Compositor";
 import { applyEffectsOnGpu } from "../runtime/compositor/gpuFilterBuffer";
-import { canvasToRasterBuffer, rasterBufferToCanvas } from "../runtime/pixelSort";
+import { applyFilterChainToBuffer } from "../runtime/effectRaster";
+import { blockAverage, canvasToRasterBuffer, rasterBufferToCanvas } from "../runtime/pixelSort";
 import type { ResolvedEffect } from "../runtime/resolved";
 
 function requireCheck(ok: unknown, message: string): asserts ok {
@@ -40,10 +41,10 @@ export async function runResidentLayerProbe() {
   const bg = "#203040";
   const srcA = source(false), srcB = source(true);
   const reference = (src: HTMLCanvasElement) => {
-    const result = applyEffectsOnGpu(canvasToRasterBuffer(src), effects, {w,h,frame:0});
+    const result = applyEffectsOnGpu(canvasToRasterBuffer(src), effects.slice(0,1), {w,h,frame:0});
     requireCheck(result, "legacy GPU bridge unavailable");
     const compositor = new WebGl2Compositor(w,h,bg);
-    compositor.drawLayer(rasterBufferToCanvas(result), "normal");
+    compositor.drawLayer(rasterBufferToCanvas(blockAverage(result,4)), "normal");
     return compositor.finish();
   };
   try {
@@ -63,6 +64,7 @@ export async function runResidentLayerProbe() {
       const b = renderResidentLayer(srcB,effects,0);
       requireCheck(b, "lease B allocation failed"); leases.push(b);
       requireCheck(!renderResidentLayer(srcA,[{...effects[0]!,type:"pixelSorter"}],0), "unsupported chain accepted");
+      requireCheck(!renderResidentLayer(srcA,[{type:"mosaic",enabled:true,props:{blockSize:33}}],0), "large exact block accepted");
       const oversize = document.createElement("canvas");
       oversize.width = oversize.height = 8192;
       requireCheck(!renderResidentLayer(oversize,effects,0), "resident budget exceeded");
@@ -112,4 +114,55 @@ export async function runResidentLayerProbe() {
     for (const lease of leases) lease.release();
     g.__mafterGpuFilters=old;
   }
+}
+
+// Isolate differences using the identical captured source for all stages (diagnostic readback only).
+export async function runResidentStageProbe(captured: HTMLCanvasElement) {
+  const g=globalThis as {__mafterGpuFilters?:boolean};
+  const old=g.__mafterGpuFilters;
+  const w=captured.width,h=captured.height;
+  const blur:ResolvedEffect={type:"blur",enabled:true,props:{blurriness:6}};
+  const mosaic:ResolvedEffect={type:"mosaic",enabled:true,props:{blockSize:8}};
+  const input=canvasToRasterBuffer(captured);
+  const toCanvas=rasterBufferToCanvas;
+  const opaque=(src:HTMLCanvasElement)=>{
+    const c=document.createElement("canvas"); c.width=src.width;c.height=src.height;
+    const ctx=c.getContext("2d")!;
+    ctx.fillStyle="#1f1a29";ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(src,0,0);
+    return c;
+  };
+  const diff=(a:HTMLCanvasElement,b:HTMLCanvasElement)=>({rgba:compare(a,b),opaque:compare(opaque(a),opaque(b))});
+  const resident=(source:HTMLCanvasElement,effects:ResolvedEffect[])=>{
+    const lease=renderResidentLayer(source,effects,0);
+    requireCheck(lease,"stage resident allocation failed");
+    let comp:WebGl2Compositor|null=null;
+    try {comp=new WebGl2Compositor(source.width,source.height,"transparent");requireCheck(comp.drawResidentLayer(lease),"stage draw failed");return comp.finish();}
+    finally {if(comp) WebGl2Compositor.releaseLock();lease.release();}
+  };
+  try {
+    g.__mafterGpuFilters=false;
+    const cssBlur=await applyFilterChainToBuffer(input,w,h,"blur(6px)",[],
+      {fxLayerW:w,fxLayerH:h,fxMaxDisplaceScale:0,fxUseBackdropDisplace:false},{list:[blur],frame:0});
+    const cpuMosaic=blockAverage(input,8);
+    const cpuChain=blockAverage(cssBlur,8);
+    g.__mafterGpuFilters=true;
+    const bridgeBlur=applyEffectsOnGpu(input,[blur],{w,h,frame:0});
+    requireCheck(bridgeBlur,"legacy blur unavailable");
+    const legacyChain=blockAverage(bridgeBlur,8);
+    const residentBlur=resident(captured,[blur]);
+    const residentMosaic=resident(captured,[mosaic]);
+    const residentChain=resident(captured,[blur,mosaic]);
+    const isolatedMosaic=resident(toCanvas(bridgeBlur),[mosaic]);
+    const colored=source(false);
+    const coloredMosaic=resident(colored,[mosaic]);
+    return {status:"COMPLETE",width:w,height:h,comparisons:{
+      mosaicColoredVsCpu:diff(coloredMosaic,toCanvas(blockAverage(canvasToRasterBuffer(colored),8))),
+      blurVsCss:diff(residentBlur,toCanvas(cssBlur)),
+      blurVsLegacyGpu:diff(residentBlur,toCanvas(bridgeBlur)),
+      mosaicVsCpu:diff(residentMosaic,toCanvas(cpuMosaic)),
+      chainVsCssCpu:diff(residentChain,toCanvas(cpuChain)),
+      chainVsGpuCpu:diff(residentChain,toCanvas(legacyChain)),
+      mosaicOnSameBlurVsCpu:diff(isolatedMosaic,toCanvas(legacyChain)),
+    }};
+  } finally {g.__mafterGpuFilters=old;}
 }

@@ -594,7 +594,8 @@ export function renderResidentLayer(
   const bytes = w * h * 4;
   if ((residentBytes.get(s) ?? 0) + bytes > RESIDENT_LAYER_LIMIT) return null;
   const ops = gpuFilterOps(effects, { w, h, frame, layerOpacity });
-  if (!ops?.length) return null;
+  if (!ops?.length || ops.some(op => op.kind === "average" && op.block > 32)) return null;
+  const exactOps = ops.map(op => op.kind === "average" ? { ...op, straightExact: true } : op);
   const { gl } = s;
   let input: WebGLTexture | null = null;
   let result: WebGLTexture | null = null;
@@ -614,7 +615,7 @@ export function renderResidentLayer(
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, result, 0);
     if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) return null;
     s.filters ??= new GpuFilterRunner(gl, (vs, fs) => linkProgram(gl, vs, fs));
-    s.filters.run(ops, { tex: input, w, h }, fbo);
+    s.filters.run(exactOps, { tex: input, w, h }, fbo);
     if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) return null;
 
     const texture = result;

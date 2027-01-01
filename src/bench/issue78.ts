@@ -1,4 +1,5 @@
-import { runResidentLayerProbe } from "./residentLayerProbe";
+import { runRasterGenerationProbe } from "./rasterGenerationProbe";
+import { runResidentLayerProbe, runResidentStageProbe } from "./residentLayerProbe";
 import { createProject } from "../core/createProject";
 import { newObjectId } from "../core/ids";
 import { defaultTransform, staticProp, vec3 } from "../core/props";
@@ -220,6 +221,41 @@ async function run() {
     userAgent:navigator.userAgent,adapter:null,selection,rows:[],
   };
   try {
+    if (query.get("generation") === "1") {
+      setup("cpu",false);
+      g.__mafterResidentLayer=false;
+      const result=await runRasterGenerationProbe(async adjustment => {
+        const {project,comp}=makeFixture("smoke",adjustment?"mosaic":"layer-raster");
+        const ctx=await createCompFrameCaptureContext(project,comp.id,new MemoryFs(),{textQuality:"precise"});
+        if(adjustment) ctx.renderer.setPreviewRenderOptions({exportCompositeMode:false,exportVideoStep:false});
+        return {renderer:ctx.renderer,scene:frame=>resolve(comp,frame,{expressions:ctx.evaluator}),
+          target:comp.objects.at(-1)!.id,dispose:ctx.dispose};
+      });
+      report.rows.push(result);
+      results.textContent=JSON.stringify(result,null,2);
+      status.textContent="計測終了 — generation";
+      return;
+    }
+    if (query.get("stages") === "1") {
+      setup("cpu",false);
+      g.__mafterResidentLayer=false;
+      const {project,comp}=makeFixture("smoke","layer-raster");
+      const ctx=await createCompFrameCaptureContext(project,comp.id,new MemoryFs(),{textQuality:"precise"});
+      try {
+        // Capture the actual fixture source once, before any filter or raster processing.
+        const hooks=ctx.renderer as unknown as {captureLayerContent(entry:unknown,w:number,h:number):Promise<HTMLCanvasElement>};
+        const capture=hooks.captureLayerContent.bind(hooks);
+        let captured:HTMLCanvasElement|undefined;
+        hooks.captureLayerContent=async(entry,w,h)=>{const c=await capture(entry,w,h);captured=c;return c;};
+        ctx.renderer.renderFrame(resolve(comp,0,{expressions:ctx.evaluator}),0);
+        await ctx.renderer.flushRasterEffects();
+        if(!captured) throw new Error("stage fixture capture missing");
+        const result=await runResidentStageProbe(captured);
+        report.rows.push(result);results.textContent=JSON.stringify(result,null,2);
+        status.textContent="計測終了 — stages";
+      } finally {ctx.dispose();}
+      return;
+    }
     if (query.get("resident") === "1") {
       const result = await runResidentLayerProbe();
       report.rows.push(result);

@@ -78,6 +78,25 @@ try {
   assert.ok(layer.canvasApi.writeCalls < layerReport.rows[0].canvasApi.writeCalls);
   assert.deepEqual(errors, []);
   console.log("Resident normal layer:", layer.status, JSON.stringify({residentLayer:layer.residentLayer,canvasApi:layer.canvasApi,parity:layer.parity}));
+  for (const probe of ["generation","stages"]) {
+    await page.goto(`http://127.0.0.1:${server.address().port}/gpu-bench.html?autorun=1&${probe}=1`);
+    await page.waitForFunction(() => /計測終了|中断/.test(document.querySelector("#status")?.textContent ?? ""), {}, {timeout:180000});
+    const probeStatus=await page.locator("#status").textContent();
+    assert.ok(probeStatus.includes("計測終了"),probeStatus);
+    const probeEvent=page.waitForEvent("download");
+    await page.locator("#download").click();
+    const probeReport=JSON.parse(await readFile(await (await probeEvent).path(),"utf8"));
+    assert.equal(probeReport.rows[0].status,probe==="generation"?"PASS":"COMPLETE");
+    if(probe==="generation") assert.equal(probeReport.rows[0].cases.length,6);
+    else {
+      for (const name of ["blurVsLegacyGpu","mosaicVsCpu","mosaicColoredVsCpu","chainVsGpuCpu","mosaicOnSameBlurVsCpu"]) {
+        const c=probeReport.rows[0].comparisons[name];
+        assert.ok(c.opaque.maxAbs<=3, name+": "+JSON.stringify(c));
+      }
+    }
+    console.log(probe+":",JSON.stringify(probeReport.rows[0]));
+  }
+  assert.deepEqual(errors, []);
   console.log("PASS — page execution, CPU references, JSON download; GPU parity is diagnostic");
 } finally {
   await browser?.close();

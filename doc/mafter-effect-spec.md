@@ -3387,6 +3387,18 @@ readback=1 の場合だけ native-upload/direct の出力選択を readback に�
 - 各 entry の request token は同じ key に戻っても新世代を発行。root/entry identity、resource epoch、mode epoch を照合し、通常 layer の同一 pending key のみ coalesce する。調整は描画ごとに新世代（背面依存）。await 前後、cache put、表示、例外処理で古い依頼を落とす。legacy cache の内容契約は維持。
 - `globalThis.__mafterResidentLayer = true` の試験フラグで、通常 layer の raster section が mosaic のみの場合、pre/raster/baked post の全 list を同 owner GPU runner に委譲する。未対応 chain、owner busy/loss は従来経路。成功時は stable canvas snapshot を作り lease release、CPU buffer cache/visibility scan を通さない。post CSS が残る場合は従来の presentation を保持。source capture 自体は従来経路（PNG/DOM capture を含み得る）。黒/透明の判定差・高速再生・CPU reference parity・実機は後続検収、既定 OFF。
 
+### §27.14.4 #78 C1b — 検収用 stage / generation probe
+
+- 同一 source で blur のみ、mosaic のみ、blur→mosaic を CPU 参照/legacy GPU pre-filter bridge/同 owner resident output と比較する。透明 RGBA と不透明背景合成を別集計し、診断 readback は production counters と混ぜない。差の閾値は変更しない。
+- DomRenderer を実際に mount し、capture / cache / adjustment settle の await をテストだけで遅延させ、A→B→A・旧 job reject・entry/renderer dispose・export mode change を検査する。旧 job は present/clear/cache put しないこと、最新 job は flush 時に確定していることを検査。実際の高速再生の starvation 検収は別途必要。
+- 2027-01-01 提供された Maxwell 640×360 の normal layer A/B は maxAbs1 (3 frames)、read/write 0、adopted2/fallback0、p50 21.9→17.7ms。Work SwiftShader DIFF は別環境の診断として維持し、全体または4K性能への外挿は禁止。
+
+### §27.14.5 #78 C1b — resident Mosaic の CPU parity
+
+- 既存 GPU average shader は premultiplied RGB の近似サンプリング（従来 adjustment GPU 用）。通常 layer の正準 CPU blockAverage は straight RGBA の全 texel 平均・各 channel の整数丸め。前者を通常 layer に流用すると、特に透明な文字/図形で異なる絵になる。
+- resident job の `average` は専用の straight exact pass を選び、premultiplied RGBA8 から 8bit straight を復元→実際の block 全 texel（端部分を clamp）を集計→RGBA 各 channel を 8bit 丸め→premultiply して既存 blocks pass で展開する。初期対応 block ≤32、超過は null で legacy fallback。従来 GPU adjustment/bridge の average と既存 schema は変更しない。GPU blur と CSS blur の別差分は検収を継続、既定 OFF。
+- 同一 captured source の mosaic-only と GPU blur→CPU mosaic を正準参照にする。旧 approximate bridge との差は診断記録し、同じ式でないため今後の gate にはしない。旧 bridge の既存経路は別途 regression 維持。
+
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 
 §27.4 の 2 モードを実装するための変更点（spec 確定済み・Cursor 主導）。**先に spec（本節）、次に実装**の順を守る。
