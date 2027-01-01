@@ -3704,3 +3704,9 @@ GPT 5.6 指摘（ユーザー経由）を採用。`ImageAssetCache` の症状（
 - 実機（Iris Xe）の結果: `ERR_BLOB_OUT_OF_MEMORY` は 0 回。ただし写しの途中で再生が始まると重い回があった。
 - 追加対応: 写しを Worker（`src/fs/mediaCache.worker.ts`）に移し、動画は 1 本ずつ出す。読み込み中はプレビューに表示する。クラウドで写しの無い状態から開いてすぐ再生すると、変更前は 14 秒たっても動画が 1 本も出ず、変更後は録画が 4.7 秒、4K が 12.6 秒で出た（各 1 回）。
 - 未確認: Worker 化したあとの実機。実機で遅かった回は PC の混み具合（CPU 73〜100%）も疑われ、写しだけが原因とは言えない。
+
+### 2027-01-01（Codex）— #78 統合 GPU 高速化 A0/B2 実機ベンチ
+- Branch `issue-78-gpu-bench` (main ac56c718), existing phase2 branch untouched. [引き継ぎ](doc/cloudplan/issue-78-handoff.md) を先に読む。
+- spec §27.14.1 → 独立 Vite benchmark（GPU modes 7 × 2 fixtures × 3 解像度選択、実績・画素差・JSON）→ branch 限定 preview workflow。runtime / schema / INV / project.json / production は不変。
+- ローカル: tsc、Vite build、directSolidCapture/nativeElementCapture/rasterCapture の 13 tests PASS。Chromium 実体がなく browser 起動不可、Playwright CDN はアクセス不可。CI smoke と実機計測は未確認。
+- Next: CI smoke の結果をチェック、preview を起動して 1080p / 4K と CPU-native 比較の JSON を #78 に集約。A0 の全体 timings / encode / nested / preview / PNG を追完してから B/C の変更へ。WebGPU を既定化しない。

@@ -1,0 +1,223 @@
+import { createProject } from "../core/createProject";
+import { newObjectId } from "../core/ids";
+import { defaultTransform, staticProp, vec3 } from "../core/props";
+import type { BlendMode, RGBA, SceneObject } from "../core/schema";
+import { MemoryFs } from "../fs/MemoryFs";
+import { registerBuiltinComponents } from "../runtime/builtinComponents";
+import { registerBuiltinEffects } from "../runtime/builtinEffects";
+import { createCompFrameCaptureContext } from "../runtime/compFrameCapture";
+import { compositeExportFrame } from "../runtime/exportComposite";
+import { resolve } from "../runtime/resolve";
+import * as wg from "../runtime/compositor/WebGpuCompositor";
+import * as nc from "../runtime/nativeElementCapture";
+
+registerBuiltinComponents();
+registerBuiltinEffects();
+const MODES = ["cpu", "cpu-native", "webgl2", "webgpu-canvas", "webgpu-readback", "native-upload", "direct"] as const;
+type Mode = typeof MODES[number];
+const SIZES = { smoke: [640, 360, 30], "1080": [1920, 1080, 60], "4k": [3840, 2160, 30] } as const;
+type Size = keyof typeof SIZES;
+const g = globalThis as typeof globalThis & {
+  __mafterGpuCompositor?: boolean;
+  __mafterWebGpuCompositor?: boolean;
+  __mafterNativeCapture?: boolean;
+  __mafterWebGpuDirectInput?: boolean;
+  __mafterWebGpuOutput?: "canvas" | "readback";
+  __mafterGpuCompositorFrames?: number;
+};
+const button = document.querySelector<HTMLButtonElement>("#run")!;
+const download = document.querySelector<HTMLButtonElement>("#download")!;
+const select = document.querySelector<HTMLSelectElement>("#size")!;
+const status = document.querySelector<HTMLElement>("#status")!;
+const results = document.querySelector<HTMLElement>("#results")!;
+const tick = () => new Promise<void>(r => setTimeout(r, 0));
+
+function makeFixture(size: Size, adjustment: boolean) {
+  const [width, height, fps] = SIZES[size];
+  const project = createProject({ width, height, fps, durationSeconds: 1 });
+  const comp = project.compositions[0]!;
+  if (comp.kind !== "timeline") throw new Error("Expected timeline");
+  comp.background = { r: .12, g: .1, b: .16, a: 1 };
+  const layer = (z: number, color: RGBA, blendMode: BlendMode, x: number, y: number): SceneObject => {
+    const start = vec3(width * x, height * y, 0);
+    return {
+      id: newObjectId(), name: "Solid " + z, parent: null, zOrder: z, enabled: true, inPoint: 0, outPoint: fps - 1,
+      transform: { ...defaultTransform(), anchor: staticProp(vec3(width * .17, height * .2)),
+        position: { value: start, keyframes: [{ frame: 0, value: start, easing: { type: "linear" } },
+          { frame: fps - 1, value: vec3(start.x + width * .1, start.y, 0), easing: { type: "linear" } }] } },
+      opacity: staticProp(1), blendMode,
+      components: [{type: "solid", props: { color: staticProp(color), size: staticProp(vec3(width * .34, height * .4)) }}],
+    };
+  };
+  comp.objects = [
+    layer(0, {r:.85,g:.35,b:.2,a:1}, "normal", .35, .4),
+    layer(1, {r:.25,g:.9,b:.65,a:.7}, "multiply", .50, .50),
+    layer(2, {r:.7,g:.2,b:.9,a:.8}, "screen", .59, .6),
+  ];
+  comp.objects.push({
+    ...layer(3, {r:1,g:1,b:1,a:1}, "normal", .5, .25),
+    name: "Text", transform: {...defaultTransform(), position: staticProp(vec3(width * .3, height * .15))},
+    components: [{type:"text", props: {text:"MAFTER #78", size: Math.round(height * .08)}}],
+  });
+  if (adjustment) comp.objects.push({
+    ...layer(4, {r:1,g:1,b:1,a:1}, "normal", .5, .5),
+    name: "Mosaic adjustment", components: [], isAdjustment: true, adjustmentMode: "raster",
+    effects: [{id:newObjectId(), type:"mosaic", enabled:true, props:{blockSize:staticProp(16)}}],
+  });
+  return { project, comp };
+}
+
+function setup(mode: Mode) {
+  wg.__disposeWebGpuCompositor();
+  g.__mafterGpuCompositor = mode !== "cpu" && mode !== "cpu-native";
+  g.__mafterWebGpuCompositor = mode.startsWith("webgpu") || mode === "native-upload" || mode === "direct";
+  g.__mafterNativeCapture = ["cpu-native", "native-upload", "direct"].includes(mode) ? undefined : false;
+  g.__mafterWebGpuDirectInput = mode === "direct" ? undefined : false;
+  g.__mafterWebGpuOutput = mode === "webgpu-canvas" ? "canvas" : mode === "webgpu-readback" ? "readback" : undefined;
+}
+
+function read(canvas: HTMLCanvasElement) {
+  const c = document.createElement("canvas");
+  c.width = canvas.width; c.height = canvas.height;
+  const ctx = c.getContext("2d", {willReadFrequently: true})!;
+  ctx.drawImage(canvas, 0, 0);
+  return ctx.getImageData(0, 0, c.width, c.height).data;
+}
+
+function diff(a: Uint8ClampedArray | undefined, b: Uint8ClampedArray) {
+  if (!a || a.length !== b.length) return null;
+  let maxAbs = 0, total = 0, over = 0;
+  for (let i = 0; i < a.length; i += 4) {
+    let px = 0;
+    for (let c = 0; c < 4; c++) {
+      const d = Math.abs(a[i+c]! - b[i+c]!);
+      total += d; maxAbs = Math.max(maxAbs, d); px = Math.max(px, d);
+    }
+    if (px > 3) over++;
+  }
+  const mean = total / a.length;
+  return {maxAbs, mean, overPixels:over, pass:maxAbs<=3 && mean<=.5};
+}
+
+function instrumentCanvas() {
+  const proto = CanvasRenderingContext2D.prototype;
+  const canvas = HTMLCanvasElement.prototype;
+  const get = proto.getImageData, blob = canvas.toBlob, data = canvas.toDataURL;
+  const stats = {readCalls:0, readBytes:0, encodeCalls:0};
+  proto.getImageData = function(...args: Parameters<typeof get>) {
+    stats.readCalls++;
+    stats.readBytes += Math.abs(args[2] * args[3]) * 4;
+    return get.apply(this,args);
+  };
+  canvas.toBlob = function(...args: Parameters<typeof blob>) { stats.encodeCalls++; return blob.apply(this,args); };
+  canvas.toDataURL = function(...args: Parameters<typeof data>) { stats.encodeCalls++; return data.apply(this,args); };
+  return {stats, restore() {proto.getImageData=get; canvas.toBlob=blob; canvas.toDataURL=data;}};
+}
+
+async function runMode(mode: Mode, size: Size, adjustment: boolean) {
+  setup(mode);
+  const {project, comp} = makeFixture(size, adjustment);
+  const ctx = await createCompFrameCaptureContext(project, comp.id, new MemoryFs(), {textQuality:"precise"});
+  const bg = "rgba(31,26,41,1)";
+  const samples = [];
+  const pixels = new Map<number, Uint8ClampedArray>();
+  const frames = [0, Math.floor(comp.fps/3), Math.floor(comp.fps*2/3)];
+  const render = async (frame: number) => {
+    const t0 = performance.now();
+    const scene = resolve(comp, frame, {expressions:ctx.evaluator});
+    const t1 = performance.now();
+    ctx.renderer.renderFrame(scene,frame);
+    await ctx.renderer.flushRasterEffects();
+    await ctx.renderer.flushVideoFrames(4000);
+    await tick();
+    const t2 = performance.now();
+    const canvas = await compositeExportFrame(ctx.renderer, ctx.nw, ctx.nh, ctx.nw, ctx.nh, bg);
+    return {canvas, resolveMs:t1-t0, renderFlushMs:t2-t1, compositeMs:performance.now()-t2};
+  };
+  let glStart = 0;
+  const api = {readCalls:0, readBytes:0, encodeCalls:0};
+  try {
+    await render(0);
+    wg.resetWebGpuCompositorStats(); nc.resetNativeCaptureStats();
+    glStart = g.__mafterGpuCompositorFrames ?? 0;
+    for (const frame of frames) {
+      if (document.hidden) throw new Error("Tab hidden; rerun in foreground.");
+      const monitor = instrumentCanvas();
+      let sample;
+      try { sample = await render(frame); }
+      finally { monitor.restore(); for (const k of Object.keys(api) as (keyof typeof api)[]) api[k] += monitor.stats[k]; }
+      const t = performance.now();
+      pixels.set(frame, read(sample.canvas));
+      samples.push({frame, resolveMs:sample.resolveMs, renderFlushMs:sample.renderFlushMs, compositeMs:sample.compositeMs, diagnosticReadMs:performance.now()-t});
+    }
+    const webgpu = wg.getWebGpuCompositorStats(), native = nc.getNativeCaptureStats();
+    const glFrames = (g.__mafterGpuCompositorFrames ?? 0) - glStart;
+    const expected = mode === "cpu" ? webgpu.frames===0 && glFrames===0 && native.hits===0
+      : mode === "cpu-native" ? native.hits>0 && webgpu.frames===0 && glFrames===0
+      : mode === "webgl2" ? glFrames>0 && webgpu.frames===0
+      : webgpu.frames===frames.length && (mode === "webgpu-canvas" ? webgpu.readbackFrames===0 && webgpu.elementUploads===0 && webgpu.output==="canvas"
+        : mode === "webgpu-readback" ? webgpu.readbackFrames===frames.length && webgpu.elementUploads===0
+        : mode === "direct" ? webgpu.elementUploads>0 : native.hits>0 && webgpu.elementUploads===0);
+    const timings = samples.map(s => s.resolveMs + s.renderFlushMs + s.compositeMs).sort((a,b)=>a-b);
+    const p = (fraction:number) => timings[Math.ceil(timings.length*fraction)-1]!;
+    const nonUniform = [...pixels.values()].every(data => {
+      for (let i=4; i<data.length; i+=4) {
+        if (data[i]!==data[0] || data[i+1]!==data[1] || data[i+2]!==data[2] || data[i+3]!==data[3]) return true;
+      }
+      return false;
+    });
+    return {pixels, metrics:{samples,p50Ms:p(.5),p95Ms:p(.95),nonUniform,webgpu,native,glFrames,canvasApi:api,backendVerified:expected,
+      // API calls are not proof of physical transfers; WebGPU RGBA lower bound excludes row padding.
+      webgpuReadbackBytesLowerBound:webgpu.readbackFrames*ctx.nw*ctx.nh*4}};
+  } finally { ctx.dispose(); }
+}
+
+let json = "";
+async function run() {
+  button.disabled=true; select.disabled=true; download.disabled=true;
+  results.textContent="";
+  const size = select.value as Size;
+  const report: {version:string; timestamp:string; size:Size; dimensions:readonly number[]; userAgent:string; adapter:unknown; rows:unknown[]} = {
+    version:"issue78-v1",timestamp:new Date().toISOString(),size,dimensions:SIZES[size],
+    userAgent:navigator.userAgent,adapter:null,rows:[],
+  };
+  try {
+    const adapter = await navigator.gpu?.requestAdapter();
+    report.adapter = adapter ? {vendor:adapter.info.vendor,architecture:adapter.info.architecture,device:adapter.info.device,
+      description:adapter.info.description,isFallbackAdapter:adapter.info.isFallbackAdapter} : null;
+    for (const adjustment of [false,true]) {
+      const refs = new Map<Mode, Map<number,Uint8ClampedArray>>();
+      for (const mode of MODES) {
+        status.textContent = (adjustment?"Mosaic":"Blend")+" / "+mode+" …";
+        await tick();
+        try {
+          const {pixels,metrics} = await runMode(mode,size,adjustment);
+          if ((mode==="cpu" || mode==="cpu-native") && metrics.backendVerified && metrics.nonUniform) refs.set(mode,pixels);
+          const parity = [...pixels].map(([frame,p]) => ({
+            frame, vsCpu:diff(refs.get("cpu")?.get(frame),p), vsCpuNative:diff(refs.get("cpu-native")?.get(frame),p),
+          }));
+          const pass = metrics.nonUniform && metrics.backendVerified && parity.every(p=>p.vsCpu?.pass);
+          report.rows.push({fixture:adjustment?"mosaic":"blend",mode,status:!metrics.nonUniform?"EMPTY":!metrics.backendVerified?"FALLBACK / UNSUPPORTED":pass?"PASS":"DIFF",...metrics,parity});
+        } catch (e) { report.rows.push({fixture:adjustment?"mosaic":"blend",mode,status:"ERROR",error:String(e)}); }
+        const row = report.rows.at(-1) as {status:string};
+        results.textContent += (adjustment?"Mosaic":"Blend")+" / "+mode+": "+row.status+"\n";
+      }
+    }
+    status.textContent="計測終了 — JSON を保存して #78 に共有してください。";
+  } catch(e) {status.textContent="中断: "+String(e);}
+  finally {
+    wg.__disposeWebGpuCompositor();
+    json=JSON.stringify(report,null,2);
+    download.disabled=false; button.disabled=false; select.disabled=false;
+  }
+}
+button.onclick=()=>void run();
+download.onclick=()=>{
+  const url=URL.createObjectURL(new Blob([json],{type:"application/json"}));
+  const a=document.createElement("a"); a.href=url; a.download="mafter-issue78-"+select.value+".json"; a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
+const query=new URLSearchParams(location.search);
+if (Object.hasOwn(SIZES,query.get("size")??"")) select.value=query.get("size")!;
+status.textContent="テスト開始できます";
+if (query.get("autorun")==="1") void run();

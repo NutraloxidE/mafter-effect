@@ -1,0 +1,46 @@
+// Smoke only: physical GPU performance/parity must be measured in a foreground browser.
+import { chromium } from "playwright";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import assert from "node:assert/strict";
+
+const dir = join(process.cwd(), "dist-gpu-bench");
+const server = createServer(async (req, res) => {
+  try {
+    const name = new URL(req.url, "http://localhost").pathname.slice(1);
+    if (name.includes("..")) throw Error("invalid path");
+    const data = await readFile(join(dir, name));
+    res.setHeader("Content-Type", name.endsWith(".js") ? "text/javascript" : "text/html");
+    res.end(data);
+  } catch { res.writeHead(404).end(); }
+});
+await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+let browser;
+try {
+  browser = await chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
+    args: ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+  });
+  const page = await browser.newPage();
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  await page.goto(`http://127.0.0.1:${server.address().port}/gpu-bench.html?autorun=1`);
+  await page.waitForFunction(() => document.querySelector("#status")?.textContent?.includes("計測終了"), {}, {timeout:180000});
+  const event = page.waitForEvent("download");
+  await page.locator("#download").click();
+  const download = await event;
+  const report = JSON.parse(await readFile(await download.path(), "utf8"));
+  assert.equal(report.rows.length, 14);
+  assert.deepEqual(errors, []);
+  for (const row of report.rows.filter(r => r.mode === "cpu")) {
+    assert.equal(row.status, "PASS", JSON.stringify(row));
+    assert.equal(row.samples.length, 3);
+  }
+  assert.equal(report.rows.filter(r => r.mode === "cpu").length, 2);
+  console.log(report.rows.map(r => `${r.fixture}/${r.mode}: ${r.status}`).join("\n"));
+  console.log("PASS — page execution, CPU references, JSON download; GPU parity is diagnostic");
+} finally {
+  await browser?.close();
+  server.close();
+}

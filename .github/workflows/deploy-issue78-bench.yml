@@ -1,0 +1,29 @@
+name: Deploy issue 78 benchmark
+on:
+  push:
+    branches: [issue-78-gpu-bench]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preview:
+    if: github.ref == 'refs/heads/issue-78-gpu-bench'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      - run: npx tsc --noEmit
+      - run: npx vite build --config vite.gpu-bench.config.ts
+      - run: npx playwright install --with-deps chromium
+      - run: node verify-issue78-bench.mjs
+      - run: npx wrangler pages deploy dist-gpu-bench --project-name mafter-effect --branch issue-78-gpu-bench
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

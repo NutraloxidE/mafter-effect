@@ -3351,6 +3351,20 @@ MV リポジトリの「1 枚の絵に、画面 1 回ずつの shader pass を�
 - **検査**: `bench-gpu-filter-parity.mjs`（CSS/SVG 版との差を effect ごとの上限で判定）。
 - §5 の型・INV・`project.json` の形式は変えない。
 
+### §27.14.1 #78 実機切り分け用ベンチ（2027-01-01）
+
+本体の既定 backend を変える前に、独立した HTTPS ページで同一の
+`resolve → DomRenderer → compositeExportFrame` を計測する。
+ユーザーのプロジェクトや IndexedDB を参照せず、MemoryFs と生成 fixture のみ利用する。
+CPU / CPU-native / WebGL2 / WebGPU canvas / WebGPU readback / native-upload / direct
+を切り替え、warm-up を除いた frame の resolve、render/flush、composite、画素採取の時間、
+WebGPU/native の実績カウンタ、WebGL2 の増分、CPU Canvas API の読み戻し・PNG 化の観測値を JSON に保存する。
+画素採取は計測区間の外とし、CPU および CPU-native と比較する（maxAbs ≤3、mean ≤0.5）。
+要求 backend が未使用なら PASS とせず fallback/unsupported と明示する。
+解像度は 640×360 の smoke、1080p60、4K30 を選べる。調整 layer は別 fixture とし
+WebGPU 非対応の fallback を区別する。本体や本番 deploy に影響しない preview branch のみに配備する。
+これは A0/B2 の切り分け補助であり、動画 encode、全 effect、nested、実 GPU の速度合格は別途検証する。
+
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 
 §27.4 の 2 モードを実装するための変更点（spec 確定済み・Cursor 主導）。**先に spec（本節）、次に実装**の順を守る。
