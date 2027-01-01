@@ -25,6 +25,7 @@ import type { ExportChain } from "../exportComposite";
 import { hasEnabledLens } from "../effectRouting";
 import type { RasterCompositor } from "./RasterCompositor";
 import { GpuFilterRunner, gpuFilterOps } from "./gpuFilters";
+import type { ResolvedEffect } from "../resolved";
 import { TEXT_FRAGMENT_GLSL, TEXT_VERTEX_GLSL, gpuTextMode, recordGpuTextDraw, type GpuTextQuad } from "./gpuText";
 import { RetainedSourceCache, recordSourceUse } from "./retainedSourceCache";
 import { QUAD_FRAGMENT_GLSL, QUAD_VERTEX_GLSL, recordGpuQuadDraw, type GpuQuad } from "./gpuQuad";
@@ -564,6 +565,87 @@ export function canUseGpuFilters(effects: readonly { type: string; enabled: bool
   return s !== null && (flag === true || !s.software || hasEnabledLens(effects));
 }
 
+/** §27.14.2 C1: opaque lease; only the owning compositor can access its texture. */
+export interface ResidentLayerLease {
+  readonly width: number;
+  readonly height: number;
+  release(): void;
+}
+interface ResidentLayer {
+  owner: GlState;
+  texture: WebGLTexture;
+  bytes: number;
+}
+const residentLayers = new WeakMap<ResidentLayerLease, ResidentLayer>();
+const residentBytes = new WeakMap<GlState, number>();
+const RESIDENT_LAYER_LIMIT = 64 * 1024 * 1024;
+
+/** One synchronous job, separate result storage (never the runner's scratch texture). */
+export function renderResidentLayer(
+  source: HTMLCanvasElement,
+  effects: readonly ResolvedEffect[],
+  frame: number,
+  layerOpacity = 1,
+): ResidentLayerLease | null {
+  const { width: w, height: h } = source;
+  if (inUse || w <= 0 || h <= 0 || !canUseGpuFilters(effects)) return null;
+  const s = state;
+  if (!s || s.broken || s.gl.isContextLost() || Math.max(w, h) > s.maxTextureSize) return null;
+  const bytes = w * h * 4;
+  if ((residentBytes.get(s) ?? 0) + bytes > RESIDENT_LAYER_LIMIT) return null;
+  const ops = gpuFilterOps(effects, { w, h, frame, layerOpacity });
+  if (!ops?.length) return null;
+  const { gl } = s;
+  let input: WebGLTexture | null = null;
+  let result: WebGLTexture | null = null;
+  let fbo: WebGLFramebuffer | null = null;
+  inUse = true;
+  try {
+    gl.activeTexture(gl.TEXTURE0);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.disable(gl.DEPTH_TEST);
+    input = makeAccumTexture(gl, w, h);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    result = makeAccumTexture(gl, w, h);
+    fbo = gl.createFramebuffer();
+    if (!fbo) return null;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, result, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) return null;
+    s.filters ??= new GpuFilterRunner(gl, (vs, fs) => linkProgram(gl, vs, fs));
+    s.filters.run(ops, { tex: input, w, h }, fbo);
+    if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) return null;
+
+    const texture = result;
+    const lease: ResidentLayerLease = {
+      width: w, height: h,
+      release() {
+        if (!residentLayers.delete(lease)) return;
+        gl.deleteTexture(texture);
+        residentBytes.set(s, Math.max(0, (residentBytes.get(s) ?? 0) - bytes));
+      },
+    };
+    residentLayers.set(lease, { owner: s, texture, bytes });
+    residentBytes.set(s, (residentBytes.get(s) ?? 0) + bytes);
+    result = null; // ownership transferred to lease
+    return Object.freeze(lease);
+  } catch {
+    return null;
+  } finally {
+    try {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(input);
+      gl.deleteTexture(result);
+      s.filters?.releaseTargets();
+    } finally {
+      inUse = false;
+    }
+  }
+}
+
 /** WebGL2 backend が今このフレームで使えるか（context 準備 + 未使用）。 */
 export function canUseWebGl2Compositor(): boolean {
   if (inUse) return false;
@@ -624,6 +706,24 @@ export class WebGl2Compositor implements RasterCompositor {
     this.bindQuad(aPos, aUv);
     gl.enable(gl.BLEND);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  /** C1/C2 seam: full-frame normal blend, without uploading or reading back the resident result. */
+  drawResidentLayer(lease: ResidentLayerLease, mixed = false): boolean {
+    const layer = residentLayers.get(lease);
+    if (this.done || !layer || layer.owner !== this.s || this.s.broken || this.s.gl.isContextLost()
+      || lease.width !== this.nw || lease.height !== this.nh || (!mixed && this.blendUsed)) return false;
+    const { gl, program, aPos, aUv, uTex } = this.s;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, mixed ? this.ensureBlendInit().fbo[this.blendReadIdx]! : null);
+    gl.viewport(0, 0, this.nw, this.nh);
+    gl.useProgram(program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, layer.texture);
+    gl.uniform1i(uTex, 0);
+    this.bindQuad(aPos, aUv);
+    gl.enable(gl.BLEND);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    return !gl.isContextLost();
   }
 
   /**

@@ -1,3 +1,4 @@
+import { runResidentLayerProbe } from "./residentLayerProbe";
 import { createProject } from "../core/createProject";
 import { newObjectId } from "../core/ids";
 import { defaultTransform, staticProp, vec3 } from "../core/props";
@@ -208,6 +209,13 @@ async function run() {
     userAgent:navigator.userAgent,adapter:null,selection,rows:[],
   };
   try {
+    if (query.get("resident") === "1") {
+      const result = await runResidentLayerProbe();
+      report.rows.push(result);
+      results.textContent = JSON.stringify(result,null,2);
+      status.textContent = "計測終了 — resident seam";
+      return;
+    }
     const adapter = await navigator.gpu?.requestAdapter();
     report.adapter = adapter ? {vendor:adapter.info.vendor,architecture:adapter.info.architecture,device:adapter.info.device,
       description:adapter.info.description,isFallbackAdapter:adapter.info.isFallbackAdapter} : null;

@@ -3373,6 +3373,15 @@ readback=1 の場合だけ native-upload/direct の出力選択を readback に�
 差が閾値を超えた画素の comp-space bbox と実行設定も JSON に保存する。
 経路を絞った結果は全 mode の連続検証と別扱いにし、出力固定で差が消えても原因確定とはしない。
 
+### §27.14.2 #78 C1 — 同一 WebGL2 owner の resident layer seam（試験用）
+
+- capture 済み layer canvas と解決済み effect 列を synchronous な owner job に渡す。既存 GpuFilterRunner と同じ compositor の GlState を用い、GPU filter 未対応/無効、空/過大寸法、owner 使用中、context loss、上限超過では null を返す。別 GL context は作らない。
+- source は premultiplied RGBA8 / bottom-origin で一度 upload、全 ops は別 result FBO まで連続実行。結果 texture は runner scratch/accumulator から独立し、lease は owner を内部で検証する。生 GL/texture/framebuffer は公開しない。結果を release するまでは別 job や compositor frame が上書きしない。release は冪等、loss 後や旧 owner の lease は無効。
+- 初期 seam の resident allocation は owner ごと 64 MiB 上限（result の論理 byte、source/scratch は別）。C3 の全 cache 統合予算は未実装。GPU lock 内に await を持ち込まない。
+- 試験合成は comp-size premultiplied texture の normal blend（normal fast path / mixed accumulator）に限定、同一 owner を確認して直接 bind し再 upload しない。既存 DOM / export の dispatch・既定 backend は未変更。transform、overlay、generation guard、CPU fallback parity、実機速度は後続 C1/C2 gate。
+- 独立 browser probe で複数 lease の独立性、release、owner lock、別 frame 後の再利用、legacy GPU bridge との画素比較を検証。診断 readback は末尾だけ、最終出力以外の CPU pixel API はゼロを検査する。
+
+
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 
 §27.4 の 2 モードを実装するための変更点（spec 確定済み・Cursor 主導）。**先に spec（本節）、次に実装**の順を守る。

@@ -57,6 +57,15 @@ try {
   assert.equal(targeted.rows[0].parity[0].vsCpu.bbox, null);
   assert.deepEqual(errors, []);
   console.log("Targeted native-upload:", targeted.rows[2].status, JSON.stringify(targeted.rows[2].parity));
+  await page.goto(`http://127.0.0.1:${server.address().port}/gpu-bench.html?autorun=1&resident=1`);
+  await page.waitForFunction(() => document.querySelector("#status")?.textContent?.includes("計測終了") || document.querySelector("#status")?.textContent?.includes("中断"), {}, {timeout:180000});
+  const residentStatus = await page.locator("#status").textContent();
+  assert.ok(residentStatus.includes("計測終了"), residentStatus);
+  const residentEvent = page.waitForEvent("download");
+  await page.locator("#download").click();
+  const residentReport = JSON.parse(await readFile(await (await residentEvent).path(), "utf8"));
+  assert.equal(residentReport.rows[0].status, "PASS");
+  console.log("Resident seam:", JSON.stringify(residentReport.rows[0]));
   console.log("PASS — page execution, CPU references, JSON download; GPU parity is diagnostic");
 } finally {
   await browser?.close();
