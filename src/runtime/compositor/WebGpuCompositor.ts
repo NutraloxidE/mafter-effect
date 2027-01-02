@@ -32,6 +32,9 @@
 
 import { gpuFilterOps } from "./gpuFilters";
 import { ADJUSTMENT_FILTER_WGSL, ADJUSTMENT_UNIFORM_BYTES, webGpuAdjustmentPasses, webGpuComplexAdjustmentPlan } from "./webGpuAdjustmentFilters";
+import { pixelSortCapacity, pixelSortShader, pixelSortUniform } from "./webGpuPixelSorter";
+import { parsePixelSortParams } from "../pixelSortParams";
+import { isPixelSortIdentity } from "../pixelSort";
 import { gpuAdjustmentCapability } from "./gpuChainCapability";
 import type { BlendMode } from "../../core/schema";
 import type { ExportChain } from "../exportComposite";
@@ -283,6 +286,8 @@ interface GpuState {
   images: RetainedSourceCache<RetainedImage>;
   quad: QuadPass;
   adjustmentPipeline: GPURenderPipeline;
+  pixelSortPipeline: Promise<GPUComputePipeline | null> | null;
+  pixelSortCapacity: number;
   adjustmentParams: GPUBuffer[];
   adjustmentSampler: GPUSampler;
   mosaicDownPipeline: GPURenderPipeline;
@@ -330,6 +335,7 @@ export interface WebGpuCompositorStats {
   elementUploads: number;
   canvasUploads: number;
   adjustmentPasses: number;
+  pixelSortPasses: number;
   submits: number;
   readbackFrames: number;
   /** 完了を待たずに次へ進んだフレーム数。 */
@@ -347,7 +353,7 @@ export interface WebGpuCompositorStats {
 }
 
 const stats: WebGpuCompositorStats = {
-  frames: 0, directSurfaceFrames: 0, elementUploads: 0, canvasUploads: 0, adjustmentPasses: 0, submits: 0, readbackFrames: 0, deferredFrames: 0,
+  frames: 0, directSurfaceFrames: 0, elementUploads: 0, canvasUploads: 0, adjustmentPasses: 0, pixelSortPasses: 0, submits: 0, readbackFrames: 0, deferredFrames: 0,
   output: null, canvasProbeFailures: 0, uploadMs: 0, settleMs: 0, readbackMs: 0, finishMs: 0, failures: {},
 };
 
@@ -372,6 +378,7 @@ export function resetWebGpuCompositorStats(): void {
   stats.canvasUploads = 0;
   stats.submits = 0;
   stats.adjustmentPasses = 0;
+  stats.pixelSortPasses = 0;
   stats.readbackFrames = 0;
   stats.deferredFrames = 0;
   stats.uploadMs = 0;
@@ -431,7 +438,7 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
   if (!gpu || typeof document === "undefined") return null;
   const adapter = await gpu.requestAdapter();
   if (!adapter) return null;
-  const device = await adapter.requestDevice();
+  const device = await adapter.requestDevice({requiredLimits:{maxComputeWorkgroupStorageSize:Math.min(adapter.limits.maxComputeWorkgroupStorageSize,32768)}});
   let canvas: HTMLCanvasElement | null = null;
   let context: GPUCanvasContext | null = null;
   if (output === "canvas") {
@@ -467,6 +474,7 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
     pipeline(UNPREMULT_WGSL, "mafter-unpremult"),
     pipeline(FULLSCREEN_VS + ADJUSTMENT_FILTER_WGSL, "mafter-adjustment"),
   ]);
+  const sorterCapacity = pixelSortCapacity(device.limits.maxComputeWorkgroupStorageSize);
   const quad = await createQuadPass(device);
   const params = Array.from({ length: POOL_SIZE }, () =>
     device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
@@ -481,7 +489,7 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
 
   const s: GpuState = {
     device, output, canvas, context,
-    blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline, adjustmentPipeline, adjustmentParams, adjustmentSampler:device.createSampler({minFilter:"linear",magFilter:"linear",addressModeU:"clamp-to-edge",addressModeV:"clamp-to-edge"}),
+    blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline, adjustmentPipeline, pixelSortPipeline:null, pixelSortCapacity:sorterCapacity, adjustmentParams, adjustmentSampler:device.createSampler({minFilter:"linear",magFilter:"linear",addressModeU:"clamp-to-edge",addressModeV:"clamp-to-edge"}),
     retained: new RetainedSourceCache<RetainedSource>((r) => { r.tex.destroy(); r.params.destroy(); }),
     images: new RetainedSourceCache<RetainedImage>((r) => r.tex.destroy()),
     quad,
@@ -623,8 +631,8 @@ function ensureTargets(s: GpuState, w: number, h: number): FrameTargets {
   if (s.targets) destroyTargets(s.targets);
   const { device } = s;
   const accum: [GPUTexture, GPUTexture] = [
-    makeTexture(device, w, h, "mafter-accum-0"),
-    makeTexture(device, w, h, "mafter-accum-1"),
+    makeTexture(device, w, h, "mafter-accum-0", GPUTextureUsage.STORAGE_BINDING),
+    makeTexture(device, w, h, "mafter-accum-1", GPUTextureUsage.STORAGE_BINDING),
   ];
   const src = Array.from({ length: POOL_SIZE }, (_, i) => makeTexture(device, w, h, `mafter-src-${i}`));
   const blendBind = src.map((srcTex, i) => [0, 1].map((r) => device.createBindGroup({
@@ -747,6 +755,7 @@ export class WebGpuCompositor implements RasterCompositor {
   private readonly nw: number;
   private readonly nh: number;
   private readIdx = 0;
+  private opaque: boolean;
   private done = false;
   private settled = false;
   private encoder: GPUCommandEncoder;
@@ -773,6 +782,7 @@ export class WebGpuCompositor implements RasterCompositor {
     this.s.images.beginFrame();
     this.t = ensureTargets(this.s, nw, nh);
     const [r, g, b, a] = parseBg(bg);
+    this.opaque = a === 1;
     this.encoder = device.createCommandEncoder();
     const rp = this.encoder.beginRenderPass({
       colorAttachments: [{
@@ -966,6 +976,7 @@ export class WebGpuCompositor implements RasterCompositor {
     if(!capability.ok) throw new Error("WebGPU adjustment: "+capability.reason);
     this.applyFilters(chain.preFilterEffects, chain.frame);
     for (const entry of chain.rasterChain) {
+      if (entry.effect.type === "pixelSorter") { await this.applyPixelSorter(entry.effect.props); continue; }
       if (entry.effect.type !== "mosaic") {
         throw new Error(`WebGpuCompositor: raster effect '${entry.effect.type}' has no GPU pass`);
       }
@@ -1025,6 +1036,47 @@ export class WebGpuCompositor implements RasterCompositor {
     });
     pass(this.encoder,dst.createView(),this.s.adjustmentPipeline,bind);
     stats.adjustmentPasses++;
+    this.opaque=false;
+  }
+
+  private async applyPixelSorter(props: ExportChain["rasterChain"][number]["effect"]["props"]): Promise<void> {
+    const p=parsePixelSortParams(props);
+    if(isPixelSortIdentity(p))return;
+    const vertical=p.direction==="vertical";
+    const length=vertical?this.nh:this.nw, lines=vertical?this.nw:this.nh;
+    if(length<=1)return;
+    if(!this.opaque||length>this.s.pixelSortCapacity||lines>this.s.device.limits.maxComputeWorkgroupsPerDimension){
+      recordWebGpuFailure("pixel-sort-unsupported");
+      throw new Error("WebGPU PixelSorter: opacity or device limit");
+    }
+    const state=this.s;
+    // First sorter use compiles the optional shader, without slowing ordinary compositor startup.
+    state.pixelSortPipeline??=(async()=>{
+      const device=state.device;
+      device.pushErrorScope("validation");
+      let pipeline:GPUComputePipeline|null=null;
+      try {
+        pipeline=await device.createComputePipelineAsync({layout:"auto",compute:{
+          module:device.createShaderModule({code:pixelSortShader(state.pixelSortCapacity)}),entryPoint:"main",
+        }});
+      } catch(error){console.warn("WebGPU PixelSorter pipeline:",error);recordWebGpuFailure("pixel-sort-pipeline");}
+      if(await device.popErrorScope())pipeline=null;
+      return pipeline;
+    })();
+    const pipeline=await state.pixelSortPipeline;
+    if(!pipeline)throw new Error("WebGPU PixelSorter: pipeline unavailable");
+    this.endNormalPass();
+    const slot=this.takeSlot(),buffer=this.s.adjustmentParams[slot]!;
+    const writeIdx=1-this.readIdx,device=this.s.device;
+    device.queue.writeBuffer(buffer,0,pixelSortUniform(p,length));
+    const bind=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
+      {binding:0,resource:this.t.accum[this.readIdx]!.createView()},
+      {binding:1,resource:this.t.accum[writeIdx]!.createView()},
+      {binding:2,resource:{buffer}},
+    ]});
+    const compute=this.encoder.beginComputePass();
+    compute.setPipeline(pipeline);compute.setBindGroup(0,bind);compute.dispatchWorkgroups(lines);compute.end();
+    this.readIdx=writeIdx;stats.pixelSortPasses++;
   }
 
   private applyMosaic(blockSize: number): void {

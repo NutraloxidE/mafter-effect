@@ -29,7 +29,7 @@ describe("backend capability",()=>{
   });
   it("reports unsupported phases and invalid parameters",()=>{
     for(const backend of ["webgl2","webgpu"] as const) {
-      expect(gpuAdjustmentCapability(chain({rasterChain:[raster("pixelSorter",4)]}),backend)).toMatchObject({ok:false,phase:"raster"});
+      expect(gpuAdjustmentCapability(chain({rasterChain:[raster("pixelSorter",4)]}),backend).ok).toBe(backend==="webgpu");
       expect(gpuAdjustmentCapability(chain({rasterChain:[raster("mosaic",NaN)]}),backend)).toMatchObject({ok:false,reason:"invalid-mosaic-block"});
       expect(gpuAdjustmentCapability(chain({postFilterStr:"url(#unknown)"}),backend)).toMatchObject({ok:false,phase:"post"});
       expect(gpuAdjustmentCapability(chain({preFilterEffects:[{type:"unknown",enabled:false,props:{}}]}),backend).ok).toBe(true);

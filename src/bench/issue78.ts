@@ -1,3 +1,4 @@
+import { runWebGpuPixelSortProbe } from "./webGpuPixelSortProbe";
 import { runWebGpuAdjustmentProbe, filterFixtures, filterPassCount } from "./webGpuAdjustmentProbe";
 import { exportComposition, avcCodecString } from "../runtime/exporter";
 import { demuxPackedVideo } from "../runtime/packedDemux";
@@ -31,6 +32,7 @@ type Size = keyof typeof SIZES;
 const g = globalThis as typeof globalThis & {
   __mafterGpuCompositor?: boolean;
   __mafterWebGpuCompositor?: boolean;
+  __mafterWebGpuPixelSorter?: boolean;
   __mafterNativeCapture?: boolean;
   __mafterWebGpuDirectInput?: boolean;
   __mafterWebGpuOutput?: "canvas" | "readback";
@@ -186,6 +188,42 @@ async function runD1Probe() {
     }
   }
   return {status:seam.status==="PASS"&&cases.every(c=>c.status==="PASS")?"PASS":"FAIL",seam,production:cases};
+}
+
+async function runSorterProbe(){
+  g.__mafterWebGpuPixelSorter=true;
+  const seam=await runWebGpuPixelSortProbe();
+  if(seam.status==="UNSUPPORTED")return seam;
+  const production=[];
+  for(const transparent of [false,true]){
+    const {project,comp}=makeFixture("smoke","mosaic");
+    comp.objects=comp.objects.filter((_,i)=>i!==3);
+    const layer=comp.objects.at(-1)!;
+    layer.effects=[{id:newObjectId(),type:"pixelSorter",enabled:true,props:{
+      direction:staticProp("horizontal"),sortKey:staticProp("red"),maskMetric:staticProp("red"),
+      thresholdLow:staticProp(0),thresholdHigh:staticProp(1),mix:staticProp(1),
+    }}];
+    // Exact integer-aligned opaque solids avoid upstream blend precision changing sort order.
+    for(const obj of comp.objects.slice(0,-1)){obj.blendMode="normal";obj.components[0]!.props.color=staticProp({r:obj.zOrder===0?1:0,g:obj.zOrder===1?1:0,b:obj.zOrder===2?1:0,a:1});}
+    let ref:Uint8ClampedArray|undefined;
+    for(const mode of ["cpu","webgpu-readback"] as const){
+      g.__mafterGpuCompositor=mode!=="cpu";g.__mafterGpuFilters=true;g.__mafterWebGpuCompositor=mode!=="cpu";g.__mafterNativeCapture=false;g.__mafterWebGpuDirectInput=false;
+      const ctx=await createCompFrameCaptureContext(project,comp.id,new MemoryFs(),{textQuality:"precise"});
+      try{
+        ctx.renderer.renderFrame(resolve(comp,0,{expressions:ctx.evaluator}),0);
+        await ctx.renderer.flushRasterEffects();await tick();wg.resetWebGpuCompositorStats();
+        const c=await compositeExportFrame(ctx.renderer,ctx.nw,ctx.nh,ctx.nw,ctx.nh,transparent?"transparent":"#000000");
+        const pixels=read(c),stats=wg.getWebGpuCompositorStats();
+        if(mode==="cpu")ref=pixels;
+        else{
+          const parity=diff(ref,pixels,ctx.nw);
+          const backendOk=transparent?stats.frames===0&&stats.pixelSortPasses===0&&!!stats.failures["pixel-sort-unsupported"]:stats.frames===1&&stats.pixelSortPasses===1;
+          production.push({transparent,parity,stats,status:parity?.pass&&backendOk?"PASS":"FAIL"});
+        }
+      }finally{ctx.dispose();}
+    }
+  }
+  return {status:seam.status==="PASS"&&production.every(c=>c.status==="PASS")?"PASS":"FAIL",seam,production};
 }
 
 async function runMode(mode: Mode, size: Size, fixture: Fixture, forceNativeReadback: boolean) {
@@ -495,6 +533,9 @@ async function run() {
     userAgent:navigator.userAgent,adapter:null,selection,rows:[],
   };
   try {
+    if(query.get("sorter") === "1"){
+      const result=await runSorterProbe();report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — PixelSorter";return;
+    }
     if(query.get("d1") === "1") {
       const result=await runD1Probe();report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — D1";return;
     }

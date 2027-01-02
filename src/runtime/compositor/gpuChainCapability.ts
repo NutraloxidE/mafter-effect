@@ -16,6 +16,7 @@ export function gpuAdjustmentCapability(chain: ExportChain, backend: GpuChainBac
   const pre=filter("pre",chain.preFilterEffects,chain.preFilterStr);
   if (!pre.ok) return pre;
   for (const entry of chain.rasterChain) {
+    if (backend === "webgpu" && entry.effect.type === "pixelSorter") continue;
     if (!isGpuEffectSupported(entry.effect.type)) return {ok:false,phase:"raster",reason:"unsupported:"+entry.effect.type};
     const n=entry.effect.props["blockSize"];
     if (n!==undefined && (typeof n!=="number" || !Number.isFinite(n))) return {ok:false,phase:"raster",reason:"invalid-mosaic-block"};

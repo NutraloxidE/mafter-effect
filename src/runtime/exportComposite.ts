@@ -763,13 +763,11 @@ export async function compositeExportFrame(
   // 無コスト fallback できる（再 capture 不要）。matte は capture 段で焼込済（責務外）。
   //   - #78 Phase 2: `__mafterWebGpuCompositor` ON かつ WebGPU 準備済みなら WebGL2 の代わりに WebGPU を先に
   //     試す（同じ eligibility・同じ合成式）。失敗時は同じ capture 列で WebGL2 → Canvas2D。
-  const gpuWanted =
-    (options.enableGpuCompositor === true || isGpuCompositorEnabled())
-    && layers.every((l) => !l.isAdjustment || (l.exportChain != null && isGpuAdjustmentChain(l.exportChain)));
-  // WebGPU backend は実装済み pre/post filter を含む全 chain のみ試す。
-  const needsGpuFilters = layers.some((l) => l.exportChain != null && !gpuAdjustmentCapability(l.exportChain,"webgpu").ok);
-  const useWebGpu = gpuWanted && !needsGpuFilters && isWebGpuCompositorEnabled() && await ensureWebGpuCompositor();
-  const gpuEligible = gpuWanted && (useWebGpu || canUseWebGl2Compositor());
+  const gpuEnabled = options.enableGpuCompositor === true || isGpuCompositorEnabled();
+  const gpuWanted = gpuEnabled && layers.every(l => !l.isAdjustment || (l.exportChain != null && isGpuAdjustmentChain(l.exportChain)));
+  const wgWanted = gpuEnabled && layers.every(l => !l.isAdjustment || (l.exportChain != null && isGpuAdjustmentChain(l.exportChain, "webgpu")));
+  const useWebGpu = wgWanted && isWebGpuCompositorEnabled() && await ensureWebGpuCompositor();
+  const gpuEligible = useWebGpu || (gpuWanted && canUseWebGl2Compositor());
 
   const nestedCandidates = gpuEligible && !useWebGpu && w === nw && h === nh && nestedResidentEnabled()
     ? layers.map(l => nestedPlacement(l) !== null) : null;
@@ -976,8 +974,11 @@ function opCanvas(o: Extract<GpuOp, { kind: "draw" }>): HTMLCanvasElement {
  * raster effect は mosaic、CSS/SVG filter は gpuFilters.ts の対応分だけ。何も掛からない chain
  * （blur の keyframe が 0 の区間など）は素通しなので true。
  */
-function isGpuAdjustmentChain(chain: ExportChain): boolean {
-  if (!gpuAdjustmentCapability(chain,"webgl2").ok) return false;
+function isGpuAdjustmentChain(chain: ExportChain, backend: "webgl2"|"webgpu" = "webgl2"): boolean {
+  if (!gpuAdjustmentCapability(chain,backend).ok) return false;
+  // Sorting is discontinuous: tiny upstream RGB differences can change run ordering.
+  if (backend==="webgpu" && chain.rasterChain.some(e=>e.effect.type==="pixelSorter")
+      && (globalThis as {__mafterWebGpuPixelSorter?:boolean}).__mafterWebGpuPixelSorter!==true) return false;
   if (!hasFilterEffects(chain)) return true;
   const effects = [...chain.preFilterEffects, ...chain.postFilterEffects];
   return canUseGpuFilters(effects);
@@ -1033,7 +1034,7 @@ async function compositeGpuOps(
   const allNormalDraw = !hasAdjust && ops.every((o) => o.kind === "draw" && o.blendMode === "normal");
   let acquired = false;
   try {
-    if (!canUseWebGl2Compositor()) throw new Error("WebGL2 compositor unavailable");
+    if (!canUseWebGl2Compositor() || ops.some(o=>o.kind==="adjust"&&!gpuAdjustmentCapability(o.chain,"webgl2").ok)) throw new Error("WebGL2 compositor unavailable for chain");
     const gl = new WebGl2Compositor(nw, nh, bg);
     acquired = true;
     if (allNormalDraw) {
