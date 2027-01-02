@@ -20,6 +20,7 @@
 //       明示計算。sRGB 空間のまま（linear 変換しない）＝ Canvas2D globalCompositeOperation と許容差内一致。
 //       背景が不透明な comp では中間 alpha=1 のため premultiplied round-trip の精度損失は生じない。
 
+import { gpuAdjustmentCapability } from "./gpuChainCapability";
 import type { BlendMode } from "../../core/schema";
 import type { ExportChain } from "../exportComposite";
 import { hasEnabledLens } from "../effectRouting";
@@ -968,6 +969,8 @@ export class WebGl2Compositor implements RasterCompositor {
    */
   async applyAdjustment(chain: ExportChain, _nw: number, _nh: number): Promise<void> {
     if (this.done) throw new Error("WebGl2Compositor: finish already called");
+    const capability=gpuAdjustmentCapability(chain,"webgl2");
+    if(!capability.ok) throw new Error("WebGL2 adjustment: "+capability.reason);
     this.ensureBlendInit();
     this.applyFilters(chain.preFilterEffects, chain.frame);
     for (const entry of chain.rasterChain) {

@@ -1,3 +1,7 @@
+import { exportComposition, avcCodecString } from "../runtime/exporter";
+import { demuxPackedVideo } from "../runtime/packedDemux";
+import { videoFrameTiming } from "../runtime/videoFrameTiming";
+import type { ExportEncodeEvent } from "../runtime/exportEncodeTelemetry";
 import { retainedTextureBudget } from "../runtime/compositor/retainedSourceCache";
 import { WebGl2Compositor } from "../runtime/compositor/WebGL2Compositor";
 import { runRasterGenerationProbe } from "./rasterGenerationProbe";
@@ -34,6 +38,10 @@ const g = globalThis as typeof globalThis & {
   __mafterResidentLayer?: boolean;
   __mafterResidentLayerStats?: {adopted:number;fallback:number};
   __mafterResidentExport?: boolean;
+  __mafterGpuDirectSurface?: boolean;
+  __mafterWorkerVideoExport?: boolean;
+  __mafterMultiRenderContext?: boolean;
+  __mafterExportEncodeObserver?: (e:ExportEncodeEvent)=>void;
   __mafterResidentNested?: boolean;
   __mafterResidentNestedStats?: {prepared:number};
   __mafterRetainedSources?: boolean;
@@ -349,6 +357,93 @@ async function runNestedResidentProbe() {
   }
 }
 
+async function runCodecProbe(size:Size) {
+  const fps=30000/1001, start=3, count=8;
+  const {project,comp}=makeFixture(size,"layer-raster");
+  comp.fps=fps;
+  const width=comp.width,height=comp.height;
+  const cases=[];
+  const old={direct:g.__mafterGpuDirectSurface,worker:g.__mafterWorkerVideoExport,multi:g.__mafterMultiRenderContext,observer:g.__mafterExportEncodeObserver,layer:g.__mafterResidentLayer,resident:g.__mafterResidentExport,filters:g.__mafterGpuFilters};
+  let reference:Uint8ClampedArray[]|null=null;
+  try {
+    for (const name of ["window-copy","window-direct","worker-direct","worker-error-fallback","multi-context","mp4-direct","mp4-worker"] as const) {
+      const format=name.startsWith("mp4")?"mp4":"webm";
+      const codec=format==="mp4"?avcCodecString(width,height,fps):"vp09.00.10.08";
+      if (typeof VideoEncoder==="undefined" || typeof VideoDecoder==="undefined" || !(await VideoEncoder.isConfigSupported({codec,width,height,framerate:fps,bitrate:8_000_000})).supported) {
+        cases.push({name,status:"UNSUPPORTED",reason:"WebCodecs config unavailable"});continue;
+      }
+      setup("webgl2",false);
+      g.__mafterGpuDirectSurface=name!=="window-copy";
+      g.__mafterWorkerVideoExport=name==="worker-direct" || name==="mp4-worker" || name==="worker-error-fallback";
+      g.__mafterMultiRenderContext=name==="multi-context";
+      if(name==="multi-context") g.__mafterGpuCompositor=false;
+      g.__mafterResidentLayer=name!=="multi-context";g.__mafterResidentExport=name!=="multi-context";g.__mafterGpuFilters=true;
+      g.__mafterResidentExportStats={draws:0,replays:0};
+      const events:ExportEncodeEvent[]=[];
+      g.__mafterExportEncodeObserver=e=>events.push(e);
+      const monitor=instrumentCanvas();
+      const begin=performance.now();
+      const RealWorker=globalThis.Worker;
+      if(name==="worker-error-fallback") globalThis.Worker=class extends RealWorker {
+        constructor(url:string|URL,options?:WorkerOptions) {
+          if(String(url).includes("videoExport.worker")) throw new Error("injected worker initialization failure");
+          super(url,options);
+        }
+      };
+      const abort=new AbortController();
+      const timer=setTimeout(()=>abort.abort(),120000);
+      let result;
+      try {result=await exportComposition(project,comp.id,new MemoryFs(),{range:[start,start+count],fps,scale:1,format,alpha:false,textRenderMode:"precise"},()=>{},abort.signal);}
+      finally {clearTimeout(timer);monitor.restore();g.__mafterExportEncodeObserver=undefined;globalThis.Worker=RealWorker;}
+      const wallMs=performance.now()-begin;
+      if(result.format!==format) throw new Error(name+": fell back to "+result.format+" "+result.fallbackReason);
+      const inputs=events.filter(e=>e.kind==="input"), queues=events.filter(e=>e.kind==="queue"),stages=events.filter(e=>e.kind==="stage");
+      if(stages.length!==count || stages.map(e=>e.frame).sort((a,b)=>a-b).some((f,i)=>f!==start+i)) throw new Error(name+": readiness stage mismatch");
+      const stageTotals=stages.reduce((a,e)=>({renderMs:a.renderMs+e.renderMs,rasterMs:a.rasterMs+e.rasterMs,mediaMs:a.mediaMs+e.mediaMs,yieldMs:a.yieldMs+e.yieldMs,compositeMs:a.compositeMs+e.compositeMs}),{renderMs:0,rasterMs:0,mediaMs:0,yieldMs:0,compositeMs:0});
+      if(inputs.length!==count || inputs.some((e,i)=>e.fi!==i || e.timestamp!==videoFrameTiming(i,fps).timestamp || e.duration!==videoFrameTiming(i,fps).duration)) throw new Error(name+": incorrect input frame timing");
+      const direct=inputs.filter(e=>e.gpuSurface).length,sink=name==="worker-direct" || name==="mp4-worker"?"worker":"window";
+      if(inputs.some(e=>e.sink!==sink) || queues.some(e=>e.sink!==sink || e.depth>(sink==="worker"?3:7))) throw new Error(name+": sink/queue mismatch");
+      if(name==="window-copy" || name==="multi-context") {if(direct!==0) throw new Error(name+": expected stable 2D input");}
+      else if(direct!==count || g.__mafterResidentExportStats.draws===0) throw new Error(name+": required resident/GPU input not adopted");
+      const stream=await demuxPackedVideo(new Uint8Array(await result.blob.arrayBuffer()),result.blob.type);
+      if(stream.frameCount!==count || stream.codedWidth!==width || stream.codedHeight!==height) throw new Error(name+": mux frame count/dimensions mismatch");
+      // WebM timecode ticks are 1ms; exact microsecond timing is checked at the input above.
+      const timestampError=Math.max(...stream.chunks.map(c=>c.timestamp).sort((a,b)=>a-b).map((pts,i)=>Math.abs(pts-videoFrameTiming(i,fps).timestamp)));
+      if(timestampError>1000) throw new Error(name+": mux PTS error "+timestampError);
+      let decodeError:Error|null=null;
+      const decoded:Uint8ClampedArray[]=[];
+      const diagnosticWidth=Math.min(width,640),diagnosticHeight=Math.round(height*diagnosticWidth/width);
+      const decoder=new VideoDecoder({output:f=>{
+        try {
+          const c=document.createElement("canvas");c.width=diagnosticWidth;c.height=diagnosticHeight;
+          const ctx=c.getContext("2d")!;ctx.drawImage(f,0,0,diagnosticWidth,diagnosticHeight);
+          decoded.push(ctx.getImageData(0,0,diagnosticWidth,diagnosticHeight).data);
+        } finally {f.close();}
+      },error:e=>{decodeError=e;}});
+      try {
+        decoder.configure({codec:stream.codec,codedWidth:width,codedHeight:height,...(stream.description?{description:new Uint8Array(stream.description)}:{})});
+        for(const chunk of stream.chunks) decoder.decode(new EncodedVideoChunk({type:chunk.keyFrame?"key":"delta",timestamp:chunk.timestamp,data:new Uint8Array(chunk.data)}));
+        await decoder.flush();
+        if(decodeError || decoded.length!==count) throw new Error(name+": decode failed "+decodeError);
+      } finally {if(decoder.state!=="closed")decoder.close();}
+      const changed=diff(decoded[0],decoded[count-1]!,diagnosticWidth)!;
+      if(changed.maxAbs<10) throw new Error(name+": decoded animation did not change");
+      let decodedParity=null;
+      if(name==="window-copy") reference=decoded;
+      else if(reference && (name==="window-direct" || name==="worker-direct" || name==="worker-error-fallback")) {
+        const comparisons=decoded.map((pixels,i)=>diff(reference![i],pixels,diagnosticWidth)!);
+        decodedParity={maxAbs:Math.max(...comparisons.map(d=>d.maxAbs)),mean:Math.max(...comparisons.map(d=>d.mean))};
+        // Same codec/quality, decoded lossy differences are diagnostic, never the raw pixel gate.
+        if(decodedParity.mean>1) throw new Error(name+": decoded mean difference "+JSON.stringify(decodedParity));
+      }
+      cases.push({name,status:"PASS",wallMs,bytes:result.blob.size,inputFrames:inputs.length,gpuInputs:direct,sink,queuePeak:Math.max(0,...queues.map(e=>e.depth)),queueWaitMs:queues.reduce((n,e)=>n+e.waitMs,0),stageTotals,timestampError,decodedFrames:decoded.length,diagnosticWidth,diagnosticHeight,decodedParity,canvasApi:monitor.stats,resident:g.__mafterResidentExportStats,first:inputs[0],last:inputs.at(-1)});
+    }
+    return {status:cases.some(c=>c.status==="PASS")?"PASS":"UNSUPPORTED",fps,start,count,cases};
+  } finally {
+    g.__mafterGpuDirectSurface=old.direct;g.__mafterWorkerVideoExport=old.worker;g.__mafterMultiRenderContext=old.multi;g.__mafterExportEncodeObserver=old.observer;g.__mafterResidentLayer=old.layer;g.__mafterResidentExport=old.resident;g.__mafterGpuFilters=old.filters;
+  }
+}
+
 let json = "";
 async function run() {
   button.disabled=true; select.disabled=true; download.disabled=true;
@@ -365,6 +460,9 @@ async function run() {
     userAgent:navigator.userAgent,adapter:null,selection,rows:[],
   };
   try {
+    if(query.get("codec") === "1") {
+      const result=await runCodecProbe(size);report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — codec";return;
+    }
     if(query.get("c3") === "1") {
       const result=await runNestedResidentProbe();report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — nested resident";return;
     }

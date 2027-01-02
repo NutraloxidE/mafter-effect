@@ -30,6 +30,7 @@
 //     writeBuffer は queue 操作なので、レイヤごとに別の source texture・uniform を使い（上限 POOL_SIZE で
 //     途中 submit して再利用）、順序を保ったまま submit 回数をレイヤ数に比例させない。
 
+import { gpuAdjustmentCapability } from "./gpuChainCapability";
 import type { BlendMode } from "../../core/schema";
 import type { ExportChain } from "../exportComposite";
 import type { NativeElementSource } from "../nativeElementCapture";
@@ -949,9 +950,8 @@ export class WebGpuCompositor implements RasterCompositor {
 
   async applyAdjustment(chain: ExportChain, _nw: number, _nh: number): Promise<void> {
     this.assertOpen();
-    if (chain.preFilterStr || chain.postFilterStr) {
-      throw new Error("WebGpuCompositor: CSS/SVG filter adjustment unsupported (CPU bridge)");
-    }
+    const capability=gpuAdjustmentCapability(chain,"webgpu");
+    if(!capability.ok) throw new Error("WebGPU adjustment: "+capability.reason);
     for (const entry of chain.rasterChain) {
       if (entry.effect.type !== "mosaic") {
         throw new Error(`WebGpuCompositor: raster effect '${entry.effect.type}' has no GPU pass`);

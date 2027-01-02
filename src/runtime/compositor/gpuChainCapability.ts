@@ -1,0 +1,24 @@
+import type { ExportChain } from "../exportComposite";
+import { GPU_FILTER_EFFECTS } from "./gpuFilters";
+import { isGpuEffectSupported } from "./gpuEffectRegistry";
+
+export type GpuChainBackend = "webgl2" | "webgpu";
+export type GpuChainCapability = {ok:true} | {ok:false; phase:"pre"|"raster"|"post"; reason:string};
+
+/** Static phase/backend contract; device support and real shader allocation are separate gates. */
+export function gpuAdjustmentCapability(chain: ExportChain, backend: GpuChainBackend): GpuChainCapability {
+  const filter = (phase:"pre"|"post", list:ExportChain["preFilterEffects"], css:string): GpuChainCapability => {
+    if (backend === "webgpu" && (list.some(e=>e.enabled) || css)) return {ok:false,phase,reason:"webgpu-filter-unimplemented"};
+    if (css && !list.some(e=>e.enabled)) return {ok:false,phase,reason:"unmapped-css-filter"};
+    const unsupported=list.find(e=>e.enabled && !GPU_FILTER_EFFECTS.has(e.type));
+    return unsupported ? {ok:false,phase,reason:"unsupported:"+unsupported.type} : {ok:true};
+  };
+  const pre=filter("pre",chain.preFilterEffects,chain.preFilterStr);
+  if (!pre.ok) return pre;
+  for (const entry of chain.rasterChain) {
+    if (!isGpuEffectSupported(entry.effect.type)) return {ok:false,phase:"raster",reason:"unsupported:"+entry.effect.type};
+    const n=entry.effect.props["blockSize"];
+    if (n!==undefined && (typeof n!=="number" || !Number.isFinite(n))) return {ok:false,phase:"raster",reason:"invalid-mosaic-block"};
+  }
+  return filter("post",chain.postFilterEffects,chain.postFilterStr);
+}

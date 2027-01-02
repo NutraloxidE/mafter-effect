@@ -24,6 +24,8 @@ import { collectFootageAudioSources, scheduleGainAutomation } from "./footageAud
 import { collectFadeClips, computeFadeSuppression, fadeSec, isAutoFadeEnabled, scheduleDeclickRamps } from "./footageAutoFade";
 import { resolveFootageAudioPath } from "./footagePlayback";
 import { resolveExportVideoEncode } from "./exportVideoEncode";
+import { observeExportInput, recordExportEncode } from "./exportEncodeTelemetry";
+import { videoFrameTiming, mp4MuxFrameRate } from "./videoFrameTiming";
 import { waitForEncoderQueueAtMost } from "./encoderBackpressure";
 import { releaseWebGl2RetainedSources } from "./compositor/WebGL2Compositor";
 import {
@@ -352,13 +354,22 @@ async function renderContextFrameCanvas(
   frame: number,
   nw: number, nh: number, w: number, h: number, bg: string,
   options: ExportCompositeOptions,
+  onRendered?: () => void,
 ): Promise<HTMLCanvasElement> {
+  const t0=performance.now();
   renderer.renderFrame(resolve(comp, frame, { expressions: evaluator }), frame);
+  onRendered?.();
+  const t1=performance.now();
   // レイヤ直付け raster の完了のみ待つ。調整合成は compositeExportFrame が行う。
   await renderer.flushRasterEffects();
+  const t2=performance.now();
   await renderer.flushVideoFrames();
+  const t3=performance.now();
   await nextTick();
-  return compositeExportFrame(renderer, nw, nh, w, h, bg, options);
+  const t4=performance.now();
+  const canvas=await compositeExportFrame(renderer, nw, nh, w, h, bg, options);
+  recordExportEncode({kind:"stage",frame,renderMs:t1-t0,rasterMs:t2-t1,mediaMs:t3-t2,yieldMs:t4-t3,compositeMs:performance.now()-t4});
+  return canvas;
 }
 
 /** multi-context 経路の frame 描画数を bench 用に記録する。 */
@@ -609,20 +620,25 @@ async function runMp4(
 ): Promise<Blob> {
   if (!hasAudio && isWorkerVideoExportEnabled()) {
     const workerEncode = resolveExportVideoEncode(config);
-    return await runWorkerVideo(
-      "mp4", comp, renderer, evaluator, startFrame, totalFrames, nw, nh, w, h, fps, bg, false,
-      {
-        codec: avcCodecString(w, h, fps), width: w, height: h,
-        bitrate: workerEncode.bitrate, framerate: fps,
-        ...(workerEncode.latencyMode ? { latencyMode: workerEncode.latencyMode } : {}),
-      },
-      onProgress, signal,
-    );
+    try {
+      return await runWorkerVideo(
+        "mp4", comp, renderer, evaluator, startFrame, totalFrames, nw, nh, w, h, fps, bg, false,
+        {
+          codec: avcCodecString(w, h, fps), width: w, height: h,
+          bitrate: workerEncode.bitrate, framerate: fps,
+          ...(workerEncode.latencyMode ? { latencyMode: workerEncode.latencyMode } : {}),
+        },
+        onProgress, signal,
+      );
+    } catch (error) {
+      checkAbort(signal);
+      onProgress({phase:"render",frame:0,totalFrames,message:"Worker video export failed; retrying Window encoder: "+String(error)});
+    }
   }
   const target = new Mp4Target();
   const muxer = new Mp4Muxer({
     target,
-    video: { codec: "avc", width: w, height: h, frameRate: fps },
+    video: { codec: "avc", width: w, height: h, ...mp4MuxFrameRate(fps) },
     ...(hasAudio ? {
       audio: { codec: "aac", numberOfChannels: 2, sampleRate: 48000 },
     } : {}),
@@ -690,15 +706,20 @@ async function runWebm(
 ): Promise<Blob> {
   if (!hasAudio && !config.alpha && isWorkerVideoExportEnabled()) {
     const workerEncode = resolveExportVideoEncode(config);
-    return await runWorkerVideo(
-      "webm", comp, renderer, evaluator, startFrame, totalFrames, nw, nh, w, h, fps, bg, false,
-      {
-        codec: "vp09.00.10.08", width: w, height: h,
-        bitrate: workerEncode.bitrate, framerate: fps, alpha: "discard",
-        ...(workerEncode.latencyMode ? { latencyMode: workerEncode.latencyMode } : {}),
-      },
-      onProgress, signal,
-    );
+    try {
+      return await runWorkerVideo(
+        "webm", comp, renderer, evaluator, startFrame, totalFrames, nw, nh, w, h, fps, bg, false,
+        {
+          codec: "vp09.00.10.08", width: w, height: h,
+          bitrate: workerEncode.bitrate, framerate: fps, alpha: "discard",
+          ...(workerEncode.latencyMode ? { latencyMode: workerEncode.latencyMode } : {}),
+        },
+        onProgress, signal,
+      );
+    } catch (error) {
+      checkAbort(signal);
+      onProgress({phase:"render",frame:0,totalFrames,message:"Worker video export failed; retrying Window encoder: "+String(error)});
+    }
   }
   const target = new WebmTarget();
   const muxer = new WebmMuxer({
@@ -767,18 +788,12 @@ async function runWorkerVideo(
   signal?: AbortSignal,
 ): Promise<Blob> {
   const session = await createWorkerVideoExportSession({ format, width: w, height: h, fps, alpha, encoderConfig }, signal);
-  const usDuration = Math.round(1_000_000 / fps);
   try {
     for (let fi = 0; fi < totalFrames; fi++) {
       checkAbort(signal);
       throwIfWebGpuDeferredFailed();
       const frame = startFrame + fi;
-      renderer.renderFrame(resolve(comp, frame, { expressions: evaluator }), frame);
-      onProgress({ phase: "render", frame: fi, totalFrames, message: `Rendering frame ${fi + 1}/${totalFrames}` });
-      await renderer.flushRasterEffects();
-      await renderer.flushVideoFrames();
-      await nextTick();
-      const canvas = await compositeExportFrame(renderer, nw, nh, w, h, bg, {
+      const canvas = await renderContextFrameCanvas(renderer,comp,evaluator,frame,nw,nh,w,h,bg,{
         enableGpuCompositor: !alpha,
         directGpuSurface: !alpha && isGpuDirectSurfaceEnabled(),
         cacheStaticLayerCaptures: isStaticLayerCaptureCacheEnabled(),
@@ -786,11 +801,9 @@ async function runWorkerVideo(
         directSolidCaptures: !alpha && isDirectSolidCaptureEnabled(),
         directImageCaptures: !alpha && isDirectImageCaptureEnabled(),
         directTextCaptures: !alpha,
-      });
-      const videoFrame = new VideoFrame(canvas, {
-        timestamp: fi * usDuration,
-        duration: usDuration,
-      });
+      },()=>onProgress({phase:"render",frame:fi,totalFrames,message:`Rendering frame ${fi+1}/${totalFrames}`}));
+      const videoFrame = new VideoFrame(canvas, videoFrameTiming(fi,fps));
+      observeExportInput(canvas,videoFrame,fi,"worker");
       await session.encode(videoFrame, fi, fi === 0 || fi % 30 === 0, signal);
     }
     const result = await session.finish(signal);
@@ -821,17 +834,18 @@ async function encodeVideoFrames(
   signal?: AbortSignal,
 ) {
   const { encoder, stats } = videoEncoder;
-  const usDuration = Math.round(1_000_000 / fps);
 
   // frame 昇順に encoder へ渡す consumer（timestamp / keyframe は fi のみで決まるので順序が正）。
   const encodeInOrder = async (fi: number, canvas: HTMLCanvasElement): Promise<void> => {
     if (stats.error) throw stats.error;
     if (encoder.state === "closed") throw new Error("VideoEncoder closed unexpectedly");
-    const vf = new VideoFrame(canvas, { timestamp: fi * usDuration, duration: usDuration });
+    const vf = new VideoFrame(canvas, videoFrameTiming(fi,fps));
+    observeExportInput(canvas,vf,fi,"window");
     // キーフレーム: 先頭 + 30 フレームごと
-    encoder.encode(vf, { keyFrame: fi === 0 || fi % 30 === 0 });
-    vf.close();
+    try { encoder.encode(vf, { keyFrame: fi === 0 || fi % 30 === 0 }); } finally { vf.close(); }
+    const depth=encoder.encodeQueueSize, t=performance.now();
     await waitForEncoderQueueAtMost(encoder, 6, signal);
+    recordExportEncode({kind:"queue",sink:"window",depth,waitMs:performance.now()-t});
   };
 
   if (extraRenderers.length > 0) {
@@ -863,15 +877,7 @@ async function encodeVideoFrames(
     }
 
     const frame = startFrame + fi;
-    renderer.renderFrame(resolve(comp, frame, { expressions: evaluator }), frame);
-    onProgress({ phase: "render", frame: fi, totalFrames, message: `Rendering frame ${fi + 1}/${totalFrames}` });
-
-    // レイヤ直付け raster の完了のみ待つ。調整合成は compositeExportFrame が行う。
-    await renderer.flushRasterEffects();
-    await renderer.flushVideoFrames();
-    await nextTick();
-
-    const canvas = await compositeExportFrame(renderer, nw, nh, w, h, bg, {
+    const canvas = await renderContextFrameCanvas(renderer,comp,evaluator,frame,nw,nh,w,h,bg,{
       enableGpuCompositor,
       directGpuSurface,
       cacheStaticLayerCaptures: isStaticLayerCaptureCacheEnabled(),
@@ -879,16 +885,14 @@ async function encodeVideoFrames(
       directSolidCaptures: enableGpuCompositor && isDirectSolidCaptureEnabled(),
       directImageCaptures: enableGpuCompositor && isDirectImageCaptureEnabled(),
       directTextCaptures: enableGpuCompositor,
-    });
-    const vf = new VideoFrame(canvas, {
-      timestamp: fi * usDuration,
-      duration: usDuration,
-    });
+    },()=>onProgress({phase:"render",frame:fi,totalFrames,message:`Rendering frame ${fi+1}/${totalFrames}`}));
+    const vf = new VideoFrame(canvas, videoFrameTiming(fi,fps));
+    observeExportInput(canvas,vf,fi,"window");
     // キーフレーム: 先頭 + 30 フレームごと
-    encoder.encode(vf, { keyFrame: fi === 0 || fi % 30 === 0 });
-    vf.close();
-
+    try { encoder.encode(vf, { keyFrame: fi === 0 || fi % 30 === 0 }); } finally { vf.close(); }
+    const depth=encoder.encodeQueueSize, t=performance.now();
     await waitForEncoderQueueAtMost(encoder, 6, signal);
+    recordExportEncode({kind:"queue",sink:"window",depth,waitMs:performance.now()-t});
   }
 }
 

@@ -1,0 +1,30 @@
+import { describe,expect,it } from "vitest";
+import { gpuAdjustmentCapability } from "../src/runtime/compositor/gpuChainCapability";
+import type { ExportChain } from "../src/runtime/exportComposite";
+import { GPU_FILTER_EFFECTS } from "../src/runtime/compositor/gpuFilters";
+
+const chain=(partial:Partial<ExportChain>={}):ExportChain=>({
+  preFilterStr:"",preSvgFilters:[],preFilterEffects:[],postFilterStr:"",postSvgFilters:[],postFilterEffects:[],rasterChain:[],
+  region:{fxLayerW:640,fxLayerH:360,fxMaxDisplaceScale:0,fxUseBackdropDisplace:false},frame:0,...partial
+});
+const raster=(type:string,blockSize:unknown)=>({effect:{type,enabled:true,props:{blockSize}},def:{} as ExportChain["rasterChain"][number]["def"]});
+describe("backend capability",()=>{
+  it("distinguishes filter vs raster phases for every registered type",()=>{
+    for(const type of GPU_FILTER_EFFECTS) {
+      const c=chain({preFilterEffects:[{type,enabled:true,props:{}}],preFilterStr:"filter"});
+      expect(gpuAdjustmentCapability(c,"webgl2").ok,type).toBe(true);
+      expect(gpuAdjustmentCapability(c,"webgpu"),type).toMatchObject({ok:false,phase:"pre"});
+    }
+    const mosaic=chain({rasterChain:[raster("mosaic",16)]});
+    expect(gpuAdjustmentCapability(mosaic,"webgl2").ok).toBe(true);
+    expect(gpuAdjustmentCapability(mosaic,"webgpu").ok).toBe(true);
+  });
+  it("reports unsupported phases and invalid parameters",()=>{
+    for(const backend of ["webgl2","webgpu"] as const) {
+      expect(gpuAdjustmentCapability(chain({rasterChain:[raster("pixelSorter",4)]}),backend)).toMatchObject({ok:false,phase:"raster"});
+      expect(gpuAdjustmentCapability(chain({rasterChain:[raster("mosaic",NaN)]}),backend)).toMatchObject({ok:false,reason:"invalid-mosaic-block"});
+      expect(gpuAdjustmentCapability(chain({postFilterStr:"url(#unknown)"}),backend)).toMatchObject({ok:false,phase:"post"});
+      expect(gpuAdjustmentCapability(chain({preFilterEffects:[{type:"unknown",enabled:false,props:{}}]}),backend).ok).toBe(true);
+    }
+  });
+});

@@ -70,13 +70,19 @@ export function compHasOnlyFastDisplacement(comp: TimelineComposition): boolean 
 }
 
 /** §28.9 — 再生開始時に Auto Preview Cache を起動する comp。 */
+export type AutoPreviewCacheReason = "preview-bake" | "process-pixels" | "full-displacement" | "lens";
+export function autoPreviewCacheReasons(comp: TimelineComposition): AutoPreviewCacheReason[] {
+  const reasons: AutoPreviewCacheReason[] = [];
+  if (compRequiresPreviewBake(comp)) reasons.push("preview-bake");
+  if (compHasProcessPixelsEffect(comp)) reasons.push("process-pixels");
+  if (compHasFullDisplacementEffect(comp)) reasons.push("full-displacement");
+  if (comp.objects.some((obj) => hasEnabledLens(obj.effects))) reasons.push("lens");
+  return reasons;
+}
 export function compNeedsAutoPreviewCache(comp: TimelineComposition): boolean {
-  if (compRequiresPreviewBake(comp)) return true;
-  if (compHasProcessPixelsEffect(comp)) return true;
-  // Fast* は live（per-frame raster ではない）ため full displacement のみ Auto Cache 対象（§27.12 改定3）。
-  if (compHasFullDisplacementEffect(comp)) return true;
-  if (comp.objects.some((obj) => hasEnabledLens(obj.effects))) return true;
-  return false;
+  // A GPU implementation alone is not evidence of realtime parity/performance.
+  return compRequiresPreviewBake(comp) || compHasProcessPixelsEffect(comp)
+    || compHasFullDisplacementEffect(comp) || comp.objects.some(obj=>hasEnabledLens(obj.effects));
 }
 
 /** §27.12 — enabled displacement が fast* のみ（調整レイヤーは対象外）。 */

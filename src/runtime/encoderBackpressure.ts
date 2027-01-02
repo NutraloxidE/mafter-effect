@@ -12,6 +12,7 @@ export async function waitForEncoderQueueAtMost(
   encoder: EncoderQueueLike,
   maxQueue: number,
   signal?: AbortSignal,
+  timeoutMs = 15_000,
 ): Promise<void> {
   while (encoder.encodeQueueSize > maxQueue) {
     if (signal?.aborted) throw abortError(signal);
@@ -19,7 +20,9 @@ export async function waitForEncoderQueueAtMost(
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
+      const timer = setTimeout(() => settle(() => reject(new Error("VideoEncoder backpressure timed out"))), timeoutMs);
       const cleanup = () => {
+        clearTimeout(timer);
         encoder.removeEventListener("dequeue", onDequeue);
         signal?.removeEventListener("abort", onAbort);
       };

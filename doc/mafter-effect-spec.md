@@ -897,6 +897,7 @@ expression / HTML comp の `script.js` / plugin entry は、すべて fake FS �
   - DOM→raster: SVG `<foreignObject>` シリアライズ → `<img>` → `drawImage` → canvas。
   - エンコード: **WebCodecs `VideoEncoder` を第一候補**（webm/mp4）、フォールバックで **PNG 連番 + ffmpeg.wasm**。gif も連番から生成可。
   - **WebCodecs 入力・backpressure（確定・2026-07）**: raster canvas は `VideoFrame(canvas, timestamp/duration)` に直接渡し、`createImageBitmap` の中間 surface を作らない。`encodeQueueSize` が上限を超えた場合は固定間隔 polling ではなく `dequeue` event を待つ。いずれも frame 値・timestamp・合成結果を変えない内部最適化であり、abort / encoder close 時は保留待機を必ず解放する。
+  - **#78 E1 frame boundary（2027-01-02）**: export-relative fi の timestamp は round(fi × 1e6 / fps)、duration は次 boundary との差。Window / Worker / ordered multi-context 共通で、range の startFrame は scene 解決のみに使う。VideoFrame は encode の成否にかかわらず close（Worker transfer 後は Worker 所有）。queue 待機・Worker initialization/finish 中の abort/terminal error を解放する。mp4-muxer は整数 frameRate しか受け取らないため fractional fps では当該 hint を省略し、既定の高精度 timescale に PTS を渡す。既存 codec/quality/audio 設定は変更しない。
   - **Worker encode/mux（確定・2026-07）**: browser video export は、Window 側で決定論的な resolve / DOM render / capture / composite と `VideoFrame` 生成までを行い、対応環境では transferable `VideoFrame` を DedicatedWorker へ渡して `VideoEncoder` と mux を実行してよい。Window→Worker の未完了 frame は最大3枚に制限し、Worker ack と encoder `dequeue` の双方で backpressure を掛ける。abort 時は新規 capture を止め、Workerへ中止を通知し、保留 frame・encoder・Workerを解放する。Worker / transferable WebCodecs が利用不能な環境、透過 WebM、およびWorker経路が未対応の条件では同一timestamp・codec設定のWindow経路へフォールバックする。この分離はscene解決値・capture結果を変更しない（INV-2）。短尺fixtureでwall改善が確認できない間はruntime opt-inとし、既定のWindow経路を維持する。
   - **音声準備の並行化と長尺mux（確定・2026-07）**: 音声sourceの有無・出力metadata（48kHz stereo）は同期的に確定し、asset read / decode / `OfflineAudioContext` mix は映像の決定論render/encodeと並行してよい。muxへaudio chunkを追加してfinalizeする前には必ずmix完了を待つ。実測でrasterとの資源競合が解消するまでは並行化をruntime opt-inとし、既定は音声mix完了後に映像renderを始める。MP4 fast-startは予想video/audio chunk数を先に予約するregular MP4を優先し、全media chunkをfinalizeまで複製保持しない。公開APIが`Blob`を返す間、StreamTarget化だけで最終出力全体のメモリ保持をなくしたとは見なさない。frame timestamp・audio automation・scene解決値は不変とする。
   - **GPU compositor の encoder 直結（確定・2026-07）**: `alpha=false` の mp4 / webm は対応環境で GPU compositor を優先し、出力が comp の native 解像度と一致するときは最終 WebGL canvas を Canvas2D へ複製せずそのまま `VideoFrame` へ渡す。透過 WebM、PNG 連番、解像度スケールを伴う出力、CPU fallback、`compFrameCapture`（nested precomp / adjustment raster）および bundle bake は従来どおり Canvas2D surface を正とする。GPU 失敗時は同じ capture/op 列を CPU で再合成し、scene・timestamp・色空間設定を変えずに継続する。
@@ -3418,6 +3419,12 @@ readback=1 の場合だけ native-upload/direct の出力選択を readback に�
 - 子 result は独立した premultiplied RGBA8 texture と immutable canvas snapshot。子/孫 lease は frame-local、成功・失敗の finally で release。失効時は snapshot replay、別 API への texture 移送禁止。既定 OFF。子内の素材 capture と snapshot は残る。
 - retained image/canvas/text および resident result を WebGL2/WebGPU 共通の 256 MiB 予算で管理（resident owner 上限64 MiBも維持）。確保前 reserve、失敗/release/lossで返却。保持済みの texture を実行中に追い出さず、予算超過は従来経路。見積もりは永続 texture の論理バイトのみ、scratch/driver overhead/CPU canvas は範囲外。
 - C3 bench は depth 1/2、siblings、unsupported fallback、budget/loss と frame-local cleanup、C1/C2 の既存 gate を確認する。
+
+### §27.14.9 #78 D1/D2/E1 — backend capability / codec end-to-end gate
+
+- adjustment の chain phase ごとに backend eligibility を共通関数で判定。WebGL2 は既存23 filter 型と mosaic raster、WebGPU は mosaic raster のみ、unknown/plugin/unsupported は理由つき fallback。device/capability の確認は別。C1 exact mosaic block≤32、C3 狭い eligible geometry の制限を維持。WebGPU へ GL texture を渡さない。WGSL 新規 effect と matte/alpha の直接合成は実GPU parity gate 後の独立作業。
+- D2: preview bake の現行条件（processPixels/previewBakeRequired/full displacement/lens）を維持。GPU 実装の存在だけでは forced bake を解除しない。PixelSorter の stable sort / throughput proof が無ければ CPU Worker を維持。
+- A0 codec probe: 実 production exportComposition の非ゼロ range・fractional fps、Window / Worker / ordered multi-context、direct final surface on/off、resident fixture を計測。source frame 時刻 / duration、actual backend surface count、encoder queue peak / wait、Canvas API、wall、mux 後 frame count と decoded 内容を記録。診断 readback は計測外。mux の container timestamp 量子化と WebCodecs 入力 timestamp は別集計。codec unsupported は PASS としない。物理 HW encode の証明ではない。
 
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 

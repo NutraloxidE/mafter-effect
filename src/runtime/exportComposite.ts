@@ -26,8 +26,7 @@ import { retainedTextureBudget } from "./compositor/retainedSourceCache";
 import { Canvas2DCompositor } from "./compositor/Canvas2DCompositor";
 import { WebGl2Compositor, canUseGpuFilters, canUseGpuText, canUseWebGl2Compositor, type ResidentLayerLease } from "./compositor/WebGL2Compositor";
 import { isGpuCompositorEnabled } from "./compositor/gpuCompositorFlag";
-import { isGpuEffectSupported } from "./compositor/gpuEffectRegistry";
-import { GPU_FILTER_EFFECTS } from "./compositor/gpuFilters";
+import { gpuAdjustmentCapability } from "./compositor/gpuChainCapability";
 import { textInverse, textPlacement, textRasterScale, type GpuTextQuad, type TextRect } from "./compositor/gpuText";
 import { imageQuad, isGpuQuadsEnabled, solidQuad, type GpuQuad } from "./compositor/gpuQuad";
 import { globalPluginRegistry } from "./pluginRegistry";
@@ -768,7 +767,7 @@ export async function compositeExportFrame(
     (options.enableGpuCompositor === true || isGpuCompositorEnabled())
     && layers.every((l) => !l.isAdjustment || (l.exportChain != null && isGpuAdjustmentChain(l.exportChain)));
   // WebGPU backend は CSS/SVG filter の pass を持たない。
-  const needsGpuFilters = layers.some((l) => l.exportChain != null && hasFilterEffects(l.exportChain));
+  const needsGpuFilters = layers.some((l) => l.exportChain != null && !gpuAdjustmentCapability(l.exportChain,"webgpu").ok);
   const useWebGpu = gpuWanted && !needsGpuFilters && isWebGpuCompositorEnabled() && await ensureWebGpuCompositor();
   const gpuEligible = gpuWanted && (useWebGpu || canUseWebGl2Compositor());
 
@@ -978,10 +977,10 @@ function opCanvas(o: Extract<GpuOp, { kind: "draw" }>): HTMLCanvasElement {
  * （blur の keyframe が 0 の区間など）は素通しなので true。
  */
 function isGpuAdjustmentChain(chain: ExportChain): boolean {
-  if (!chain.rasterChain.every((e) => isGpuEffectSupported(e.effect.type))) return false;
+  if (!gpuAdjustmentCapability(chain,"webgl2").ok) return false;
   if (!hasFilterEffects(chain)) return true;
   const effects = [...chain.preFilterEffects, ...chain.postFilterEffects];
-  return effects.every((e) => GPU_FILTER_EFFECTS.has(e.type)) && canUseGpuFilters(effects);
+  return canUseGpuFilters(effects);
 }
 
 function hasFilterEffects(chain: ExportChain): boolean {
