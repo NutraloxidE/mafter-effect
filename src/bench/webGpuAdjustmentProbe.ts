@@ -22,8 +22,21 @@ export const filterFixtures = [
   ["lens-reverse",effect("opticsCompensation",{fieldOfView:65,reverse:true,orientation:"diagonal",centerX:.52,centerY:.49})],
   ["wave",effect("wave",{amplitude:5,wavelength:37,phase:25,direction:"horizontal"})],
   ["ripple",effect("ripple",{amplitude:5,radius:40,frequency:2,centerX:.45,centerY:.6})],
+  ["grain-mono",effect("noiseGrain",{amount:.28,size:1.3,seed:42,monochrome:true})],
+  ["grain-rgb",effect("noiseGrain",{amount:.31,size:2.5,seed:12,monochrome:false})],
+  ["turbulence",effect("turbulentDisplace",{amount:9,size:41,complexity:3,evolution:25,randomSeed:31})],
+  ["fast-turbulence",effect("fastTurbulentDisplace",{amount:13,size:26,complexity:2,randomSeed:22})],
+  ["fast-wave",effect("fastWave",{amplitude:8,wavelength:32,phase:31,direction:"vertical"})],
+  ["fast-ripple",effect("fastRipple",{amplitude:8,radius:62,frequency:3,centerX:.42,centerY:.58})],
+  ["dither-bayer",effect("ditherDissolve",{completion:.45,pattern:"bayer"})],
+  ["dither-blue",effect("ditherDissolve",{completion:.52,pattern:"blueNoise"})],
+  ["mosaic-lite",effect("mosaicLite",{blockSize:9})],
+  ["glitch",effect("glitchSlice",{intensity:.9,maxShift:18,sliceHeight:6,seed:12,evolution:15})],
+  ["stretch",effect("pixelStretch",{length:64,linePos:.4,density:.7,direction:"right"})],
+  ["stretch-two-stage",effect("pixelStretch",{length:180,linePos:.4,density:.7,direction:"left"})],
+  ["strips",effect("pixelSortLite",{streakLength:20,intensity:.8,threshold:.2,stripWidth:6,angle:27,phase:15})],
 ] as const;
-export const filterPassCount=(fx:ResolvedEffect)=>fx.type==="blur"?2:1;
+export const filterPassCount=(fx:ResolvedEffect)=>fx.type==="blur"||(fx.type==="pixelStretch"&&Number(fx.props.length)>127.5)?2:1;
 
 function canvas(w:number,h:number,alpha:boolean) {
   const c=document.createElement("canvas"); c.width=w;c.height=h;
@@ -64,6 +77,7 @@ export async function runWebGpuAdjustmentProbe(){
     ...filterFixtures.map(([name,fx])=>({name,chain:makeChain([fx]),count:filterPassCount(fx)})),
     {name:"mixed-slot-rollover",chain:makeChain(Array.from({length:9},(_,i)=>filterFixtures[i%3]![1]),[filterFixtures[5]![1],filterFixtures[0]![1]],true),count:11},
     {name:"lut-blur-rollover",chain:makeChain([filterFixtures[8]![1],filterFixtures[9]![1],filterFixtures[10]![1],filterFixtures[8]![1],filterFixtures[11]![1]], [filterFixtures[8]![1],filterFixtures[9]![1]],true),count:11},
+    {name:"noise-table-rollover",chain:makeChain(Array.from({length:9},(_,i)=>filterFixtures[16+i%6]![1]),[filterFixtures[17]![1],filterFixtures[22]![1]],true),count:11},
     {name:"zero-disabled",chain:makeChain([effect("tint",{amount:0}),{...effect("blur"),enabled:false}]),count:0},
   ];
   const g=globalThis as typeof globalThis&{__mafterWebGpuOutput?:"canvas"|"readback"};

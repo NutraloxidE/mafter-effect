@@ -3438,6 +3438,12 @@ readback=1 の場合だけ native-upload/direct の出力選択を readback に�
 - 既存 64B uniform header に最大1024B の read-only table を付け、pass ごとの submission slot を共有。小さい op は header のみ書く。table は gradient の packed RGB 又は blur の float tap pair。slot reuse は submit 後。大半径 blur（GL downsample/upscale）、未実装 effect、失敗 chain は従来経路。preview bake・matte・normal layer・既定 flag は不変。
 - D1a と同じ seam/production gate、透明 premultiplied と opaque maxAbs≤3 / mean≤0.5、repeat exact、実際の GPU pass 数、blur limit fallback を検証。未達 effect は capability に追加しない。
 
+### §27.14.12 #78 D1c — deterministic noise / packed LUT adjustment passes
+
+- Shared GL noise compiler (SVG Perlin 256×5 RG32F table, octave/stitch/seed/bias) and packed byte LUT for dither, displacement and strips. GPU shader implements existing GL equations, not a new RNG; frame and params are inputs, no time-dependent state. Candidate noiseGrain, turbulentDisplace, fastTurbulentDisplace, fastWave, fastRipple, ditherDissolve, mosaicLite, glitchSlice, pixelStretch, pixelSortLite.
+- Uniform slot table capacity 10240B + 64B header (within guaranteed 16KiB); write only used bytes (noise full float table, byte LUT packed four codes/word, prior gradient/blur unchanged). LUT overflow or unsupported chain retains GL fallback. No intermediate pixel readback, no normal-layer/matte/preview bake/default changes.
+- D1 seam/production parity gates unchanged; validate seeded noise, transparent/opaque, distinct LUT across submit rollover, actual dispatch, multi-stage displacement, no-op, unsupported. Only parity-verified types admitted; other candidates remain fallback.
+
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 
 §27.4 の 2 モードを実装するための変更点（spec 確定済み・Cursor 主導）。**先に spec（本節）、次に実装**の順を守る。

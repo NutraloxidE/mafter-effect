@@ -1,18 +1,30 @@
 // D1a: WebGPU adjustment-only passes. Shared parameter compilation is in gpuFilters.ts.
+import { MOSAIC_TILE_MIN_DIM, MOSAIC_TILE_MAX_DIM } from "../effectSvg";
 import { BOX_MIN_SIGMA, MAX_FULL_RES_SIGMA, boxBlurKernel, gaussBlurKernel, linearTaps, gradientLut, type GpuFilterOp } from "./gpuFilters";
 
 export const WEBGPU_ADJUSTMENT_FILTERS: ReadonlySet<string> = new Set([
   "tint", "posterize", "scanlines", "chromaSplit", "linearWipe", "angularWipe",
   "gradientMap", "opticsCompensation", "wave", "ripple", "blur",
+  "noiseGrain", "turbulentDisplace", "fastTurbulentDisplace", "fastWave", "fastRipple",
+  "ditherDissolve", "mosaicLite", "glitchSlice", "pixelStretch", "pixelSortLite",
 ]);
 
-export const ADJUSTMENT_UNIFORM_BYTES = 64 + 1024;
+export const ADJUSTMENT_UNIFORM_BYTES = 64 + 10240;
 
 /** Shared static admission: large sigma uses GL down/upscale, not this full-resolution pass. */
 export function webGpuAdjustmentEffectSupported(type:string, props:Record<string,unknown>): boolean {
   if(!WEBGPU_ADJUSTMENT_FILTERS.has(type))return false;
   const sigma=props.blurriness;
   return type!=="blur" || typeof sigma!=="number" || !Number.isFinite(sigma) || sigma<=MAX_FULL_RES_SIGMA;
+}
+
+/** Pack byte LUTs without float conversion (WGSL reads bytes in little-endian word order). */
+function bytePayload(header:readonly number[],bytes:Uint8Array):Float32Array<ArrayBuffer>|null {
+  if(!bytes.length||bytes.length>ADJUSTMENT_UNIFORM_BYTES-64||!header.every(Number.isFinite))return null;
+  const out=new Float32Array(16+Math.ceil(bytes.length/4));out.set(header);
+  const raw=new Uint32Array(out.buffer);
+  for(let i=0;i<bytes.length;i++)raw[16+(i>>2)]!|=bytes[i]!<<((i&3)*8);
+  return out;
 }
 
 /** Four aligned vec4s, plus optional packed table. Each slot is written once per submission. */
@@ -26,14 +38,37 @@ export function webGpuAdjustmentUniform(op: GpuFilterOp): Float32Array<ArrayBuff
     return out.every(Number.isFinite) ? out : null;
   }
   if (op.kind === "gradient") {
-    const payload=new Float32Array(ADJUSTMENT_UNIFORM_BYTES/4);
+    const payload=new Float32Array(16+256);
     payload.set([7,op.amount]);
     const bytes=gradientLut(op.table);
     const raw=new Uint32Array(payload.buffer);
     for(let i=0;i<256;i++)raw[16+i]=bytes[4*i]! | (bytes[4*i+1]!<<8) | (bytes[4*i+2]!<<16);
     return payload;
   }
-  if (op.kind !== "pass" || op.scale !== 1 || op.lut) return null;
+  if(op.kind==="mosaic"){
+    out.set([15,op.block,Math.min(MOSAIC_TILE_MAX_DIM,Math.max(MOSAIC_TILE_MIN_DIM,op.block))]);return out;
+  }
+  if(op.kind==="displace"){
+    if(op.scale!==1)return null;
+    return bytePayload([16,op.map.scale,op.codeAxis==="x"?1:0,op.moveAxis==="x"?1:0,op.shift,op.map.codes.length],op.map.codes);
+  }
+  if (op.kind !== "pass" || op.scale !== 1) return null;
+  if(op.lut){
+    const data=op.lut.data(),f=op.floats,i=op.ints;
+    if((op.pass==="grain"||op.pass==="turbulence")&&data instanceof Float32Array&&op.lut.w===256&&op.lut.h===5&&data.length===2560){
+      const payload=new Float32Array(ADJUSTMENT_UNIFORM_BYTES/4);
+      payload.set([op.pass==="grain"?12:13,i?.uOctaves?.[0]??0,f.uFreq![0]!,f.uFreq![1]!]);
+      payload.set(i?.uStitch??[0,0],4);
+      if(op.pass==="grain"){payload[6]=f.uAmount![0]!;payload[7]=i?.uMono?.[0]??0;}
+      else {payload[6]=f.uScale![0]!;payload.set(f.uBias!,8);payload.set(f.uOffset!,10);}
+      payload.set(data,16);return payload.every(Number.isFinite)?payload:null;
+    }
+    if(op.pass==="dither"&&data instanceof Uint8Array&&data.length===op.lut.w*op.lut.h)
+      return bytePayload([14,op.lut.w,op.lut.h],data);
+    if(op.pass==="strips"&&data instanceof Uint8Array&&data.length===op.lut.w)
+      return bytePayload([17,f.uAngle![0]!,f.uWidth![0]!,f.uScale![0]!,...f.uLayer!,...f.uGate!,data.length],data);
+    return null;
+  }
   const f = op.floats;
   switch (op.pass) {
     case "tint":
@@ -68,18 +103,50 @@ export function webGpuAdjustmentPasses(op:GpuFilterOp):Float32Array<ArrayBuffer>
   const taps=linearTaps(op.sigma<BOX_MIN_SIGMA?gaussBlurKernel(op.sigma):boxBlurKernel(op.sigma));
   if(taps.length>256||!taps.every(Number.isFinite))return null;
   return [0,1].map(axis=>{
-    const p=new Float32Array(ADJUSTMENT_UNIFORM_BYTES/4);
+    const p=new Float32Array(16+taps.length);
     p.set([11,taps.length/2,axis===0?1:0,axis===1?1:0]);p.set(taps,16);
     return p;
   });
 }
 
 export const ADJUSTMENT_FILTER_WGSL = /* wgsl */ `
-struct Params { a: vec4f, b: vec4f, c: vec4f, d: vec4f, table: array<vec4u,64> };
+struct Params { a: vec4f, b: vec4f, c: vec4f, d: vec4f, table: array<vec4u,640> };
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> u: Params;
 @group(0) @binding(2) var linearSampler: sampler;
 fn tableAt(i:u32)->u32 { return u.table[i/4u][i%4u]; }
+fn byteAt(i:u32)->f32 {return f32((tableAt(i/4u)>>((i%4u)*8u))&255u)/255.0;}
+fn noisePerm(i:i32)->i32 {return i32(bitcast<f32>(tableAt(2048u+2u*u32(i&255))));}
+fn gradientDot(i:i32,row:u32,v:vec2f)->f32{
+  let j=2u*(256u*row+u32(i&255));
+  return dot(vec2f(bitcast<f32>(tableAt(j)),bitcast<f32>(tableAt(j+1u))),v);
+}
+fn fractalNoise(p:vec2f)->vec3f{
+  var sum=vec3f(0.0);var v=p*u.a.zw;var stitch=vec2i(u.b.xy);var amp=1.0;
+  for(var i=0;i<i32(u.a.y);i++){
+    let cell=floor(v);let r0=v-cell;let r1=r0-1.0;
+    var b0=vec2i(cell);var b1=b0+1;
+    if(stitch.x>0){if(b0.x>=stitch.x){b0.x-=stitch.x;}if(b1.x>=stitch.x){b1.x-=stitch.x;}}
+    if(stitch.y>0){if(b0.y>=stitch.y){b0.y-=stitch.y;}if(b1.y>=stitch.y){b1.y-=stitch.y;}}
+    let l0=noisePerm(b0.x);let l1=noisePerm(b1.x);
+    let b00=noisePerm(l0+b0.y);let b10=noisePerm(l1+b0.y);let b01=noisePerm(l0+b1.y);let b11=noisePerm(l1+b1.y);
+    let s=r0*r0*(3.0-2.0*r0);
+    for(var c=0u;c<3u;c++){
+      let a=mix(gradientDot(b00,c,r0),gradientDot(b10,c,vec2f(r1.x,r0.y)),s.x);
+      let b=mix(gradientDot(b01,c,vec2f(r0.x,r1.y)),gradientDot(b11,c,r1),s.x);
+      sum[c]+=mix(a,b,s.y)*amp;
+    }
+    v*=2.0;stitch*=2;amp*=.5;
+  }
+  return clamp((sum+1.0)*.5,vec3f(0.0),vec3f(1.0));
+}
+fn mosaicChannel(v:f32)->f32{
+  let hi=(1.0-.5/u.a.y)*255.0;let lo=(.5/u.a.y)*255.0;
+  let t=clamp(v,0.0,u.a.z-1.0);let i=floor(t);
+  let a=floor(hi+(lo-hi)*(i/u.a.z)+.5);
+  let b=floor(hi+(lo-hi)*(min(i+1.0,u.a.z-1.0)/u.a.z)+.5);
+  return floor(mix(a,b,t-i)+.5)/255.0;
+}
 fn linearAt(p:vec2f)->vec4f {
   return textureSampleLevel(src,linearSampler,p/vec2f(textureDimensions(src)),0.0);
 }
@@ -182,6 +249,41 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         sum+=(blurTap(pos.xy+offset)+blurTap(pos.xy-offset))*bitcast<f32>(tableAt(2u*i+1u));
       }
       return sum;
+    }
+    case 12: {
+      var n=fractalNoise(pos.xy);
+      if(u.b.w!=0.0){n=vec3f(.33*(n.r+n.g+n.b));}
+      let g=clamp(s+u.b.z*vec4f(n,1.0)-.5*u.b.z,vec4f(0.0),vec4f(1.0));
+      return vec4f(min(g.rgb,vec3f(g.a)),g.a)*s.a;
+    }
+    case 13: {
+      let n=clamp(fractalNoise(pos.xy-u.c.zw).rg+u.c.xy,vec2f(0.0),vec2f(1.0));
+      return warped(pos.xy+u.b.z*(n-.5));
+    }
+    case 14: {
+      let q=vec2u(pos.xy)%vec2u(u.a.yz);
+      return s*byteAt(q.y*u32(u.a.y)+q.x);
+    }
+    case 15: {
+      let q=pos.xy-.5;let k=(q-u.a.y*floor(q/u.a.y)+.5)*u.a.z/u.a.y-.5;
+      return at(vec2i(floor(pos.xy+u.a.y*(vec2f(mosaicChannel(k.x),mosaicChannel(k.y))-.5))));
+    }
+    case 16: {
+      let p=pos.xy-u.b.x;
+      if(any(p<vec2f(0.0))||any(p>vec2f(textureDimensions(src)))){return vec4f(0.0);}
+      let code=min(u32(select(p.y,p.x,u.a.z!=0.0)),u32(u.b.y)-1u);
+      let moved=u.a.y*(byteAt(code)-.5);let neutral=u.a.y*(128.0/255.0-.5);
+      return at(vec2i(floor(p+select(vec2f(neutral,moved),vec2f(moved,neutral),u.a.w!=0.0))));
+    }
+    case 17: {
+      let d=pos.xy-u.b.xy*.5;let c=cos(u.a.y);let n=sin(u.a.y);
+      let local=vec2f(c*d.x+n*d.y,-n*d.x+c*d.y)+u.b.xy*.5;
+      let strip=i32(floor(local.x/u.a.z));
+      var moved=0.0;
+      if(strip>=0&&strip<i32(u.c.x)&&local.y>=0.0&&local.y<=u.b.y){moved=u.a.w*(byteAt(u32(strip))-.5);}
+      let gate=clamp(dot(straight(s),vec3f(.2125,.7154,.0721))*u.b.z+u.b.w,0.0,1.0);
+      let streak=warped(pos.xy+vec2f(0.0,moved))*gate;
+      return streak+s*(1.0-gate)*(1.0-streak.a);
     }
     default: { return s; }
   }
