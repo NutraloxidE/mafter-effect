@@ -31,7 +31,7 @@
 //     途中 submit して再利用）、順序を保ったまま submit 回数をレイヤ数に比例させない。
 
 import { gpuFilterOps } from "./gpuFilters";
-import { ADJUSTMENT_FILTER_WGSL, ADJUSTMENT_UNIFORM_BYTES, webGpuAdjustmentPasses } from "./webGpuAdjustmentFilters";
+import { ADJUSTMENT_FILTER_WGSL, ADJUSTMENT_UNIFORM_BYTES, webGpuAdjustmentPasses, webGpuComplexAdjustmentPlan } from "./webGpuAdjustmentFilters";
 import { gpuAdjustmentCapability } from "./gpuChainCapability";
 import type { BlendMode } from "../../core/schema";
 import type { ExportChain } from "../exportComposite";
@@ -228,6 +228,7 @@ interface FrameTargets {
   w: number;
   h: number;
   accum: [GPUTexture, GPUTexture];
+  adjustmentScratch: Map<string, MosaicTemp>;
   /** source texture pool（POOL_SIZE 枚・straight）。 */
   src: GPUTexture[];
   /** blend bind group: [pool index][読む accumulator index]。 */
@@ -574,6 +575,7 @@ export async function ensureWebGpuCompositor(): Promise<boolean> {
 
 function destroyTargets(t: FrameTargets): void {
   t.accum.forEach((x) => x.destroy());
+  t.adjustmentScratch.forEach(x=>x.tex.destroy());
   t.src.forEach((x) => x.destroy());
   t.straight?.destroy();
   t.readBuffer?.destroy();
@@ -640,7 +642,7 @@ function ensureTargets(s: GpuState, w: number, h: number): FrameTargets {
   const readback = s.output === "readback";
   const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
   s.targets = {
-    w, h, accum, src, blendBind,
+    w, h, accum, src, blendBind, adjustmentScratch:new Map(),
     normalBind: src.map((srcTex) => device.createBindGroup({
       layout: s.normalPipeline.getBindGroupLayout(0),
       entries: [{ binding: 0, resource: srcTex.createView() }],
@@ -975,26 +977,54 @@ export class WebGpuCompositor implements RasterCompositor {
   private applyFilters(effects: ExportChain["preFilterEffects"], frame: number): void {
     const ops = gpuFilterOps(effects, {w: this.nw, h: this.nh, frame});
     if (!ops) throw new Error("WebGPU adjustment: filter compilation failed");
-    const uniforms = ops.map(webGpuAdjustmentPasses);
-    if (uniforms.some(u => !u)) throw new Error("WebGPU adjustment: unsupported filter operation");
-    for (const u of uniforms.flatMap(v=>v??[])) {
-      this.endNormalPass();
-      const i = this.takeSlot();
-      const params = this.s.adjustmentParams[i]!;
-      this.s.device.queue.writeBuffer(params, 0, u!);
-      const writeIdx = 1-this.readIdx;
-      const bind = this.s.device.createBindGroup({
-        layout: this.s.adjustmentPipeline.getBindGroupLayout(0),
-        entries: [
-          {binding:0, resource:this.t.accum[this.readIdx]!.createView()},
-          {binding:1, resource:{buffer:params}},
-          {binding:2, resource:this.s.adjustmentSampler},
-        ],
-      });
-      pass(this.encoder, this.t.accum[writeIdx]!.createView(), this.s.adjustmentPipeline, bind);
-      this.readIdx = writeIdx;
-      stats.adjustmentPasses++;
+    const plans=ops.map(op=>{
+      const complex=webGpuComplexAdjustmentPlan(op,this.nw,this.nh);
+      return complex?{complex,uniforms:null}:{complex:null,uniforms:webGpuAdjustmentPasses(op)};
+    });
+    if(plans.some(p=>!p.complex&&!p.uniforms))throw new Error("WebGPU adjustment: unsupported filter operation");
+    for(const p of plans){
+      if(p.complex){
+        const sizeMap=p.complex.sizes;
+        const scratch=new Map<string,GPUTexture>();
+        for(const [key,dims] of Object.entries(sizeMap))scratch.set(key,this.adjustmentScratch(key,dims[0],dims[1]));
+        const outputIdx=1-this.readIdx;
+        const tex=(key:string)=>key==="input"?this.t.accum[this.readIdx]!:key==="output"?this.t.accum[outputIdx]!:scratch.get(key)!;
+        for(const step of p.complex.passes)this.adjustmentPass(step.uniform,tex(step.src),tex(step.dst),step.aux?tex(step.aux):undefined);
+        this.readIdx=outputIdx;
+      }else for(const u of p.uniforms!){
+        const writeIdx=1-this.readIdx;
+        this.adjustmentPass(u,this.t.accum[this.readIdx]!,this.t.accum[writeIdx]!);
+        this.readIdx=writeIdx;
+      }
     }
+  }
+
+  private adjustmentScratch(key:string,w:number,h:number):GPUTexture {
+    const pool=this.t.adjustmentScratch, old=pool.get(key);
+    if(old?.w===w&&old.h===h)return old.tex;
+    let bytes=w*h*4;
+    for(const [k,v] of pool)if(k!==key)bytes+=v.w*v.h*4;
+    if(bytes>128*1024*1024||w>this.s.device.limits.maxTextureDimension2D||h>this.s.device.limits.maxTextureDimension2D)
+      throw new Error("WebGPU adjustment: scratch budget exceeded");
+    if(old){this.submit();old.tex.destroy();pool.delete(key);}
+    const tex=makeTexture(this.s.device,w,h,"mafter-adjustment-"+key);
+    pool.set(key,{w,h,tex});return tex;
+  }
+
+  private adjustmentPass(u:Float32Array<ArrayBuffer>,src:GPUTexture,dst:GPUTexture,aux=src):void {
+    if(src===dst||aux===dst)throw new Error("WebGPU adjustment: feedback alias");
+    this.endNormalPass();
+    const i=this.takeSlot(),params=this.s.adjustmentParams[i]!;
+    this.s.device.queue.writeBuffer(params,0,u);
+    const bind=this.s.device.createBindGroup({
+      layout:this.s.adjustmentPipeline.getBindGroupLayout(0),
+      entries:[
+        {binding:0,resource:src.createView()},{binding:1,resource:{buffer:params}},
+        {binding:2,resource:this.s.adjustmentSampler},{binding:3,resource:aux.createView()},
+      ],
+    });
+    pass(this.encoder,dst.createView(),this.s.adjustmentPipeline,bind);
+    stats.adjustmentPasses++;
   }
 
   private applyMosaic(blockSize: number): void {

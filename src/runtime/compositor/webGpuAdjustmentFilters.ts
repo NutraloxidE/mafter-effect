@@ -1,21 +1,22 @@
 // D1a: WebGPU adjustment-only passes. Shared parameter compilation is in gpuFilters.ts.
 import { MOSAIC_TILE_MIN_DIM, MOSAIC_TILE_MAX_DIM } from "../effectSvg";
-import { BOX_MIN_SIGMA, MAX_FULL_RES_SIGMA, boxBlurKernel, gaussBlurKernel, linearTaps, gradientLut, type GpuFilterOp } from "./gpuFilters";
+import { BOX_MIN_SIGMA, MAX_FULL_RES_SIGMA, boxBlurKernel, gaussBlurKernel, linearTaps, gradientLut, downscaledBlur, type GpuFilterOp } from "./gpuFilters";
 
 export const WEBGPU_ADJUSTMENT_FILTERS: ReadonlySet<string> = new Set([
   "tint", "posterize", "scanlines", "chromaSplit", "linearWipe", "angularWipe",
   "gradientMap", "opticsCompensation", "wave", "ripple", "blur",
   "noiseGrain", "turbulentDisplace", "fastTurbulentDisplace", "fastWave", "fastRipple",
-  "ditherDissolve", "mosaicLite", "glitchSlice", "pixelStretch", "pixelSortLite",
+  "ditherDissolve", "mosaicLite", "glitchSlice", "pixelStretch", "pixelSortLite", "hyperGlow",
 ]);
 
 export const ADJUSTMENT_UNIFORM_BYTES = 64 + 10240;
 
-/** Shared static admission: large sigma uses GL down/upscale, not this full-resolution pass. */
+/** UI ranges bound reduction work. Out-of-range imports retain the GL route. */
 export function webGpuAdjustmentEffectSupported(type:string, props:Record<string,unknown>): boolean {
   if(!WEBGPU_ADJUSTMENT_FILTERS.has(type))return false;
-  const sigma=props.blurriness;
-  return type!=="blur" || typeof sigma!=="number" || !Number.isFinite(sigma) || sigma<=MAX_FULL_RES_SIGMA;
+  const limit=type==="blur"?500:type==="hyperGlow"?200:undefined;
+  const size=type==="blur"?props.blurriness:props.radius;
+  return limit===undefined || typeof size!=="number" || !Number.isFinite(size) || size<=limit;
 }
 
 /** Pack byte LUTs without float conversion (WGSL reads bytes in little-endian word order). */
@@ -109,11 +110,59 @@ export function webGpuAdjustmentPasses(op:GpuFilterOp):Float32Array<ArrayBuffer>
   });
 }
 
+type AdjustmentSurface = "input"|"output"|"full0"|"full1"|"small0"|"small1";
+export interface ComplexAdjustmentPass {
+  src:AdjustmentSurface; dst:AdjustmentSurface; aux?:AdjustmentSurface;
+  uniform:Float32Array<ArrayBuffer>;
+}
+export interface ComplexAdjustmentPlan {
+  passes:ComplexAdjustmentPass[];
+  sizes:Partial<Record<AdjustmentSurface,readonly [number,number]>>;
+}
+const header=(values:readonly number[])=>{const u=new Float32Array(16);u.set(values);return u;};
+
+/** Route only complex ops here. The input accumulator remains immutable for glow. */
+export function webGpuComplexAdjustmentPlan(op:GpuFilterOp,w:number,h:number):ComplexAdjustmentPlan|null {
+  if(op.kind!=="glow"&&(op.kind!=="blur"||op.sigma<=MAX_FULL_RES_SIGMA))return null;
+  if(!Number.isFinite(op.sigma)||op.sigma<=0||op.sigma>(op.kind==="glow"?200:500))return null;
+  const passes:ComplexAdjustmentPass[]=[];
+  const sizes:ComplexAdjustmentPlan["sizes"]={};
+  const glow=op.kind==="glow";
+  const source=glow?"full0":"input";
+  const result=glow?"full1":"output";
+  if(glow){
+    sizes.full0=[w,h];sizes.full1=[w,h];
+    passes.push({src:"input",dst:"full0",uniform:header([20,op.slope,op.intercept])});
+  }
+  if(op.sigma<=MAX_FULL_RES_SIGMA){
+    const u=webGpuAdjustmentPasses({kind:"blur",sigma:op.sigma});
+    if(!u)return null;
+    // Bright is full0; use full1 then full0 to preserve original accumulator.
+    passes.push({src:"full0",dst:"full1",uniform:u[0]!},{src:"full1",dst:"full0",uniform:u[1]!});
+  } else {
+    const small=downscaledBlur(op.sigma),pad=boxBlurKernel(small.sigma).length;
+    const taps=linearTaps(boxBlurKernel(small.sigma));
+    if(taps.length>256||!taps.every(Number.isFinite))return null;
+    const dims=[Math.ceil(w/small.factor)+2*pad,Math.ceil(h/small.factor)+2*pad] as const;
+    sizes.small0=dims;sizes.small1=dims;
+    const axis=(x:number,y:number)=>{
+      const u=new Float32Array(16+taps.length);u.set([11,taps.length/2,x,y]);u.set(taps,16);return u;
+    };
+    passes.push({src:source,dst:"small0",uniform:header([18,small.factor,pad])},
+      {src:"small0",dst:"small1",uniform:axis(1,0)},{src:"small1",dst:"small0",uniform:axis(0,1)},
+      {src:"small0",dst:result,uniform:header([19,small.factor,pad])});
+  }
+  if(glow)passes.push({src:"input",dst:"output",aux:op.sigma<=MAX_FULL_RES_SIGMA?"full0":"full1",
+    uniform:header([21,op.intensity,0,0,op.tint.r,op.tint.g,op.tint.b])});
+  return passes.every(p=>p.src!==p.dst&&p.aux!==p.dst&&p.uniform.slice(0,16).every(Number.isFinite))?{passes,sizes}:null;
+}
+
 export const ADJUSTMENT_FILTER_WGSL = /* wgsl */ `
 struct Params { a: vec4f, b: vec4f, c: vec4f, d: vec4f, table: array<vec4u,640> };
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> u: Params;
 @group(0) @binding(2) var linearSampler: sampler;
+@group(0) @binding(3) var auxTexture: texture_2d<f32>;
 fn tableAt(i:u32)->u32 { return u.table[i/4u][i%4u]; }
 fn byteAt(i:u32)->f32 {return f32((tableAt(i/4u)>>((i%4u)*8u))&255u)/255.0;}
 fn noisePerm(i:i32)->i32 {return i32(bitcast<f32>(tableAt(2048u+2u*u32(i&255))));}
@@ -284,6 +333,20 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       let gate=clamp(dot(straight(s),vec3f(.2125,.7154,.0721))*u.b.z+u.b.w,0.0,1.0);
       let streak=warped(pos.xy+vec2f(0.0,moved))*gate;
       return streak+s*(1.0-gate)*(1.0-streak.a);
+    }
+    case 18: {
+      let factor=i32(u.a.y);
+      let base=(vec2i(pos.xy)-i32(u.a.z))*factor;
+      var sum=vec4f(0.0);
+      for(var y=0;y<factor;y++){for(var x=0;x<factor;x++){sum+=at(base+vec2i(x,y));}}
+      return sum/f32(factor*factor);
+    }
+    case 19: {return smoothAt(pos.xy/u.a.y+u.a.z-.5);}
+    case 20: {return vec4f(clamp(straight(s)*u.a.y+u.a.z,vec3f(0.0),vec3f(1.0))*s.a,s.a);}
+    case 21: {
+      var g=textureLoad(auxTexture,vec2i(pos.xy),0);
+      g=vec4f(min(g.rgb*u.a.y,vec3f(g.a))*u.b.rgb,g.a);
+      return s+g-s*g;
     }
     default: { return s; }
   }

@@ -154,8 +154,8 @@ try {
   const d1=JSON.parse(await readFile(await (await d1Event).path(),"utf8")).rows[0];
   assert.ok(["PASS","UNSUPPORTED"].includes(d1.status),JSON.stringify(d1));
   if(d1.status==="PASS"){
-    assert.equal(d1.seam.cases.length,66);
-    assert.equal(d1.production.length,30);
+    assert.equal(d1.seam.cases.length,82);
+    assert.equal(d1.production.length,37);
     assert.ok(d1.seam.cases.every(c=>c.stable.straightMax===0&&c.parity.pass));
     assert.ok(d1.production.every(c=>c.status==="PASS"));
   }

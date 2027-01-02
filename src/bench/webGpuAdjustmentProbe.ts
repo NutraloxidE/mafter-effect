@@ -35,8 +35,17 @@ export const filterFixtures = [
   ["stretch",effect("pixelStretch",{length:64,linePos:.4,density:.7,direction:"right"})],
   ["stretch-two-stage",effect("pixelStretch",{length:180,linePos:.4,density:.7,direction:"left"})],
   ["strips",effect("pixelSortLite",{streakLength:20,intensity:.8,threshold:.2,stripWidth:6,angle:27,phase:15})],
+  ["blur-down-boundary",effect("blur",{blurriness:13})],
+  ["blur-down-48",effect("blur",{blurriness:48})],
+  ["blur-down-200",effect("blur",{blurriness:200})],
+  ["blur-down-500",effect("blur",{blurriness:500})],
+  ["glow-small",effect("hyperGlow",{radius:7,threshold:.35,intensity:1.8,tint:{r:.7,g:.8,b:1,a:1}})],
+  ["glow-large",effect("hyperGlow",{radius:36,threshold:.3,intensity:1.4,tint:{r:1,g:.7,b:.4,a:1}})],
+  ["glow-quality",effect("hyperGlow",{radius:48,quality:.2,threshold:.25,intensity:.8})],
 ] as const;
-export const filterPassCount=(fx:ResolvedEffect)=>fx.type==="blur"||(fx.type==="pixelStretch"&&Number(fx.props.length)>127.5)?2:1;
+export const filterPassCount=(fx:ResolvedEffect)=>fx.type==="blur"?Number(fx.props.blurriness)>12?4:2:
+  fx.type==="hyperGlow"?Number(fx.props.radius??24)*Number(fx.props.quality??1)>12?6:4:
+  fx.type==="pixelStretch"&&Number(fx.props.length)>127.5?2:1;
 
 function canvas(w:number,h:number,alpha:boolean) {
   const c=document.createElement("canvas"); c.width=w;c.height=h;
@@ -78,6 +87,7 @@ export async function runWebGpuAdjustmentProbe(){
     {name:"mixed-slot-rollover",chain:makeChain(Array.from({length:9},(_,i)=>filterFixtures[i%3]![1]),[filterFixtures[5]![1],filterFixtures[0]![1]],true),count:11},
     {name:"lut-blur-rollover",chain:makeChain([filterFixtures[8]![1],filterFixtures[9]![1],filterFixtures[10]![1],filterFixtures[8]![1],filterFixtures[11]![1]], [filterFixtures[8]![1],filterFixtures[9]![1]],true),count:11},
     {name:"noise-table-rollover",chain:makeChain(Array.from({length:9},(_,i)=>filterFixtures[16+i%6]![1]),[filterFixtures[17]![1],filterFixtures[22]![1]],true),count:11},
+    {name:"complex-resize-rollover",chain:makeChain([filterFixtures[29]![1],filterFixtures[34]![1],filterFixtures[31]![1]],[filterFixtures[33]![1],filterFixtures[30]![1]],true),count:22},
     {name:"zero-disabled",chain:makeChain([effect("tint",{amount:0}),{...effect("blur"),enabled:false}]),count:0},
   ];
   const g=globalThis as typeof globalThis&{__mafterWebGpuOutput?:"canvas"|"readback"};
@@ -106,6 +116,6 @@ export async function runWebGpuAdjustmentProbe(){
       }catch(e){repeat.abort();throw e;}
     } catch(e){gpu.abort();cases.push({name:test.name,alpha,error:String(e),status:"FAIL"});}
   }
-  const unsupported=!gpuAdjustmentCapability(makeChain([effect("blur",{blurriness:13})]),"webgpu").ok;
+  const unsupported=!gpuAdjustmentCapability(makeChain([effect("blur",{blurriness:501})]),"webgpu").ok;
   return {status:cases.every(c=>c.status==="PASS")&&unsupported?"PASS":"FAIL",cases,unsupported};
 }

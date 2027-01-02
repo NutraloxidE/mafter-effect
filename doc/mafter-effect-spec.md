@@ -3444,6 +3444,12 @@ readback=1 の場合だけ native-upload/direct の出力選択を readback に�
 - Uniform slot table capacity 10240B + 64B header (within guaranteed 16KiB); write only used bytes (noise full float table, byte LUT packed four codes/word, prior gradient/blur unchanged). LUT overflow or unsupported chain retains GL fallback. No intermediate pixel readback, no normal-layer/matte/preview bake/default changes.
 - D1 seam/production parity gates unchanged; validate seeded noise, transparent/opaque, distinct LUT across submit rollover, actual dispatch, multi-stage displacement, no-op, unsupported. Only parity-verified types admitted; other candidates remain fallback.
 
+### §27.14.13 #78 D1d — multi-target downscale blur / Hyper Glow
+
+- Blur sigma ≤500 and Hyper Glow radius ≤200 (existing UI ranges) use shared GL kernel, downscale factor / padding, box reduction and bilinear transparent upsampling. Glow retains original accumulator, thresholds straight color, blurs premultiplied bright source, then screen-combines using existing GL formula. Larger/malformed unsupported work falls back; no preview/matte/normal-layer/default changes.
+- Complex pass plan uses original/output accumulators plus at most two full-size and two reduced scratch textures, 128MiB logical scratch cap, lazy allocation/reuse on matching dimensions. Submit before destroying/replacing scratch referenced by pending commands; release alongside frame targets on resize/dispose/loss. No src/dst feedback alias or GL/WG texture sharing. Reuse immutable uniform slots across submits, no intermediate pixel readback.
+- Existing D1 gate, test sigma across downscale boundary, large factors, soft/transparent edges, Glow small/large, mixed pre/raster/post, repeated size changes + slot rollover, actual backend and pass counts. Do not increase visual tolerance or enable failed cases.
+
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 
 §27.4 の 2 モードを実装するための変更点（spec 確定済み・Cursor 主導）。**先に spec（本節）、次に実装**の順を守る。

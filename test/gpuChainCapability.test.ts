@@ -20,11 +20,12 @@ describe("backend capability",()=>{
     expect(gpuAdjustmentCapability(mosaic,"webgl2").ok).toBe(true);
     expect(gpuAdjustmentCapability(mosaic,"webgpu").ok).toBe(true);
   });
-  it("keeps the larger downscaled blur chain on WebGL2",()=>{
+  it("keeps out-of-range blur on WebGL2",()=>{
     const c=(n:number)=>chain({postFilterEffects:[{type:"blur",enabled:true,props:{blurriness:n}}]});
     expect(gpuAdjustmentCapability(c(12),"webgpu")).toEqual({ok:true});
-    expect(gpuAdjustmentCapability(c(13),"webgpu")).toMatchObject({ok:false,phase:"post",reason:"unsupported:blur"});
-    expect(gpuAdjustmentCapability(c(13),"webgl2")).toEqual({ok:true});
+    expect(gpuAdjustmentCapability(c(13),"webgpu")).toEqual({ok:true});
+    expect(gpuAdjustmentCapability(c(501),"webgpu")).toMatchObject({ok:false,phase:"post",reason:"unsupported:blur"});
+    expect(gpuAdjustmentCapability(c(501),"webgl2")).toEqual({ok:true});
   });
   it("reports unsupported phases and invalid parameters",()=>{
     for(const backend of ["webgl2","webgpu"] as const) {
