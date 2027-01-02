@@ -32,7 +32,7 @@
 
 import { gpuFilterOps } from "./gpuFilters";
 import { ADJUSTMENT_FILTER_WGSL, ADJUSTMENT_UNIFORM_BYTES, webGpuAdjustmentPasses, webGpuComplexAdjustmentPlan } from "./webGpuAdjustmentFilters";
-import { calibratePixelSortAlphaLut } from "./pixelSortAlphaLut";
+import { calibratePixelSortAlphaLut, calibrateMeasuredPixelSortAlphaLut } from "./pixelSortAlphaLut";
 import { pixelSortCapacity, pixelSortShader, pixelSortUniform } from "./webGpuPixelSorter";
 import { parsePixelSortParams } from "../pixelSortParams";
 import { isPixelSortIdentity } from "../pixelSort";
@@ -1125,7 +1125,8 @@ export class WebGpuCompositor implements RasterCompositor {
       let pipeline:GPUComputePipeline|null=null;
       try {
         if(alpha&&!state.pixelSortAlphaLut){
-          const lut=calibratePixelSortAlphaLut(reason=>recordWebGpuFailure(`pixel-sort-alpha-lut-${reason}`));
+          const report=(reason: string)=>recordWebGpuFailure(`pixel-sort-alpha-lut-${reason}`);
+          const lut=calibratePixelSortAlphaLut(report) ?? await calibrateMeasuredPixelSortAlphaLut(device,report);
           if(!lut){
             recordWebGpuFailure("pixel-sort-alpha-calibration");
             throw new Error("Canvas2D alpha calibration incompatible");
