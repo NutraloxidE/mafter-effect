@@ -1,4 +1,4 @@
-import { runWebGpuAdjustmentProbe, filterFixtures } from "./webGpuAdjustmentProbe";
+import { runWebGpuAdjustmentProbe, filterFixtures, filterPassCount } from "./webGpuAdjustmentProbe";
 import { exportComposition, avcCodecString } from "../runtime/exporter";
 import { demuxPackedVideo } from "../runtime/packedDemux";
 import { videoFrameTiming } from "../runtime/videoFrameTiming";
@@ -158,7 +158,7 @@ async function runD1Probe() {
   const seam=await runWebGpuAdjustmentProbe();
   if(seam.status==="UNSUPPORTED")return seam;
   const cases=[];
-  for(const [name, fx] of [...filterFixtures,["unsupported-blur",{type:"blur",enabled:true,props:{blurriness:4}}] as const]) {
+  for(const [name, fx] of [...filterFixtures,["unsupported-blur",{type:"blur",enabled:true,props:{blurriness:13}}] as const]) {
     const {project,comp}=makeFixture("smoke","mosaic");
     const layer=comp.objects.at(-1)!;
     layer.effects=[{id:newObjectId(),type:fx.type,enabled:true,props:Object.fromEntries(Object.entries(fx.props).map(([k,v])=>[k,staticProp(v)]))}];
@@ -179,7 +179,7 @@ async function runD1Probe() {
         } else {
           const parity=diff(baseline,pixels,ctx.nw);
           const fallback=name==="unsupported-blur", glFrames=(g.__mafterGpuCompositorFrames??0)-glBefore;
-          const backendOk=fallback?stats.frames===0&&glFrames===1&&stats.adjustmentPasses===0:stats.frames===1&&stats.adjustmentPasses===1;
+          const backendOk=fallback?stats.frames===0&&glFrames===1&&stats.adjustmentPasses===0:stats.frames===1&&stats.adjustmentPasses===filterPassCount(fx);
           cases.push({name,parity,frames:stats.frames,passes:stats.adjustmentPasses,glFrames,status:parity?.pass&&backendOk?"PASS":"FAIL"});
         }
       }finally{ctx.dispose();}

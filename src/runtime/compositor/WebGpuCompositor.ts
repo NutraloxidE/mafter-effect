@@ -31,7 +31,7 @@
 //     途中 submit して再利用）、順序を保ったまま submit 回数をレイヤ数に比例させない。
 
 import { gpuFilterOps } from "./gpuFilters";
-import { ADJUSTMENT_FILTER_WGSL, webGpuAdjustmentUniform } from "./webGpuAdjustmentFilters";
+import { ADJUSTMENT_FILTER_WGSL, ADJUSTMENT_UNIFORM_BYTES, webGpuAdjustmentPasses } from "./webGpuAdjustmentFilters";
 import { gpuAdjustmentCapability } from "./gpuChainCapability";
 import type { BlendMode } from "../../core/schema";
 import type { ExportChain } from "../exportComposite";
@@ -283,6 +283,7 @@ interface GpuState {
   quad: QuadPass;
   adjustmentPipeline: GPURenderPipeline;
   adjustmentParams: GPUBuffer[];
+  adjustmentSampler: GPUSampler;
   mosaicDownPipeline: GPURenderPipeline;
   mosaicUpPipeline: GPURenderPipeline;
   presentPipeline: GPURenderPipeline;
@@ -469,7 +470,7 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
   const params = Array.from({ length: POOL_SIZE }, () =>
     device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
   const adjustmentParams = Array.from({ length: POOL_SIZE }, () =>
-    device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+    device.createBuffer({ size: ADJUSTMENT_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
   const initError = await device.popErrorScope();
   if (initError) {
     recordWebGpuFailure("init-validation");
@@ -479,7 +480,7 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
 
   const s: GpuState = {
     device, output, canvas, context,
-    blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline, adjustmentPipeline, adjustmentParams,
+    blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline, adjustmentPipeline, adjustmentParams, adjustmentSampler:device.createSampler({minFilter:"linear",magFilter:"linear",addressModeU:"clamp-to-edge",addressModeV:"clamp-to-edge"}),
     retained: new RetainedSourceCache<RetainedSource>((r) => { r.tex.destroy(); r.params.destroy(); }),
     images: new RetainedSourceCache<RetainedImage>((r) => r.tex.destroy()),
     quad,
@@ -974,9 +975,9 @@ export class WebGpuCompositor implements RasterCompositor {
   private applyFilters(effects: ExportChain["preFilterEffects"], frame: number): void {
     const ops = gpuFilterOps(effects, {w: this.nw, h: this.nh, frame});
     if (!ops) throw new Error("WebGPU adjustment: filter compilation failed");
-    const uniforms = ops.map(webGpuAdjustmentUniform);
+    const uniforms = ops.map(webGpuAdjustmentPasses);
     if (uniforms.some(u => !u)) throw new Error("WebGPU adjustment: unsupported filter operation");
-    for (const u of uniforms) {
+    for (const u of uniforms.flatMap(v=>v??[])) {
       this.endNormalPass();
       const i = this.takeSlot();
       const params = this.s.adjustmentParams[i]!;
@@ -987,6 +988,7 @@ export class WebGpuCompositor implements RasterCompositor {
         entries: [
           {binding:0, resource:this.t.accum[this.readIdx]!.createView()},
           {binding:1, resource:{buffer:params}},
+          {binding:2, resource:this.s.adjustmentSampler},
         ],
       });
       pass(this.encoder, this.t.accum[writeIdx]!.createView(), this.s.adjustmentPipeline, bind);

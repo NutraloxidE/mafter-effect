@@ -14,7 +14,16 @@ export const filterFixtures = [
   ["linearWipe",effect("linearWipe",{completion:.42,angle:23,feather:8})],
   ["angularWipe",effect("angularWipe",{completion:.73,startAngle:19,centerX:.42,centerY:.61,feather:5})],
   ["angular-hard",effect("angularWipe",{completion:.31,startAngle:36,feather:0})],
+  ["gradient",effect("gradientMap",{preset:"thermal",amount:.7,phase:17})],
+  ["blur-gauss",effect("blur",{blurriness:1.4})],
+  ["blur-box",effect("blur",{blurriness:8})],
+  ["blur-limit",effect("blur",{blurriness:12})],
+  ["lens",effect("opticsCompensation",{fieldOfView:45,centerX:.42,centerY:.58})],
+  ["lens-reverse",effect("opticsCompensation",{fieldOfView:65,reverse:true,orientation:"diagonal",centerX:.52,centerY:.49})],
+  ["wave",effect("wave",{amplitude:5,wavelength:37,phase:25,direction:"horizontal"})],
+  ["ripple",effect("ripple",{amplitude:5,radius:40,frequency:2,centerX:.45,centerY:.6})],
 ] as const;
+export const filterPassCount=(fx:ResolvedEffect)=>fx.type==="blur"?2:1;
 
 function canvas(w:number,h:number,alpha:boolean) {
   const c=document.createElement("canvas"); c.width=w;c.height=h;
@@ -52,8 +61,9 @@ export async function runWebGpuAdjustmentProbe(){
     region:{fxLayerW:w,fxLayerH:h,fxUseBackdropDisplace:false,fxMaxDisplaceScale:0},frame:0,
   });
   const tests=[
-    ...filterFixtures.map(([name,fx])=>({name,chain:makeChain([fx]),count:1})),
+    ...filterFixtures.map(([name,fx])=>({name,chain:makeChain([fx]),count:filterPassCount(fx)})),
     {name:"mixed-slot-rollover",chain:makeChain(Array.from({length:9},(_,i)=>filterFixtures[i%3]![1]),[filterFixtures[5]![1],filterFixtures[0]![1]],true),count:11},
+    {name:"lut-blur-rollover",chain:makeChain([filterFixtures[8]![1],filterFixtures[9]![1],filterFixtures[10]![1],filterFixtures[8]![1],filterFixtures[11]![1]], [filterFixtures[8]![1],filterFixtures[9]![1]],true),count:11},
     {name:"zero-disabled",chain:makeChain([effect("tint",{amount:0}),{...effect("blur"),enabled:false}]),count:0},
   ];
   const g=globalThis as typeof globalThis&{__mafterWebGpuOutput?:"canvas"|"readback"};
@@ -82,6 +92,6 @@ export async function runWebGpuAdjustmentProbe(){
       }catch(e){repeat.abort();throw e;}
     } catch(e){gpu.abort();cases.push({name:test.name,alpha,error:String(e),status:"FAIL"});}
   }
-  const unsupported=!gpuAdjustmentCapability(makeChain([effect("blur",{blurriness:2})]),"webgpu").ok;
+  const unsupported=!gpuAdjustmentCapability(makeChain([effect("blur",{blurriness:13})]),"webgpu").ok;
   return {status:cases.every(c=>c.status==="PASS")&&unsupported?"PASS":"FAIL",cases,unsupported};
 }

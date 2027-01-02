@@ -1,5 +1,5 @@
 import type { ExportChain } from "../exportComposite";
-import { WEBGPU_ADJUSTMENT_FILTERS } from "./webGpuAdjustmentFilters";
+import { webGpuAdjustmentEffectSupported } from "./webGpuAdjustmentFilters";
 import { GPU_FILTER_EFFECTS } from "./gpuFilters";
 import { isGpuEffectSupported } from "./gpuEffectRegistry";
 
@@ -10,7 +10,7 @@ export type GpuChainCapability = {ok:true} | {ok:false; phase:"pre"|"raster"|"po
 export function gpuAdjustmentCapability(chain: ExportChain, backend: GpuChainBackend): GpuChainCapability {
   const filter = (phase:"pre"|"post", list:ExportChain["preFilterEffects"], css:string): GpuChainCapability => {
     if (css && !list.some(e=>e.enabled)) return {ok:false,phase,reason:"unmapped-css-filter"};
-    const unsupported=list.find(e=>e.enabled && !(backend === "webgpu" ? WEBGPU_ADJUSTMENT_FILTERS : GPU_FILTER_EFFECTS).has(e.type));
+    const unsupported=list.find(e=>e.enabled && !(backend === "webgpu" ? webGpuAdjustmentEffectSupported(e.type,e.props) : GPU_FILTER_EFFECTS.has(e.type)));
     return unsupported ? {ok:false,phase,reason:"unsupported:"+unsupported.type} : {ok:true};
   };
   const pre=filter("pre",chain.preFilterEffects,chain.preFilterStr);

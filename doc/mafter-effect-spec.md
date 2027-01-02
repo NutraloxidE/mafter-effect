@@ -3432,6 +3432,12 @@ readback=1 の場合だけ native-upload/direct の出力選択を readback に�
 - One fullscreen ping-pong pass per operation, immutable per-submit uniform slot; reuse bounded slot pool only after submit. Disabled/zero effects remain no-op. No intermediate Canvas pixel APIs; final readback output permitted on software adapter. WebGPU flag stays opt-in; GL and CPU paths unchanged.
 - Gate: compare actual GL/WG adjustment output with opaque/transparent sources, repeated frames/slot rollover, mixed pre/mosaic/post ordering and unsupported fallback; production compositor dispatch must prove actual WebGPU use (not fallback). Preserve existing maxAbs≤3, mean≤0.5 for opaque fixtures; transparent compare both straight and premultiplied diagnostics and do not enable unverified effects.
 
+### §27.14.11 #78 D1b — bounded blur / gradient / spatial warp adjustment passes
+
+- D1a に加え、gradientMap、opticsCompensation、wave、ripple、blur（sigma ≤ 12 の full-res 版）を候補とする。GL と同じ shared op parameters / LUT / gaussian or box kernel / paired linear taps。blur は X→Y の 2 pass（端は透明、内部は clamp linear sampler）。warp は top-origin の同じ座標写像、画面外は透明、画面内は clamp linear。gradient は256段 LUT、straight luminance lookup と premultiplied 出力。
+- 既存 64B uniform header に最大1024B の read-only table を付け、pass ごとの submission slot を共有。小さい op は header のみ書く。table は gradient の packed RGB 又は blur の float tap pair。slot reuse は submit 後。大半径 blur（GL downsample/upscale）、未実装 effect、失敗 chain は従来経路。preview bake・matte・normal layer・既定 flag は不変。
+- D1a と同じ seam/production gate、透明 premultiplied と opaque maxAbs≤3 / mean≤0.5、repeat exact、実際の GPU pass 数、blur limit fallback を検証。未達 effect は capability に追加しない。
+
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 
 §27.4 の 2 モードを実装するための変更点（spec 確定済み・Cursor 主導）。**先に spec（本節）、次に実装**の順を守る。

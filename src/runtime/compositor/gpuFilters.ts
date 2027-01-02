@@ -77,9 +77,9 @@ export const GPU_FILTER_EFFECTS: ReadonlySet<string> = new Set([
 ]);
 
 /** これを超える blur は縮小してから掛ける（1 画素あたりの読み出し数を抑える）。 */
-const MAX_FULL_RES_SIGMA = 12;
+export const MAX_FULL_RES_SIGMA = 12;
 /** Chrome の box 近似は sigma 2 以上。それ未満は gauss。 */
-const BOX_MIN_SIGMA = 2;
+export const BOX_MIN_SIGMA = 2;
 
 const num = (v: unknown, fallback: number): number =>
   typeof v === "number" && Number.isFinite(v) ? v : fallback;
