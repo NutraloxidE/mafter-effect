@@ -1,7 +1,7 @@
-/** Explicit one-document editor QA opt-in; never persist or affect default/player. */
+/** Editor-only GPU rollout; runtime capability/fallback checks remain authoritative. */
 export function gpu78QaFlags(search:string){
   const query=new URLSearchParams(search);
-  const profile=query.get("gpu78");
+  const profile=query.get("gpu78")??"visual";
   if(profile!=="strict"&&profile!=="visual")return null;
   return {
     __mafterGpuCompositor:true,
