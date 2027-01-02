@@ -1,6 +1,7 @@
 import { describe,expect,it } from "vitest";
 import { gpuAdjustmentCapability } from "../src/runtime/compositor/gpuChainCapability";
 import type { ExportChain } from "../src/runtime/exportComposite";
+import { WEBGPU_ADJUSTMENT_FILTERS } from "../src/runtime/compositor/webGpuAdjustmentFilters";
 import { GPU_FILTER_EFFECTS } from "../src/runtime/compositor/gpuFilters";
 
 const chain=(partial:Partial<ExportChain>={}):ExportChain=>({
@@ -13,7 +14,7 @@ describe("backend capability",()=>{
     for(const type of GPU_FILTER_EFFECTS) {
       const c=chain({preFilterEffects:[{type,enabled:true,props:{}}],preFilterStr:"filter"});
       expect(gpuAdjustmentCapability(c,"webgl2").ok,type).toBe(true);
-      expect(gpuAdjustmentCapability(c,"webgpu"),type).toMatchObject({ok:false,phase:"pre"});
+      expect(gpuAdjustmentCapability(c,"webgpu").ok,type).toBe(WEBGPU_ADJUSTMENT_FILTERS.has(type));
     }
     const mosaic=chain({rasterChain:[raster("mosaic",16)]});
     expect(gpuAdjustmentCapability(mosaic,"webgl2").ok).toBe(true);

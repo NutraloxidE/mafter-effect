@@ -3422,9 +3422,15 @@ readback=1 の場合だけ native-upload/direct の出力選択を readback に�
 
 ### §27.14.9 #78 D1/D2/E1 — backend capability / codec end-to-end gate
 
-- adjustment の chain phase ごとに backend eligibility を共通関数で判定。WebGL2 は既存23 filter 型と mosaic raster、WebGPU は mosaic raster のみ、unknown/plugin/unsupported は理由つき fallback。device/capability の確認は別。C1 exact mosaic block≤32、C3 狭い eligible geometry の制限を維持。WebGPU へ GL texture を渡さない。WGSL 新規 effect と matte/alpha の直接合成は実GPU parity gate 後の独立作業。
+- adjustment の chain phase ごとに backend eligibility を共通関数で判定。WebGL2 は既存23 filter 型と mosaic raster、WebGPU の D1a filter 対応は §27.14.10、raster は mosaic のみ、unknown/plugin/unsupported は理由つき fallback。device/capability の確認は別。C1 exact mosaic block≤32、C3 狭い eligible geometry の制限を維持。WebGPU へ GL texture を渡さない。WGSL 新規 effect と matte/alpha の直接合成は実GPU parity gate 後の独立作業。
 - D2: preview bake の現行条件（processPixels/previewBakeRequired/full displacement/lens）を維持。GPU 実装の存在だけでは forced bake を解除しない。PixelSorter の stable sort / throughput proof が無ければ CPU Worker を維持。
 - A0 codec probe: 実 production exportComposition の非ゼロ range・fractional fps、Window / Worker / ordered multi-context、direct final surface on/off、resident fixture を計測。source frame 時刻 / duration、actual backend surface count、encoder queue peak / wait、Canvas API、wall、mux 後 frame count と decoded 内容を記録。診断 readback は計測外。mux の container timestamp 量子化と WebCodecs 入力 timestamp は別集計。codec unsupported は PASS としない。物理 HW encode の証明ではない。
+
+### §27.14.10 #78 D1a — WebGPU point/color and mask adjustment passes (opt-in)
+
+- WebGPU adjustment pre/post filters may use the shared `gpuFilterOps` parameter compiler for tint, posterize, scanlines, chromaSplit, linearWipe and angularWipe, subject to per-effect parity. Full-frame premultiplied rgba8unorm accumulator, top-origin fragment coordinates, scale=1; port the existing GL equations (including tint alpha and wipe feather/border), not a new visual effect. Pre → mosaic raster → post ordering remains unchanged; unsupported entire chain falls back. No new direct layer/matte, DOM or schema behavior.
+- One fullscreen ping-pong pass per operation, immutable per-submit uniform slot; reuse bounded slot pool only after submit. Disabled/zero effects remain no-op. No intermediate Canvas pixel APIs; final readback output permitted on software adapter. WebGPU flag stays opt-in; GL and CPU paths unchanged.
+- Gate: compare actual GL/WG adjustment output with opaque/transparent sources, repeated frames/slot rollover, mixed pre/mosaic/post ordering and unsupported fallback; production compositor dispatch must prove actual WebGPU use (not fallback). Preserve existing maxAbs≤3, mean≤0.5 for opaque fixtures; transparent compare both straight and premultiplied diagnostics and do not enable unverified effects.
 
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 

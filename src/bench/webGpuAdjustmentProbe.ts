@@ -1,0 +1,87 @@
+import type { ExportChain } from "../runtime/exportComposite";
+import type { ResolvedEffect } from "../runtime/resolved";
+import { WebGl2Compositor } from "../runtime/compositor/WebGL2Compositor";
+import * as wg from "../runtime/compositor/WebGpuCompositor";
+import { gpuAdjustmentCapability } from "../runtime/compositor/gpuChainCapability";
+
+const effect = (type:string, props:ResolvedEffect["props"]={}):ResolvedEffect => ({type,enabled:true,props});
+export const filterFixtures = [
+  ["tint", effect("tint",{amount:.71,mapBlack:{r:.1,g:.2,b:.3,a:1},mapWhite:{r:.9,g:.8,b:.5,a:1}})],
+  ["posterize",effect("posterize",{levels:5})],
+  ["scanlines",effect("scanlines",{direction:"vertical",opacity:.41,lineHeight:7,duty:.55,phase:-72})],
+  ["chromaSplit",effect("chromaSplit",{amount:5,angle:35,mode:"rgb"})],
+  ["chroma-screen",effect("chromaSplit",{amount:4,angle:135,mode:"screen"})],
+  ["linearWipe",effect("linearWipe",{completion:.42,angle:23,feather:8})],
+  ["angularWipe",effect("angularWipe",{completion:.73,startAngle:19,centerX:.42,centerY:.61,feather:5})],
+  ["angular-hard",effect("angularWipe",{completion:.31,startAngle:36,feather:0})],
+] as const;
+
+function canvas(w:number,h:number,alpha:boolean) {
+  const c=document.createElement("canvas"); c.width=w;c.height=h;
+  const ctx=c.getContext("2d")!;
+  const grad=ctx.createLinearGradient(0,0,w,h);
+  grad.addColorStop(0,alpha?"rgba(30,100,200,.32)":"#1e64c8");
+  grad.addColorStop(1,alpha?"rgba(220,70,20,.82)":"#dc4614");
+  ctx.fillStyle=grad;ctx.fillRect(4,6,w-8,h-12);
+  ctx.fillStyle=alpha?"rgba(94,212,132,.57)":"#5ed484";ctx.fillRect(12,11,31,37);
+  return c;
+}
+function read(c:HTMLCanvasElement) {
+  const copy=document.createElement("canvas");copy.width=c.width;copy.height=c.height;
+  const ctx=copy.getContext("2d")!;ctx.drawImage(c,0,0);return ctx.getImageData(0,0,c.width,c.height).data;
+}
+function compare(a:Uint8ClampedArray,b:Uint8ClampedArray) {
+  let straightMax=0,opaqueMax=0,pmMax=0,total=0,alphaMax=0;
+  for(let i=0;i<a.length;i+=4){
+    for(let c=0;c<4;c++){
+      const d=Math.abs(a[i+c]!-b[i+c]!);
+      straightMax=Math.max(straightMax,d);
+      if(a[i+3]===255&&b[i+3]===255)opaqueMax=Math.max(opaqueMax,d);
+      const pm=c===3?d:Math.abs(Math.round(a[i+c]!*a[i+3]!/255)-Math.round(b[i+c]!*b[i+3]!/255));
+      pmMax=Math.max(pmMax,pm);total+=pm;
+      if(c===3)alphaMax=Math.max(alphaMax,d);
+    }
+  }
+  return {straightMax,opaqueMax,pmMax,alphaMax,pmMean:total/a.length,pass:pmMax<=3&&opaqueMax<=3&&total/a.length<=.5};
+}
+export async function runWebGpuAdjustmentProbe(){
+  const w=111,h=79;
+  const makeChain=(pre:ResolvedEffect[],post:ResolvedEffect[]=[],mosaic=false):ExportChain=>({
+    preFilterEffects:pre,postFilterEffects:post,preFilterStr:"",postFilterStr:"",preSvgFilters:[],postSvgFilters:[],
+    rasterChain:mosaic?[{effect:effect("mosaic",{blockSize:7}),def:{} as ExportChain["rasterChain"][number]["def"]}]:[],
+    region:{fxLayerW:w,fxLayerH:h,fxUseBackdropDisplace:false,fxMaxDisplaceScale:0},frame:0,
+  });
+  const tests=[
+    ...filterFixtures.map(([name,fx])=>({name,chain:makeChain([fx]),count:1})),
+    {name:"mixed-slot-rollover",chain:makeChain(Array.from({length:9},(_,i)=>filterFixtures[i%3]![1]),[filterFixtures[5]![1],filterFixtures[0]![1]],true),count:11},
+    {name:"zero-disabled",chain:makeChain([effect("tint",{amount:0}),{...effect("blur"),enabled:false}]),count:0},
+  ];
+  const g=globalThis as typeof globalThis&{__mafterWebGpuOutput?:"canvas"|"readback"};
+  wg.__disposeWebGpuCompositor();g.__mafterWebGpuOutput="readback";
+  if(!await wg.ensureWebGpuCompositor())return {status:"UNSUPPORTED",cases:[]};
+  const cases=[];
+  for(const test of tests)for(const alpha of [false,true]){
+    const bg=alpha?"rgba(0,0,0,0)":"#32254a",source=canvas(w,h,alpha);
+    const untreated=new WebGl2Compositor(w,h,bg);
+    untreated.drawLayerBlend(source,"normal");const original=read(untreated.finish());
+    const gl=new WebGl2Compositor(w,h,bg);
+    gl.drawLayerBlend(source,"normal");await gl.applyAdjustment(test.chain,w,h);
+    const ref=read(gl.finish());
+    const gpu=new wg.WebGpuCompositor(w,h,bg);
+    wg.resetWebGpuCompositorStats();
+    try {
+      gpu.drawLayer(source,"normal");await gpu.applyAdjustment(test.chain,w,h);await gpu.settle();
+      const pix=read(gpu.finish()),stats=wg.getWebGpuCompositorStats();
+      const parity=compare(ref,pix);
+      const changed=compare(original,ref).pmMax>0;
+      const repeat=new wg.WebGpuCompositor(w,h,bg);
+      try {
+        repeat.drawLayer(source,"normal");await repeat.applyAdjustment(test.chain,w,h);await repeat.settle();
+        const stable=compare(pix,read(repeat.finish()));
+        cases.push({name:test.name,alpha,parity,stable,changed,passes:stats.adjustmentPasses,submits:stats.submits,status:parity.pass&&stable.straightMax===0&&changed===(test.count>0)&&stats.adjustmentPasses===test.count&&stats.frames===1?"PASS":"FAIL"});
+      }catch(e){repeat.abort();throw e;}
+    } catch(e){gpu.abort();cases.push({name:test.name,alpha,error:String(e),status:"FAIL"});}
+  }
+  const unsupported=!gpuAdjustmentCapability(makeChain([effect("blur",{blurriness:2})]),"webgpu").ok;
+  return {status:cases.every(c=>c.status==="PASS")&&unsupported?"PASS":"FAIL",cases,unsupported};
+}

@@ -766,7 +766,7 @@ export async function compositeExportFrame(
   const gpuWanted =
     (options.enableGpuCompositor === true || isGpuCompositorEnabled())
     && layers.every((l) => !l.isAdjustment || (l.exportChain != null && isGpuAdjustmentChain(l.exportChain)));
-  // WebGPU backend は CSS/SVG filter の pass を持たない。
+  // WebGPU backend は実装済み pre/post filter を含む全 chain のみ試す。
   const needsGpuFilters = layers.some((l) => l.exportChain != null && !gpuAdjustmentCapability(l.exportChain,"webgpu").ok);
   const useWebGpu = gpuWanted && !needsGpuFilters && isWebGpuCompositorEnabled() && await ensureWebGpuCompositor();
   const gpuEligible = gpuWanted && (useWebGpu || canUseWebGl2Compositor());

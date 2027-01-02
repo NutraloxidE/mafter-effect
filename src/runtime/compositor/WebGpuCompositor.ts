@@ -2,7 +2,7 @@
 //
 // スコープ（WebGl2Compositor の現機能の置き換えに限る。追加 effect は Phase 3）:
 //   - normal + 15 CSS mix-blend-mode の z 順累積（W3C Compositing & Blending の式を WGSL で明示計算）
-//   - adjustment は GPU 可能 chain（現状 mosaic のみ）だけ。それ以外は throw → 呼び出し側が fallback
+//   - adjustment は GPU 可能 chain（対応 filter と mosaic）だけ。それ以外は throw → 呼び出し側が fallback
 //   - matte / transform / perspective は capture 段で焼込済み（責務外・resolve/DOM 側の責務は不変）
 //   - nested（compositeContainer）は Canvas2D のまま
 //
@@ -30,6 +30,8 @@
 //     writeBuffer は queue 操作なので、レイヤごとに別の source texture・uniform を使い（上限 POOL_SIZE で
 //     途中 submit して再利用）、順序を保ったまま submit 回数をレイヤ数に比例させない。
 
+import { gpuFilterOps } from "./gpuFilters";
+import { ADJUSTMENT_FILTER_WGSL, webGpuAdjustmentUniform } from "./webGpuAdjustmentFilters";
 import { gpuAdjustmentCapability } from "./gpuChainCapability";
 import type { BlendMode } from "../../core/schema";
 import type { ExportChain } from "../exportComposite";
@@ -279,6 +281,8 @@ interface GpuState {
   retained: RetainedSourceCache<RetainedSource>;
   images: RetainedSourceCache<RetainedImage>;
   quad: QuadPass;
+  adjustmentPipeline: GPURenderPipeline;
+  adjustmentParams: GPUBuffer[];
   mosaicDownPipeline: GPURenderPipeline;
   mosaicUpPipeline: GPURenderPipeline;
   presentPipeline: GPURenderPipeline;
@@ -323,6 +327,7 @@ export interface WebGpuCompositorStats {
   directSurfaceFrames: number;
   elementUploads: number;
   canvasUploads: number;
+  adjustmentPasses: number;
   submits: number;
   readbackFrames: number;
   /** 完了を待たずに次へ進んだフレーム数。 */
@@ -340,7 +345,7 @@ export interface WebGpuCompositorStats {
 }
 
 const stats: WebGpuCompositorStats = {
-  frames: 0, directSurfaceFrames: 0, elementUploads: 0, canvasUploads: 0, submits: 0, readbackFrames: 0, deferredFrames: 0,
+  frames: 0, directSurfaceFrames: 0, elementUploads: 0, canvasUploads: 0, adjustmentPasses: 0, submits: 0, readbackFrames: 0, deferredFrames: 0,
   output: null, canvasProbeFailures: 0, uploadMs: 0, settleMs: 0, readbackMs: 0, finishMs: 0, failures: {},
 };
 
@@ -364,6 +369,7 @@ export function resetWebGpuCompositorStats(): void {
   stats.elementUploads = 0;
   stats.canvasUploads = 0;
   stats.submits = 0;
+  stats.adjustmentPasses = 0;
   stats.readbackFrames = 0;
   stats.deferredFrames = 0;
   stats.uploadMs = 0;
@@ -450,17 +456,20 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
     });
   };
   device.pushErrorScope("validation");
-  const [blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline] = await Promise.all([
+  const [blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline, adjustmentPipeline] = await Promise.all([
     pipeline(BLEND_WGSL, "mafter-blend"),
     pipeline(NORMAL_WGSL, "mafter-normal", true),
     pipeline(MOSAIC_DOWN_WGSL, "mafter-mosaic-down"),
     pipeline(MOSAIC_UP_WGSL, "mafter-mosaic-up"),
     pipeline(PRESENT_WGSL, "mafter-present"),
     pipeline(UNPREMULT_WGSL, "mafter-unpremult"),
+    pipeline(FULLSCREEN_VS + ADJUSTMENT_FILTER_WGSL, "mafter-adjustment"),
   ]);
   const quad = await createQuadPass(device);
   const params = Array.from({ length: POOL_SIZE }, () =>
     device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+  const adjustmentParams = Array.from({ length: POOL_SIZE }, () =>
+    device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
   const initError = await device.popErrorScope();
   if (initError) {
     recordWebGpuFailure("init-validation");
@@ -470,7 +479,7 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
 
   const s: GpuState = {
     device, output, canvas, context,
-    blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline,
+    blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline, adjustmentPipeline, adjustmentParams,
     retained: new RetainedSourceCache<RetainedSource>((r) => { r.tex.destroy(); r.params.destroy(); }),
     images: new RetainedSourceCache<RetainedImage>((r) => r.tex.destroy()),
     quad,
@@ -952,11 +961,37 @@ export class WebGpuCompositor implements RasterCompositor {
     this.assertOpen();
     const capability=gpuAdjustmentCapability(chain,"webgpu");
     if(!capability.ok) throw new Error("WebGPU adjustment: "+capability.reason);
+    this.applyFilters(chain.preFilterEffects, chain.frame);
     for (const entry of chain.rasterChain) {
       if (entry.effect.type !== "mosaic") {
         throw new Error(`WebGpuCompositor: raster effect '${entry.effect.type}' has no GPU pass`);
       }
       this.applyMosaic(Math.max(1, Math.round(numProp(entry.effect.props["blockSize"], 16))));
+    }
+    this.applyFilters(chain.postFilterEffects, chain.frame);
+  }
+
+  private applyFilters(effects: ExportChain["preFilterEffects"], frame: number): void {
+    const ops = gpuFilterOps(effects, {w: this.nw, h: this.nh, frame});
+    if (!ops) throw new Error("WebGPU adjustment: filter compilation failed");
+    const uniforms = ops.map(webGpuAdjustmentUniform);
+    if (uniforms.some(u => !u)) throw new Error("WebGPU adjustment: unsupported filter operation");
+    for (const u of uniforms) {
+      this.endNormalPass();
+      const i = this.takeSlot();
+      const params = this.s.adjustmentParams[i]!;
+      this.s.device.queue.writeBuffer(params, 0, u!);
+      const writeIdx = 1-this.readIdx;
+      const bind = this.s.device.createBindGroup({
+        layout: this.s.adjustmentPipeline.getBindGroupLayout(0),
+        entries: [
+          {binding:0, resource:this.t.accum[this.readIdx]!.createView()},
+          {binding:1, resource:{buffer:params}},
+        ],
+      });
+      pass(this.encoder, this.t.accum[writeIdx]!.createView(), this.s.adjustmentPipeline, bind);
+      this.readIdx = writeIdx;
+      stats.adjustmentPasses++;
     }
   }
 

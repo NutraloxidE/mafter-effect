@@ -1,3 +1,4 @@
+import { runWebGpuAdjustmentProbe, filterFixtures } from "./webGpuAdjustmentProbe";
 import { exportComposition, avcCodecString } from "../runtime/exporter";
 import { demuxPackedVideo } from "../runtime/packedDemux";
 import { videoFrameTiming } from "../runtime/videoFrameTiming";
@@ -151,6 +152,40 @@ function instrumentCanvas() {
   canvas.toBlob = function(...args: Parameters<typeof blob>) { stats.encodeCalls++; return blob.apply(this,args); };
   canvas.toDataURL = function(...args: Parameters<typeof data>) { stats.encodeCalls++; return data.apply(this,args); };
   return {stats, restore() {proto.getImageData=get; proto.putImageData=put; canvas.toBlob=blob; canvas.toDataURL=data;}};
+}
+
+async function runD1Probe() {
+  const seam=await runWebGpuAdjustmentProbe();
+  if(seam.status==="UNSUPPORTED")return seam;
+  const cases=[];
+  for(const [name, fx] of [...filterFixtures,["unsupported-blur",{type:"blur",enabled:true,props:{blurriness:4}}] as const]) {
+    const {project,comp}=makeFixture("smoke","mosaic");
+    const layer=comp.objects.at(-1)!;
+    layer.effects=[{id:newObjectId(),type:fx.type,enabled:true,props:Object.fromEntries(Object.entries(fx.props).map(([k,v])=>[k,staticProp(v)]))}];
+    let baseline:Uint8ClampedArray|undefined;
+    for(const mode of ["webgl2","webgpu-readback"] as const){
+      g.__mafterGpuCompositor=true;g.__mafterGpuFilters=true;g.__mafterWebGpuCompositor=mode==="webgpu-readback";g.__mafterNativeCapture=false;g.__mafterWebGpuDirectInput=false;
+      const ctx=await createCompFrameCaptureContext(project,comp.id,new MemoryFs(),{textQuality:"precise"});
+      try {
+        ctx.renderer.renderFrame(resolve(comp,0,{expressions:ctx.evaluator}),0);
+        await ctx.renderer.flushRasterEffects();await tick();
+        wg.resetWebGpuCompositorStats();
+        const glBefore=g.__mafterGpuCompositorFrames??0;
+        const c=await compositeExportFrame(ctx.renderer,ctx.nw,ctx.nh,ctx.nw,ctx.nh,"rgba(31,26,41,1)");
+        const pixels=read(c),stats=wg.getWebGpuCompositorStats();
+        if(mode==="webgl2"){
+          if((g.__mafterGpuCompositorFrames??0)<=glBefore)throw new Error(name+": GL fallback");
+          baseline=pixels;
+        } else {
+          const parity=diff(baseline,pixels,ctx.nw);
+          const fallback=name==="unsupported-blur", glFrames=(g.__mafterGpuCompositorFrames??0)-glBefore;
+          const backendOk=fallback?stats.frames===0&&glFrames===1&&stats.adjustmentPasses===0:stats.frames===1&&stats.adjustmentPasses===1;
+          cases.push({name,parity,frames:stats.frames,passes:stats.adjustmentPasses,glFrames,status:parity?.pass&&backendOk?"PASS":"FAIL"});
+        }
+      }finally{ctx.dispose();}
+    }
+  }
+  return {status:seam.status==="PASS"&&cases.every(c=>c.status==="PASS")?"PASS":"FAIL",seam,production:cases};
 }
 
 async function runMode(mode: Mode, size: Size, fixture: Fixture, forceNativeReadback: boolean) {
@@ -460,6 +495,9 @@ async function run() {
     userAgent:navigator.userAgent,adapter:null,selection,rows:[],
   };
   try {
+    if(query.get("d1") === "1") {
+      const result=await runD1Probe();report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — D1";return;
+    }
     if(query.get("codec") === "1") {
       const result=await runCodecProbe(size);report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — codec";return;
     }
