@@ -24,7 +24,8 @@ import { captureElementToCanvas, flattenShadow, inlineExportMedia, svgToDataUrl 
 import { type FilterRegion } from "./effectRaster";
 import { retainedTextureBudget } from "./compositor/retainedSourceCache";
 import { Canvas2DCompositor } from "./compositor/Canvas2DCompositor";
-import { WebGl2Compositor, canUseGpuFilters, canUseGpuText, canUseWebGl2Compositor, type ResidentLayerLease } from "./compositor/WebGL2Compositor";
+import { WebGl2Compositor, canUseGpuFilters, canUseGpuText, canUseWebGl2Compositor, isResidentLeaseActive, type ResidentLayerLease } from "./compositor/WebGL2Compositor";
+import { isNestedResidentWarmEnabled, nestedResidentWarmCache, type NestedResidentWarmParts } from "./compositor/nestedResidentCache";
 import { isGpuCompositorEnabled } from "./compositor/gpuCompositorFlag";
 import { gpuAdjustmentCapability } from "./compositor/gpuChainCapability";
 import { textInverse, textPlacement, textRasterScale, type GpuTextQuad, type TextRect } from "./compositor/gpuText";
@@ -89,6 +90,9 @@ export interface ResidentExportLayer {
   opacity: number;
   compWidth: number;
   compHeight: number;
+  /** C3 warm reuse: lease は cache が所有する。フレーム終了時は `unpin` のみ、release しない。 */
+  cached?: boolean;
+  unpin?: () => void;
 }
 
 export interface ExportLayer {
@@ -121,6 +125,18 @@ export interface NestedCompositeMeta {
   height: number;
   /** 子 comp 背景（"transparent" or rgba(...)）。 */
   background: string;
+  /** C3 warm reuse の同一性情報（renderNestedComp が export/capture 時に付与）。 */
+  residentKey?: {
+    owner: number;
+    compId: string;
+    instance: number;
+    frame: number;
+    mode: number;
+    resource: number;
+    evaluator: number;
+    context: number;
+    stable: boolean;
+  };
 }
 
 /** export 合成のため DomRenderer / renderNestedComp が DOM 要素に付与するメタ。 */
@@ -338,10 +354,41 @@ function nestedResidentEnabled(): boolean {
   return g.__mafterResidentNested === true && g.__mafterResidentExport === true && !isWebGpuCompositorEnabled();
 }
 
+/** C3 warm cache: フレーム終了時の後始末。cache 所有 lease は unpin だけ、frame-local lease は release。 */
+function releaseNestedHandle(handle: ResidentExportLayer): void {
+  try { handle.unpin?.(); } finally { if (!handle.cached) handle.lease.release(); }
+}
+
+/** C3 warm reuse の key。安定と証明できない子 DOM には null。 */
+function nestedWarmParts(meta: NestedCompositeMeta): NestedResidentWarmParts | null {
+  const key = meta.residentKey;
+  if (!isNestedResidentWarmEnabled() || !key?.stable) return null;
+  return {
+    owner: key.owner, compId: key.compId, instance: key.instance, frame: key.frame,
+    mode: key.mode, resource: key.resource, evaluator: key.evaluator, context: key.context,
+    width: meta.width, height: meta.height, background: meta.background, perspective: meta.perspective,
+  };
+}
+
 async function prepareNestedResident(layer: ExportLayer, nw:number, nh:number): Promise<ResidentExportLayer | null> {
   const placement = nestedPlacement(layer);
   if (!placement || !canUseWebGl2Compositor()) return null;
   const {container,meta,x,y} = placement;
+  const warmParts = nestedWarmParts(meta);
+  if (warmParts) {
+    nestedResidentWarmCache.pruneInactive(isResidentLeaseActive);
+    let token = nestedResidentWarmCache.get(warmParts);
+    if (token && !isResidentLeaseActive(token.lease)) {
+      // context loss / release で texture が消えた entry は使わず作り直す。
+      nestedResidentWarmCache.invalidateKey(warmParts);
+      token = null;
+    }
+    if (token) {
+      const stats = (globalThis as {__mafterResidentNestedStats?: {prepared:number; reused?:number}}).__mafterResidentNestedStats;
+      if (stats) stats.reused = (stats.reused ?? 0) + 1;
+      return {...token, x,y,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,x,y,0,1],opacity:1,compWidth:nw,compHeight:nh,cached:true};
+    }
+  }
   if (meta.width*meta.height*4 > retainedTextureBudget.limit-retainedTextureBudget.bytes) return null;
   const layers = readContainerLayers(container);
   // No partial conversion for an unsupported adjustment in this child.
@@ -349,7 +396,7 @@ async function prepareNestedResident(layer: ExportLayer, nw:number, nh:number): 
     || hasFilterEffects(l.exportChain) || l.exportChain.rasterChain.some(e => e.effect.type !== "mosaic"
       || Math.round(Number(e.effect.props["blockSize"] ?? 16)) > 32)))) return null;
   const ops: GpuOp[] = [];
-  const leases: ResidentLayerLease[] = [];
+  const leases: ResidentExportLayer[] = [];
   let acquired = false;
   try {
     // Capture in child coordinates before acquiring the compositor; recurse bottom-up.
@@ -360,7 +407,7 @@ async function prepareNestedResident(layer: ExportLayer, nw:number, nh:number): 
       }
       const resident = await prepareNestedResident(l,meta.width,meta.height);
       if (resident) {
-        leases.push(resident.lease);
+        leases.push(resident);
         ops.push({kind:"draw",resident,blendMode:"normal",replay:()=>replayResidentLayer(resident,meta.width,meta.height)});
       } else {
         ops.push({kind:"draw",canvas:await captureLayerNode(l.div,meta.perspective,meta.perspectiveOrigin,meta.width,meta.height),blendMode:l.blendMode});
@@ -379,14 +426,18 @@ async function prepareNestedResident(layer: ExportLayer, nw:number, nh:number): 
     const result = gl.finishResident();
     acquired = false;
     if (!result) return null;
-    const stats = (globalThis as {__mafterResidentNestedStats?: {prepared:number}}).__mafterResidentNestedStats;
+    const stats = (globalThis as {__mafterResidentNestedStats?: {prepared:number; reused?:number}}).__mafterResidentNestedStats;
     if (stats) stats.prepared++;
-    return {...result, x,y,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,x,y,0,1],opacity:1,compWidth:nw,compHeight:nh};
+    const base: ResidentExportLayer = {...result, x,y,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,x,y,0,1],opacity:1,compWidth:nw,compHeight:nh};
+    if (!warmParts) return base;
+    // texture + snapshot の論理 byte で cache 上限を締める。収まらなければ従来どおり即 release。
+    const token = nestedResidentWarmCache.put(warmParts, result, meta.width*meta.height*4*2);
+    return token ? {...base, lease: token.lease, snapshot: token.snapshot, cached: true, unpin: token.unpin} : base;
   } catch {
     if (acquired) WebGl2Compositor.releaseLock();
     return null;
   } finally {
-    for (const lease of leases) lease.release();
+    for (const handle of leases) releaseNestedHandle(handle);
   }
 }
 
@@ -823,7 +874,7 @@ export async function compositeExportFrame(
       layer.isAdjustment || nestedCandidates?.[index] || residentOps?.[index] || quadOps?.[index] || texts[index] || elementSources?.[index] ? null : layerCanvas(layer, index)));
     canvasCaptures.forEach((p) => p?.catch(() => undefined));
     const ops: GpuOp[] = [];
-    const nestedLeases: ResidentLayerLease[] = [];
+    const nestedLeases: ResidentExportLayer[] = [];
     try {
       for (const [index, layer] of layers.entries()) {
         if (layer.isAdjustment) {
@@ -832,7 +883,7 @@ export async function compositeExportFrame(
         }
         const nested = nestedCandidates?.[index] ? await prepareNestedResident(layer,nw,nh) : null;
         if (nested) {
-          nestedLeases.push(nested.lease);
+          nestedLeases.push(nested);
           ops.push({kind:"draw",resident:nested,blendMode:"normal",replay:()=>replayResidentLayer(nested,nw,nh)});
           continue;
         }
@@ -878,7 +929,7 @@ export async function compositeExportFrame(
       );
     } finally {
       // 直接入力 source の所有権はここ（成功・fallback・例外のいずれでも DOM から外す）。
-      for (const lease of nestedLeases) lease.release();
+      for (const handle of nestedLeases) releaseNestedHandle(handle);
       for (const o of ops) if (o.kind === "draw") o.element?.release();
       for (const p of elementSources ?? []) void p?.then((r) => { if (r.ok) r.source.release(); });
     }

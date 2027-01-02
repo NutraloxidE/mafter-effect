@@ -54,6 +54,7 @@ import { canvasToRasterBuffer, rasterBufferToCanvas } from "./pixelSort";
 import { RasterRequest } from "./rasterRequest";
 import { ensureWebGpuCompositor, canUseWebGpuCompositor, isWebGpuCompositorEnabled, WebGpuCompositor } from "./compositor/WebGpuCompositor";
 import { renderResidentLayer, WebGl2Compositor, type ResidentLayerLease } from "./compositor/WebGL2Compositor";
+import { nestedCompInstanceId, nestedResidentWarmCache } from "./compositor/nestedResidentCache";
 import { processRasterChainAsync } from "./rasterProcessAsync";
 import { applyFilterChainToBuffer, type RasterBuffer } from "./effectRaster";
 import { resolveEffectChain, type ResolvedEffectChain } from "./effectChain";
@@ -325,6 +326,8 @@ const EMPTY_GEOM3D_PLAN: Geom3DFramePlan = {
   bakedOpacity: new Map(),
 };
 
+let nextNestedOwnerId = 1;
+
 export class DomRenderer implements Renderer {
   readonly kind = "dom" as const;
 
@@ -375,6 +378,8 @@ export class DomRenderer implements Renderer {
   private nestedModeEpoch = 0;
   private nestedResourceEpoch = 0;
   private nestedEvaluatorEpoch = 0;
+  /** C3 warm cache の owner 識別子（epoch は renderer ごとに 0 から振るため別インスタンスと衝突する）。 */
+  private readonly nestedOwnerId = nextNestedOwnerId++;
   setRenderScale(scale: number): void {
     const next = Number.isFinite(scale) && scale > 0 ? scale : 1;
     if (next !== this.renderScale) this.nestedModeEpoch++;
@@ -1391,6 +1396,7 @@ export class DomRenderer implements Renderer {
     }
     for (const entry of this.entries.values()) this.releaseResidentLease(entry);
     this.entries.clear();
+    nestedResidentWarmCache.invalidateOwner(this.nestedOwnerId);
     this.currentComp = null;
     this.lastRenderedFrame = null;
   }
@@ -2706,6 +2712,18 @@ export class DomRenderer implements Renderer {
         width: childComp.width,
         height: childComp.height,
         background: childComp.background ? rgbaCss(childComp.background) : "transparent",
+        residentKey: {
+          owner: this.nestedOwnerId,
+          compId: childComp.id,
+          instance: nestedCompInstanceId(childComp),
+          frame: childFrame,
+          mode: epochs.mode,
+          resource: epochs.resource,
+          evaluator: epochs.evaluator,
+          context: epochs.context,
+          // 子 DOM が frame/epoch の純関数と言えるときだけ温存する（動画・iframe・canvas・音声は除外）。
+          stable: resourcesReady() && container.querySelector("video,iframe,audio,canvas") === null,
+        },
       };
       (container as ExportTaggedElement).__nestedComposite = meta;
       container.setAttribute("data-nested-composite", needsComposite ? "1" : "0");

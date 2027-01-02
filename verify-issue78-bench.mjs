@@ -31,7 +31,7 @@ try {
   await page.locator("#download").click();
   const download = await event;
   const report = JSON.parse(await readFile(await download.path(), "utf8"));
-  assert.equal(report.version, "issue78-v3");
+  assert.equal(report.version, "issue78-v4");
   assert.equal(report.selection.forceNativeReadback, false);
   assert.equal(report.rows.length, 21);
   assert.deepEqual(errors, []);
@@ -120,8 +120,11 @@ try {
   await page.locator("#download").click();
   const c3=JSON.parse(await readFile(await (await c3Event).path(),"utf8"));
   assert.equal(c3.rows[0].status,"PASS");
-  assert.equal(c3.rows[0].cases.length,9);
-  for (const test of c3.rows[0].cases) {
+  assert.equal(c3.rows[0].cases.length,13);
+  const c3Base=c3.rows[0].cases.filter(c=>!c.name.startsWith("warm-"));
+  const c3Warm=c3.rows[0].cases.filter(c=>c.name.startsWith("warm-"));
+  assert.equal(c3Base.length,9);
+  for (const test of c3Base) {
     assert.equal(test.budgetBefore,test.budgetAfter);
     if (test.prepared>0) {
       assert.equal(test.canvasApi.readCalls,0); assert.equal(test.canvasApi.writeCalls,0);
@@ -129,6 +132,12 @@ try {
       assert.ok(test.referenceCanvasApi.encodeCalls>0);
     }
   }
+  assert.deepEqual(c3Warm.map(c=>c.name),["warm-repeat","warm-frame","warm-epoch","warm-evict"]);
+  for (const test of c3Warm) assert.equal(test.status,"PASS",JSON.stringify(test));
+  const warmRepeat=c3Warm[0];
+  assert.equal(warmRepeat.afterFirst.prepared,1); assert.equal(warmRepeat.afterFirst.reused??0,0);
+  assert.equal(warmRepeat.afterSecond.prepared,1); assert.equal(warmRepeat.afterSecond.reused,1);
+  assert.equal(warmRepeat.repeat.maxAbs,0); assert.equal(warmRepeat.dispose,"PASS");
   assert.deepEqual(errors,[]);
   console.log("C3:",JSON.stringify(c3.rows[0]));
   await page.goto(`http://127.0.0.1:${server.address().port}/gpu-bench.html?autorun=1&codec=1`);

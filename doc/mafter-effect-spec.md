@@ -3470,6 +3470,13 @@ readback=1 の場合だけ native-upload/direct の出力選択を readback に�
 - Before rendering, snapshot actual compositor dispatch/failure counters. After live render/flush and next animation-frame opportunity (foreground only), record distinct frame number and wall time. Require eight distinct successful samples within 15s, each ≤85% frame period, exactly one actual sorter dispatch, no GPU failure, same output mode; overlapping/stale/slow samples invalidate proof. Config revision/quality/proxy/work-area changes reset proof. This is an experimental live-render/paint-opportunity measure, **not CDP physical presentation proof**.
 - Only automatic activation at playback start may be deferred; user-enabled cache remains untouched. An invalidated trial during playback reactivates ordinary auto-cache; defaults remain conservative. Never use compositor-only benchmark or automatic shader support to bypass cache. Real screen parity/throughput still required before default rollout.
 
+#### §27.14.18 C3 — ネスト resident 結果の warm reuse（opt-in）
+- `__mafterResidentExport=true` + `__mafterResidentNested=true` に `__mafterResidentWarm=true` を追加したときだけ、子 comp の確定結果（同 owner texture + immutable snapshot）をフレーム間で温存する。key は DomRenderer インスタンス（owner）・comp id・comp object 同一性・子 frame・mode/resource/evaluator/context epoch・寸法・背景・perspective。どれか 1 つでも変われば再利用しない。comp 編集で object が差し替われば同一性も変わる。
+- 温存対象は子 DOM が frame/epoch の純関数と証明できるときだけ（`resourcesReady` かつ子 subtree に `video,iframe,audio,canvas` が無い）。hit では capture（PNG encode を含む）を行わず同 owner の lease を直接 bind する。既存の eligibility（normal/整数 XY/opacity1 ホスト、子調整は mosaic block≤32 のみ等）は変わらない。
+- 予算: entry は texture + snapshot の論理 byte で上限 32 MiB（既定・`__mafterResidentWarmLimitBytes` は試験用上書き）。put は同じ comp の旧世代 entry を無効化し、上限超過は pin されていない LRU entry から追い出す。フレーム使用中の entry は pin され追い出さない（stale になった pinned entry は unpin 後に破棄）。実行中の lease は追い出さない。収まらない新結果は従来どおり frame-local で即 release。
+- 失効: renderer の dispose で owner の entry を破棄して予算を返す。context loss / release で lease が死んだ entry は使わず作り直す。draw 不能時の replay は従来どおり snapshot。WebGPU backend では使わない。既定 OFF。
+- Gate: warm-repeat（同一 frame 2 回目で prepared=1 / reused=1、CPU Canvas API・encode 0、参照との parity、dispose で予算復帰）、warm-frame（frame 変化は miss、旧世代は破棄）、warm-epoch（epoch 変化は miss）、warm-evict（上限で LRU 追い出し、予算復帰）。物理 GPU の速度・転送量・実機 preview parity は別途検証する。
+
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 
 §27.4 の 2 モードを実装するための変更点（spec 確定済み・Cursor 主導）。**先に spec（本節）、次に実装**の順を守る。

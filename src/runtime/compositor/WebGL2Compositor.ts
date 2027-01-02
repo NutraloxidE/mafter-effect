@@ -587,6 +587,11 @@ const ownerResidents = new WeakMap<GlState, Set<ResidentLayerLease>>();
 const residentBytes = new WeakMap<GlState, number>();
 const RESIDENT_LAYER_LIMIT = 64 * 1024 * 1024;
 
+/** C3 warm cache 用: lease がまだ生存 texture を指しているか（context loss / release で false）。 */
+export function isResidentLeaseActive(lease: ResidentLayerLease): boolean {
+  return residentLayers.has(lease);
+}
+
 function releaseOwnerResidents(s: GlState): void {
   for (const lease of ownerResidents.get(s) ?? []) lease.release();
 }

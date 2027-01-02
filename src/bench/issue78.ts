@@ -5,6 +5,7 @@ import { demuxPackedVideo } from "../runtime/packedDemux";
 import { videoFrameTiming } from "../runtime/videoFrameTiming";
 import type { ExportEncodeEvent } from "../runtime/exportEncodeTelemetry";
 import { retainedTextureBudget } from "../runtime/compositor/retainedSourceCache";
+import { nestedResidentWarmCache } from "../runtime/compositor/nestedResidentCache";
 import { WebGl2Compositor } from "../runtime/compositor/WebGL2Compositor";
 import { runRasterGenerationProbe } from "./rasterGenerationProbe";
 import { runResidentLayerProbe, runResidentStageProbe } from "./residentLayerProbe";
@@ -48,7 +49,9 @@ const g = globalThis as typeof globalThis & {
   __mafterMultiRenderContext?: boolean;
   __mafterExportEncodeObserver?: (e:ExportEncodeEvent)=>void;
   __mafterResidentNested?: boolean;
-  __mafterResidentNestedStats?: {prepared:number};
+  __mafterResidentNestedStats?: {prepared:number; reused?:number};
+  __mafterResidentWarm?: boolean;
+  __mafterResidentWarmLimitBytes?: number;
   __mafterRetainedSources?: boolean;
   __mafterResidentExportStats?: {draws:number;replays:number};
 };
@@ -413,7 +416,7 @@ async function runResidentExportProbe() {
 }
 
 async function runNestedResidentProbe() {
-  const old={nested:g.__mafterResidentNested, direct:g.__mafterResidentExport, retained:g.__mafterRetainedSources, stats:g.__mafterResidentExportStats, nestedStats:g.__mafterResidentNestedStats};
+  const old={nested:g.__mafterResidentNested, direct:g.__mafterResidentExport, retained:g.__mafterRetainedSources, stats:g.__mafterResidentExportStats, nestedStats:g.__mafterResidentNestedStats, warm:g.__mafterResidentWarm, warmLimit:g.__mafterResidentWarmLimitBytes};
   setup("webgl2",false);
   g.__mafterResidentExport=true;
   g.__mafterRetainedSources=false;
@@ -474,9 +477,165 @@ async function runNestedResidentProbe() {
         cases.push({name,status:"PASS",prepared,draws,parity,canvasApi:monitor.stats,referenceCanvasApi:refMonitor.stats,budgetBefore:before,budgetAfter:retainedTextureBudget.bytes});
       } finally {ctx.dispose();}
     }
+    // C3 warm reuse (opt-in `__mafterResidentWarm`). Each case leaves cache and retained budget clean.
+    type WarmCtx = Awaited<ReturnType<typeof createCompFrameCaptureContext>>;
+    const warmFixture = () => {
+      const {project,comp}=makeFixture("smoke","blend");
+      const child=makeFixture("smoke","mosaic").comp;
+      child.background={r:.12,g:.2,b:.3,a:1};
+      project.compositions.push(child);
+      comp.objects.push({
+        id:newObjectId(),name:"Nested",parent:null,zOrder:5,enabled:true,inPoint:0,outPoint:29,
+        transform:{...defaultTransform(),position:staticProp(vec3(-24,12,0))},
+        opacity:staticProp(1),blendMode:"normal",components:[{type:"comp",props:{compId:child.id,trimStart:0}}],
+      });
+      return {project,comp,child};
+    };
+    const renderAt=async(ctx:WarmCtx,comp:ReturnType<typeof makeFixture>["comp"],frame:number)=>{
+      ctx.renderer.renderFrame(resolve(comp,frame,{expressions:ctx.evaluator}),frame);
+      await ctx.renderer.flushRasterEffects();
+    };
+    const shoot=async(ctx:WarmCtx,warm:boolean,bg:string)=>{
+      g.__mafterResidentNested=warm; g.__mafterResidentWarm=warm;
+      const monitor=instrumentCanvas();
+      let canvas:HTMLCanvasElement;
+      try { canvas=await compositeExportFrame(ctx.renderer,ctx.nw,ctx.nh,ctx.nw,ctx.nh,bg); }
+      finally { monitor.restore(); }
+      return {canvas,pixels:read(canvas),api:monitor.stats};
+    };
+    const nestedStats=()=>({
+      ...(g.__mafterResidentNestedStats??{prepared:0}),
+      draws:g.__mafterResidentExportStats?.draws??0, replays:g.__mafterResidentExportStats?.replays??0,
+      budget:retainedTextureBudget.bytes,
+    });
+    const warmBg="rgba(31,26,41,1)";
+    const warmCase=async (name:string, run:()=>Promise<Record<string,unknown>>)=>{
+      nestedResidentWarmCache.clear();
+      const result=await run();
+      cases.push({name,status:"PASS",...result});
+    };
+    await warmCase("warm-repeat",async()=>{
+      const {project,comp,child}=warmFixture();
+      const textureBytes=child.width*child.height*4;
+      const entryBytes=textureBytes*2;
+      const before=retainedTextureBudget.bytes;
+      const ctx=await createCompFrameCaptureContext(project,comp.id,new MemoryFs(),{textQuality:"precise"});
+      try {
+        await renderAt(ctx,comp,0);
+        if(!ctx.renderer.hasNestedComposite()) throw new Error("warm-repeat: missing recursive metadata");
+        const ref=await shoot(ctx,false,warmBg);
+        g.__mafterResidentExportStats={draws:0,replays:0}; g.__mafterResidentNestedStats={prepared:0,reused:0};
+        const first=await shoot(ctx,true,warmBg);
+        const afterFirst=nestedStats();
+        const second=await shoot(ctx,true,warmBg);
+        const afterSecond=nestedStats();
+        const parity=diff(ref.pixels,first.pixels,ctx.nw)!;
+        const repeat=diff(first.pixels,second.pixels,ctx.nw)!;
+        if(afterFirst.prepared!==1||(afterFirst.reused??0)!==0) throw new Error("warm-repeat: first composite was not a fresh prepare "+JSON.stringify(afterFirst));
+        if(afterSecond.prepared!==1||(afterSecond.reused??0)!==1) throw new Error("warm-repeat: second composite did not reuse "+JSON.stringify(afterSecond));
+        if(!parity.pass||repeat.maxAbs!==0) throw new Error("warm-repeat: parity "+JSON.stringify({parity,repeat}));
+        if(first.api.readCalls||first.api.writeCalls||first.api.encodeCalls||second.api.readCalls||second.api.writeCalls||second.api.encodeCalls||ref.api.encodeCalls===0)
+          throw new Error("warm-repeat: unexpected Canvas2D/encode work "+JSON.stringify({first:first.api,second:second.api,ref:ref.api}));
+        if(afterFirst.budget!==before+textureBytes||afterSecond.budget!==afterFirst.budget)
+          throw new Error("warm-repeat: cache budget "+JSON.stringify({before,afterFirst:afterFirst.budget,afterSecond:afterSecond.budget,textureBytes,entryBytes}));
+        const entries=nestedResidentWarmCache.stats().entries;
+        if(entries!==1) throw new Error("warm-repeat: cache entries "+entries);
+        ctx.renderer.dispose();
+        if(retainedTextureBudget.bytes!==before||nestedResidentWarmCache.stats().entries!==0)
+          throw new Error("warm-repeat: dispose leaked "+JSON.stringify({budget:retainedTextureBudget.bytes,before,entries:nestedResidentWarmCache.stats().entries}));
+        return {parity,repeat,afterFirst,afterSecond,canvasApi:second.api,referenceCanvasApi:ref.api,budgetBefore:before,budgetAfter:afterSecond.budget,dispose:"PASS"};
+      } finally {ctx.dispose();}
+    });
+    await warmCase("warm-frame",async()=>{
+      const {project,comp,child}=warmFixture();
+      const textureBytes=child.width*child.height*4;
+      const before=retainedTextureBudget.bytes;
+      const ctx=await createCompFrameCaptureContext(project,comp.id,new MemoryFs(),{textQuality:"precise"});
+      try {
+        await renderAt(ctx,comp,0);
+        g.__mafterResidentExportStats={draws:0,replays:0}; g.__mafterResidentNestedStats={prepared:0,reused:0};
+        await shoot(ctx,true,warmBg);
+        const frame0=nestedStats();
+        await renderAt(ctx,comp,1);
+        const ref=await shoot(ctx,false,warmBg);
+        const reset={prepared:g.__mafterResidentNestedStats?.prepared??0,reused:g.__mafterResidentNestedStats?.reused??0};
+        g.__mafterResidentExportStats={draws:0,replays:0}; g.__mafterResidentNestedStats={prepared:0,reused:0};
+        const second=await shoot(ctx,true,warmBg);
+        const frame1=nestedStats();
+        const parity=diff(ref.pixels,second.pixels,ctx.nw)!;
+        const entries=nestedResidentWarmCache.stats().entries;
+        if(frame0.prepared!==1||(frame0.reused??0)!==0) throw new Error("warm-frame: frame0 prepare "+JSON.stringify(frame0));
+        // Turning warm off for the reference clears nothing, so frame1 must still be a fresh prepare.
+        if(reset.prepared!==1||(reset.reused??0)!==0) throw new Error("warm-frame: reference composite affected cache "+JSON.stringify(reset));
+        if(frame1.prepared!==1||(frame1.reused??0)!==0) throw new Error("warm-frame: stale reuse across frames "+JSON.stringify(frame1));
+        if(!parity.pass) throw new Error("warm-frame: parity "+JSON.stringify(parity));
+        if(entries!==1) throw new Error("warm-frame: superseded entry kept "+entries);
+        if(frame1.budget!==before+textureBytes) throw new Error("warm-frame: budget "+JSON.stringify({before,after:frame1.budget,textureBytes}));
+        return {parity,frame0,frame1,canvasApi:second.api,budgetBefore:before,budgetAfter:frame1.budget};
+      } finally {ctx.dispose();}
+    });
+    await warmCase("warm-epoch",async()=>{
+      const {project,comp}=warmFixture();
+      const before=retainedTextureBudget.bytes;
+      const ctx=await createCompFrameCaptureContext(project,comp.id,new MemoryFs(),{textQuality:"precise"});
+      try {
+        await renderAt(ctx,comp,0);
+        g.__mafterResidentExportStats={draws:0,replays:0}; g.__mafterResidentNestedStats={prepared:0,reused:0};
+        await shoot(ctx,true,warmBg);
+        const first=nestedStats();
+        // Bump a renderer epoch without changing the child frame; the key must change.
+        ctx.renderer.setCompEvaluators(new Map());
+        await renderAt(ctx,comp,0);
+        const ref=await shoot(ctx,false,warmBg);
+        g.__mafterResidentExportStats={draws:0,replays:0}; g.__mafterResidentNestedStats={prepared:0,reused:0};
+        const second=await shoot(ctx,true,warmBg);
+        const after=nestedStats();
+        const parity=diff(ref.pixels,second.pixels,ctx.nw)!;
+        if(first.prepared!==1||(first.reused??0)!==0) throw new Error("warm-epoch: first prepare "+JSON.stringify(first));
+        if(after.prepared!==1||(after.reused??0)!==0) throw new Error("warm-epoch: stale reuse across epoch "+JSON.stringify(after));
+        if(!parity.pass) throw new Error("warm-epoch: parity "+JSON.stringify(parity));
+        if(nestedResidentWarmCache.stats().entries!==1) throw new Error("warm-epoch: entries "+JSON.stringify(nestedResidentWarmCache.stats()));
+        return {parity,first,after,canvasApi:second.api,budgetBefore:before,budgetAfter:after.budget};
+      } finally {ctx.dispose();}
+    });
+    await warmCase("warm-evict",async()=>{
+      const firstFixture=warmFixture();
+      const textureBytes=firstFixture.child.width*firstFixture.child.height*4;
+      const entryBytes=textureBytes*2; // cache accounting: texture + snapshot
+      g.__mafterResidentWarmLimitBytes=entryBytes+64; // room for exactly one child result
+      nestedResidentWarmCache.clear();
+      const evictionsBefore=nestedResidentWarmCache.stats().evictions;
+      const before=retainedTextureBudget.bytes;
+      const ctxA=await createCompFrameCaptureContext(firstFixture.project,firstFixture.comp.id,new MemoryFs(),{textQuality:"precise"});
+      const secondFixture=warmFixture();
+      const ctxB=await createCompFrameCaptureContext(secondFixture.project,secondFixture.comp.id,new MemoryFs(),{textQuality:"precise"});
+      try {
+        await renderAt(ctxA,firstFixture.comp,0);
+        g.__mafterResidentExportStats={draws:0,replays:0}; g.__mafterResidentNestedStats={prepared:0,reused:0};
+        const a=await shoot(ctxA,true,warmBg);
+        const afterA={...nestedStats(),entries:nestedResidentWarmCache.stats().entries};
+        await renderAt(ctxB,secondFixture.comp,0);
+        g.__mafterResidentExportStats={draws:0,replays:0}; g.__mafterResidentNestedStats={prepared:0,reused:0};
+        const b=await shoot(ctxB,true,warmBg);
+        const stats=nestedResidentWarmCache.stats();
+        const afterB={...nestedStats(),entries:stats.entries};
+        if(afterA.prepared!==1||afterA.entries!==1||afterA.budget!==before+textureBytes)
+          throw new Error("warm-evict: first entry "+JSON.stringify({afterA,textureBytes,entryBytes}));
+        if(afterB.prepared!==1||afterB.entries!==1||stats.evictions<=evictionsBefore||afterB.budget!==before+textureBytes)
+          throw new Error("warm-evict: LRU eviction "+JSON.stringify({afterB,stats,textureBytes,entryBytes,before}));
+        if(a.api.encodeCalls||b.api.encodeCalls) throw new Error("warm-evict: unexpected encode");
+        ctxA.renderer.dispose();
+        ctxB.renderer.dispose();
+        if(retainedTextureBudget.bytes!==before||nestedResidentWarmCache.stats().entries!==0)
+          throw new Error("warm-evict: dispose leaked "+JSON.stringify({budget:retainedTextureBudget.bytes,before,entries:nestedResidentWarmCache.stats().entries}));
+        return {first:afterA,second:afterB,cache:{entries:stats.entries,bytes:stats.bytes,limit:entryBytes+64},evictions:stats.evictions-evictionsBefore,budgetBefore:before,budgetAfter:retainedTextureBudget.bytes};
+      } finally {ctxA.dispose(); ctxB.dispose(); delete g.__mafterResidentWarmLimitBytes;}
+    });
     return {status:"PASS",cases};
   } finally {
     g.__mafterResidentNested=old.nested;g.__mafterResidentExport=old.direct;g.__mafterRetainedSources=old.retained;g.__mafterResidentExportStats=old.stats;g.__mafterResidentNestedStats=old.nestedStats;
+    g.__mafterResidentWarm=old.warm;g.__mafterResidentWarmLimitBytes=old.warmLimit;
+    nestedResidentWarmCache.clear();
   }
 }
 
@@ -579,7 +738,7 @@ async function run() {
   const forceNativeReadback = query.get("readback") === "1";
   const selection = {fixtures,modes,forceNativeReadback};
   const report: {version:string; timestamp:string; size:Size; dimensions:readonly number[]; userAgent:string; adapter:unknown; selection:typeof selection; rows:unknown[]} = {
-    version:"issue78-v3",timestamp:new Date().toISOString(),size,dimensions:SIZES[size],
+    version:"issue78-v4",timestamp:new Date().toISOString(),size,dimensions:SIZES[size],
     userAgent:navigator.userAgent,adapter:null,selection,rows:[],
   };
   try {
