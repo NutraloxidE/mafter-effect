@@ -80,13 +80,25 @@ export async function runWebGpuPixelSortProbe(){
       const pixels=read(gpu.finish()), stats=wg.getWebGpuCompositorStats();
       const parity=compare(expected,pixels);
       const premult=comparePremult(expected,pixels);
+      // Isolate upload/blend/readback from sorting on the identical fixture.
+      let inputParity;
+      if(t.alpha){
+        const baseline=new wg.WebGpuCompositor(t.w,t.h,"transparent");
+        try {
+          baseline.drawLayer(src,"normal");await baseline.settle();
+          const baselinePixels=read(baseline.finish());
+          inputParity={straight:compare(buffer.data,baselinePixels),
+            premult:comparePremult(buffer.data,baselinePixels),
+            sorted:comparePremult(quantized(processPixelSort({...buffer,data:baselinePixels},t.p).data,t.w,t.h),pixels)};
+        }catch(e){baseline.abort();throw e;}
+      }
       const repeat=new wg.WebGpuCompositor(t.w,t.h,t.alpha?"transparent":"#000000");
       let stable;
       try{
         repeat.drawLayer(src,"normal");await repeat.applyAdjustment(chain(t.p),t.w,t.h);await repeat.settle();stable=compare(pixels,read(repeat.finish()));
       }catch(e){repeat.abort();throw e;}
       const expectedPasses=t.p.mix===0||t.p.thresholdLow>t.p.thresholdHigh?0:1;
-      cases.push({name:t.name,parity,premult,stable,passes:stats.pixelSortPasses,status:(t.alpha?premult.max===0&&premult.alphaMax===0:parity.max<=(t.p.mix===1?0:1))&&stable.max===0&&stats.frames===1&&stats.pixelSortPasses===expectedPasses?"PASS":"FAIL"});
+      cases.push({name:t.name,parity,premult,inputParity,stable,passes:stats.pixelSortPasses,status:(t.alpha?premult.max===0&&premult.alphaMax===0:parity.max<=(t.p.mix===1?0:1))&&stable.max===0&&stats.frames===1&&stats.pixelSortPasses===expectedPasses?"PASS":"FAIL"});
     }catch(e){gpu.abort();cases.push({name:t.name,error:String(e),status:"FAIL"});}
   }
   for(const name of ["oversize","after-filter","multi-raster"]){
