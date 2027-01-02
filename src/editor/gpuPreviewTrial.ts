@@ -4,13 +4,13 @@ import type { WebGpuCompositorStats } from "../runtime/compositor/WebGpuComposit
 type Snapshot=Pick<WebGpuCompositorStats,"frames"|"pixelSortPasses"|"failures"|"output">;
 export interface GpuPreviewSample {id:number;frame:number;started:number;before:Snapshot}
 export function sorterTrialEligible(comp:TimelineComposition,proxy:string,flags:{
-  __mafterGpuPreviewTrial?:boolean;__mafterWebGpuCompositor?:boolean;__mafterWebGpuPixelSorter?:boolean;__mafterWebGpuLayerRaster?:boolean;
+  __mafterGpuPreviewTrial?:boolean;__mafterWebGpuCompositor?:boolean;__mafterWebGpuPixelSorter?:boolean;__mafterWebGpuLayerRaster?:boolean;__mafterWebGpuMixedSorter?:boolean;
 }):boolean{
-  if(proxy!=="full"||!flags.__mafterGpuPreviewTrial||!flags.__mafterWebGpuCompositor||!flags.__mafterWebGpuPixelSorter)return false;
+  if(flags.__mafterWebGpuMixedSorter||proxy!=="full"||!flags.__mafterGpuPreviewTrial||!flags.__mafterWebGpuCompositor||!flags.__mafterWebGpuPixelSorter)return false;
   let sorts=0;
   for(const obj of comp.objects){
     if(!obj.enabled)continue;
-    if(obj.trackMatteMode||obj.components.some(c=>c.type!=="solid"&&c.type!=="text"))return false;
+    if(obj.threeD||obj.trackMatteMode||obj.components.some(c=>c.type!=="solid"&&c.type!=="text"))return false;
     for(const fx of obj.effects??[]){
       if(!fx.enabled)continue;
       if(fx.type!=="pixelSorter"||(!obj.isAdjustment&&!flags.__mafterWebGpuLayerRaster))return false;

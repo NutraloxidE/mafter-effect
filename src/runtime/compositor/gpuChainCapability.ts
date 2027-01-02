@@ -6,6 +6,12 @@ import { isGpuEffectSupported } from "./gpuEffectRegistry";
 export type GpuChainBackend = "webgl2" | "webgpu";
 export type GpuChainCapability = {ok:true} | {ok:false; phase:"pre"|"raster"|"post"; reason:string};
 
+/** Mixed sorter input is intentionally experimental: premultiplied intermediate
+ * rounding can reorder ties, even when the resulting effect is visually valid. */
+export function isWebGpuMixedSorterEnabled():boolean {
+  return (globalThis as {__mafterWebGpuMixedSorter?:boolean}).__mafterWebGpuMixedSorter===true;
+}
+
 /** Static phase/backend contract; device support and real shader allocation are separate gates. */
 export function gpuAdjustmentCapability(chain: ExportChain, backend: GpuChainBackend): GpuChainCapability {
   const filter = (phase:"pre"|"post", list:ExportChain["preFilterEffects"], css:string): GpuChainCapability => {
@@ -13,7 +19,7 @@ export function gpuAdjustmentCapability(chain: ExportChain, backend: GpuChainBac
     const unsupported=list.find(e=>e.enabled && !(backend === "webgpu" ? webGpuAdjustmentEffectSupported(e.type,e.props) : GPU_FILTER_EFFECTS.has(e.type)));
     return unsupported ? {ok:false,phase,reason:"unsupported:"+unsupported.type} : {ok:true};
   };
-  if(backend==="webgpu"&&chain.rasterChain.some(e=>e.effect.type==="pixelSorter")&&
+  if(backend==="webgpu"&&!isWebGpuMixedSorterEnabled()&&chain.rasterChain.some(e=>e.effect.type==="pixelSorter")&&
      (chain.rasterChain.length!==1||!!chain.preFilterStr||!!chain.postFilterStr||
        chain.preFilterEffects.some(e=>e.enabled)||chain.postFilterEffects.some(e=>e.enabled)))
     return {ok:false,phase:"raster",reason:"sorter-chain-straight-intermediate"};

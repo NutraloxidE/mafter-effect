@@ -36,7 +36,7 @@ import { calibratePixelSortAlphaLut, calibrateMeasuredPixelSortAlphaLut } from "
 import { pixelSortCapacity, pixelSortShader, pixelSortUniform } from "./webGpuPixelSorter";
 import { parsePixelSortParams } from "../pixelSortParams";
 import { isPixelSortIdentity } from "../pixelSort";
-import { gpuAdjustmentCapability } from "./gpuChainCapability";
+import { gpuAdjustmentCapability, isWebGpuMixedSorterEnabled } from "./gpuChainCapability";
 import type { BlendMode, TrackMatteMode } from "../../core/schema";
 import { isLumaTrackMatte, isInvertedTrackMatte } from "../../core/trackMatte";
 import type { ExportChain } from "../exportComposite";
@@ -1111,7 +1111,7 @@ export class WebGpuCompositor implements RasterCompositor {
     const vertical=p.direction==="vertical";
     const length=vertical?this.nh:this.nw, lines=vertical?this.nw:this.nh;
     if(length<=1)return;
-    if(!this.sorterInputComparable||length>this.s.pixelSortCapacity||lines>this.s.device.limits.maxComputeWorkgroupsPerDimension){
+    if((!this.sorterInputComparable&&!isWebGpuMixedSorterEnabled())||length>this.s.pixelSortCapacity||lines>this.s.device.limits.maxComputeWorkgroupsPerDimension){
       recordWebGpuFailure("pixel-sort-unsupported");
       throw new Error("WebGPU PixelSorter: previous filter or device limit");
     }

@@ -21,12 +21,14 @@ const PRESENT_WAIT_MS = 300;
  * export の seek ごとに、目的フレームの提示を記録する。提示は `seeked` より先に来ることが多く、
  * seeked 後に rVFC を登録すると取り逃して PRESENT_WAIT_MS いっぱい待ってしまう。
  */
-interface ExportSeek { seekTo: number; frameSec: number; presented: boolean }
+interface ExportSeek { seekTo: number; frameSec: number; presented: boolean; handle?: number }
 const exportSeeks = new WeakMap<HTMLVideoElement, ExportSeek>();
 
 function trackExportSeek(video: HTMLVideoElement, seekTo: number, fps: number): void {
   const rvf = (video as VideoWithRvf).requestVideoFrameCallback;
   if (typeof rvf !== "function") return;
+  const previous = exportSeeks.get(video);
+  if (previous?.handle !== undefined) video.cancelVideoFrameCallback?.(previous.handle);
   const frameSec = 1 / Math.max(1, fps);
   const seek: ExportSeek = { seekTo, frameSec, presented: false };
   exportSeeks.set(video, seek);
@@ -34,14 +36,15 @@ function trackExportSeek(video: HTMLVideoElement, seekTo: number, fps: number): 
   // 直前フレームの遅れた提示は必ず範囲外になる（素材が低 fps で範囲外なら従来の待ちに任せる）。
   const onFrame = (_now: number, meta: RvfMeta): void => {
     if (exportSeeks.get(video) !== seek) return;
+    seek.handle = undefined;
     const mt = meta?.mediaTime;
     if (typeof mt === "number" && mt <= seekTo && mt > seekTo - frameSec) {
       seek.presented = true;
       return;
     }
-    rvf.call(video, onFrame);
+    seek.handle = rvf.call(video, onFrame);
   };
-  rvf.call(video, onFrame);
+  seek.handle = rvf.call(video, onFrame);
 }
 
 /** いま止まっている位置への export seek で、目的フレームが提示済みか。 */
@@ -55,13 +58,16 @@ function isExportSeekPresented(video: HTMLVideoElement, targetSec: number | unde
     && seek.seekTo - targetSec <= seek.frameSec + 1e-6;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-function onceEvent(target: EventTarget, type: string): Promise<void> {
-  return new Promise((resolve) => {
-    target.addEventListener(type, () => resolve(), { once: true });
+/** Competing event/timeout branches share one cleanup, including the losing listeners. */
+function waitMediaEvent(target: EventTarget, types: string[], ms: number): Promise<void> {
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      for (const type of types) target.removeEventListener(type, done);
+      resolve();
+    };
+    const timer = setTimeout(done, Math.max(0, ms));
+    for (const type of types) target.addEventListener(type, done, { once: true });
   });
 }
 
@@ -77,31 +83,33 @@ function waitPresentedFrame(
   fps: number,
   maxMs: number,
 ): Promise<void> {
+  if (maxMs <= 0) return Promise.resolve();
   return new Promise((resolve) => {
     const rvf = (video as VideoWithRvf).requestVideoFrameCallback;
-    const timer = setTimeout(resolve, Math.max(0, maxMs));
-    if (typeof rvf !== "function") {
+    if (typeof rvf !== "function") { resolve(); return; }
+    let finished = false;
+    let handle: number | undefined;
+    const done = () => {
+      if (finished) return;
+      finished = true;
       clearTimeout(timer);
+      if (handle !== undefined) video.cancelVideoFrameCallback?.(handle);
       resolve();
-      return;
-    }
+    };
+    const timer = setTimeout(done, maxMs);
     const tol = videoSeekThresholdSec(fps);
     const tick = (_now: number, meta: RvfMeta): void => {
+      if (finished) return;
+      handle = undefined;
       const mt = meta?.mediaTime;
-      // source fps が comp fps 未満だと target ちょうどのフレームが無いので、
-      // 半フレーム以内 OR その手前（target を内包する直近フレーム）を許容。
-      if (
-        targetSec === undefined ||
-        typeof mt !== "number" ||
-        (mt <= targetSec + tol && mt > targetSec - 1 / Math.max(1, fps) - tol)
-      ) {
-        clearTimeout(timer);
-        resolve();
+      if (targetSec === undefined || typeof mt !== "number" ||
+          (mt <= targetSec + tol && mt > targetSec - 1 / Math.max(1, fps) - tol)) {
+        done();
         return;
       }
-      rvf.call(video, tick);
+      handle = rvf.call(video, tick);
     };
-    rvf.call(video, tick);
+    handle = rvf.call(video, tick);
   });
 }
 
@@ -113,7 +121,7 @@ function waitPresentedFrame(
 async function waitVideoDataReady(video: HTMLVideoElement, deadline: number): Promise<boolean> {
   while (performance.now() < deadline) {
     if (video.seeking) {
-      await Promise.race([onceEvent(video, "seeked"), sleep(50)]);
+      await waitMediaEvent(video, ["seeked"], Math.min(50, deadline - performance.now()));
       continue;
     }
     if (video.currentTime >= video.duration) {
@@ -122,11 +130,7 @@ async function waitVideoDataReady(video: HTMLVideoElement, deadline: number): Pr
       continue;
     }
     if (video.readyState < HAVE_CURRENT_DATA || video.videoWidth <= 0) {
-      await Promise.race([
-        onceEvent(video, "loadeddata"),
-        onceEvent(video, "loadedmetadata"),
-        sleep(40),
-      ]);
+      await waitMediaEvent(video, ["loadeddata", "loadedmetadata"], Math.min(40, deadline - performance.now()));
       continue;
     }
     return true;
@@ -146,6 +150,7 @@ export async function waitForVideoFrame(
   const deadline = performance.now() + timeoutMs;
   const fps = 30;
 
+  const tracked = exportSeeks.get(video);
   // 1. seek / decode の完了を待つ（currentTime が target に乗り data が揃うまで）。
   await waitVideoDataReady(video, deadline);
 
@@ -154,6 +159,13 @@ export async function waitForVideoFrame(
   // 2. target フレームが compositor に present されるまで待つ（drawImage が新フレームを得る）。
   const presentBudget = Math.min(PRESENT_WAIT_MS, Math.max(0, deadline - performance.now()));
   await waitPresentedFrame(video, targetSec, fps, presentBudget);
+  // A timed-out seek must not leave a recursive rVFC loop alive. Do not cancel a newer seek.
+  const seek = exportSeeks.get(video);
+  if (seek === tracked && seek?.handle !== undefined) {
+    video.cancelVideoFrameCallback?.(seek.handle);
+    seek.handle = undefined;
+    exportSeeks.delete(video);
+  }
 }
 
 const DEFAULT_PRIME_TIMEOUT_MS = 800;

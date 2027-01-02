@@ -478,3 +478,33 @@ describe("export seek presentation tracking", () => {
     expect(await settled(waitForVideoFrame(video, 1 + 1 / 30, 1000), 50)).toBe(false);
   });
 });
+
+describe("media readiness cleanup", () => {
+  it("removes losing event listeners at timeout", async () => {
+    const video=mockVideo(0,true,{readyState:0,videoWidth:0});
+    await waitForVideoFrame(video,0,10);
+    expect(video.addEventListener).toHaveBeenCalledWith("loadeddata",expect.any(Function),{once:true});
+    expect(video.removeEventListener).toHaveBeenCalledWith("loadeddata",expect.any(Function));
+    expect(video.removeEventListener).toHaveBeenCalledWith("loadedmetadata",expect.any(Function));
+  });
+  it("cancels stale presentation callbacks and ignores late callbacks", async () => {
+    const callbacks: VideoFrameRequestCallback[]=[];
+    const video=mockVideo(0,true,{
+      requestVideoFrameCallback:vi.fn((cb:VideoFrameRequestCallback)=>callbacks.push(cb)),
+      cancelVideoFrameCallback:vi.fn(),
+    });
+    syncVideoElementTime(video,1,30,{playbackMode:false,exportStep:true});
+    syncVideoElementTime(video,2,30,{playbackMode:false,exportStep:true});
+    expect(video.cancelVideoFrameCallback).toHaveBeenCalledWith(1);
+    await waitForVideoFrame(video,2,10);
+    expect(video.cancelVideoFrameCallback).toHaveBeenCalledWith(2);
+    expect(video.cancelVideoFrameCallback).toHaveBeenCalledWith(3);
+    for(const cb of [...callbacks]) cb(0,{mediaTime:0} as VideoFrameCallbackMetadata);
+    expect(callbacks).toHaveLength(3);
+  });
+  it("does not register a callback on expired budget",async()=>{
+    const video=mockVideo(0,true,{requestVideoFrameCallback:vi.fn()});
+    await waitForVideoFrame(video,0,0);
+    expect(video.requestVideoFrameCallback).not.toHaveBeenCalled();
+  });
+});

@@ -41,3 +41,17 @@ describe("backend capability",()=>{
     }
   });
 });
+
+describe("experimental mixed sorter",()=>{
+  it("admits supported phases only when opted in and rejects unknown effects",()=>{
+    const flags=globalThis as {__mafterWebGpuMixedSorter?:boolean};
+    const old=flags.__mafterWebGpuMixedSorter;
+    try {
+      flags.__mafterWebGpuMixedSorter=true;
+      const c=chain({preFilterEffects:[{type:"tint",enabled:true,props:{}}],rasterChain:[raster("pixelSorter",4),raster("mosaic",8)]});
+      expect(gpuAdjustmentCapability(c,"webgpu")).toEqual({ok:true});
+      expect(gpuAdjustmentCapability(c,"webgl2").ok).toBe(false);
+      expect(gpuAdjustmentCapability({...c,postFilterEffects:[{type:"unknown",enabled:true,props:{}}]},"webgpu").ok).toBe(false);
+    } finally {flags.__mafterWebGpuMixedSorter=old;}
+  });
+});

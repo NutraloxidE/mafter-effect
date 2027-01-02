@@ -1,3 +1,4 @@
+import { runAudioExportProbe } from "./audioExportProbe";
 import { runWebGpuPixelSortProbe, runWebGpuMatteProbe, runPixelSorterThroughput } from "./webGpuPixelSortProbe";
 import { runWebGpuAdjustmentProbe, filterFixtures, filterPassCount } from "./webGpuAdjustmentProbe";
 import { exportComposition, avcCodecString } from "../runtime/exporter";
@@ -34,6 +35,7 @@ const g = globalThis as typeof globalThis & {
   __mafterGpuCompositor?: boolean;
   __mafterWebGpuCompositor?: boolean;
   __mafterWebGpuPixelSorter?: boolean;
+  __mafterWebGpuMixedSorter?: boolean;
   __mafterWebGpuMatte?: boolean;
   __mafterWebGpuLayerRaster?: boolean;
   __mafterNativeCapture?: boolean;
@@ -46,6 +48,7 @@ const g = globalThis as typeof globalThis & {
   __mafterResidentExport?: boolean;
   __mafterGpuDirectSurface?: boolean;
   __mafterWorkerVideoExport?: boolean;
+  __mafterAudioMixOverlap?: boolean;
   __mafterMultiRenderContext?: boolean;
   __mafterExportEncodeObserver?: (e:ExportEncodeEvent)=>void;
   __mafterResidentNested?: boolean;
@@ -62,8 +65,8 @@ const status = document.querySelector<HTMLElement>("#status")!;
 const results = document.querySelector<HTMLElement>("#results")!;
 const tick = () => new Promise<void>(r => setTimeout(r, 0));
 
-function makeFixture(size: Size, fixture: Fixture) {
-  const [width, height, fps] = SIZES[size];
+function makeFixture(size: Size, fixture: Fixture, dimensions?:readonly [number,number,number]) {
+  const [width, height, fps] = dimensions??SIZES[size];
   const project = createProject({ width, height, fps, durationSeconds: 1 });
   const comp = project.compositions[0]!;
   if (comp.kind !== "timeline") throw new Error("Expected timeline");
@@ -229,6 +232,115 @@ async function runSorterProbe(){
     }
   }
   return {status:seam.status==="PASS"&&production.every(c=>c.status==="PASS")?"PASS":"FAIL",seam,production};
+}
+
+/** Diagnostic metrics on a neutral backdrop, not an exact parity gate. */
+function visualDiff(a:Uint8ClampedArray,b:Uint8ClampedArray){
+  let total=0,large=0,alphaMax=0,max=0;
+  for(let i=0;i<a.length;i+=4){
+    let peak=0;
+    alphaMax=Math.max(alphaMax,Math.abs(a[i+3]!-b[i+3]!));
+    for(let c=0;c<3;c++){
+      const x=(a[i+c]!*a[i+3]!+96*(255-a[i+3]!))/255;
+      const y=(b[i+c]!*b[i+3]!+96*(255-b[i+3]!))/255;
+      const d=Math.abs(x-y);total+=d;peak=Math.max(peak,d);max=Math.max(max,d);
+    }
+    if(peak>32)large++;
+  }
+  return {mean:total/(a.length/4*3),max,largeFraction:large/(a.length/4),alphaMax};
+}
+function visualCard(parent:HTMLElement,label:string,pixels:Uint8ClampedArray,w:number,h:number){
+  const figure=document.createElement("figure");figure.style.cssText="margin:0;min-width:0;flex:1";
+  const cap=document.createElement("figcaption");cap.textContent=label;
+  const c=document.createElement("canvas");c.width=w;c.height=h;
+  c.style.cssText="width:100%;background:#606060;border-radius:4px;display:block";
+  c.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(pixels),w,h),0,0);
+  figure.append(cap,c);parent.append(figure);
+}
+async function runSorterVisualProbe(){
+  g.__mafterWebGpuOutput="readback";
+  const adapter=await navigator.gpu?.requestAdapter();
+  if(!adapter||!await wg.ensureWebGpuCompositor())return {status:"UNSUPPORTED",cases:[]};
+  const host=document.createElement("section");host.id="sorter-visual";
+  results.before(host);
+  const note=document.createElement("p");note.textContent="固定320 × 180の描画比較。REVIEWは目視確認用、完全一致・性能合格を意味しません。";host.append(note);
+  const cases=[];
+  const info={vendor:adapter.info.vendor,architecture:adapter.info.architecture,description:adapter.info.description,isFallbackAdapter:adapter.info.isFallbackAdapter};
+  const oldMixed=g.__mafterWebGpuMixedSorter;
+  try {
+  for(const name of ["opaque","alpha","mixed"]){
+    const {project,comp}=makeFixture("smoke","mosaic",[320,180,30]);
+    if(name==="alpha")comp.background={r:0,g:0,b:0,a:0};
+    const aj=comp.objects.at(-1)!;
+    const sorter={id:newObjectId(),type:"pixelSorter",enabled:true,props:{
+      direction:staticProp("horizontal"),sortKey:staticProp("luma"),maskMetric:staticProp("luma"),
+      thresholdLow:staticProp(.12),thresholdHigh:staticProp(.92),mix:staticProp(1)}};
+    const effects=name==="mixed"?[
+      {id:newObjectId(),type:"blur",enabled:true,props:{blurriness:staticProp(3)}},
+      sorter,
+      {id:newObjectId(),type:"mosaic",enabled:true,props:{blockSize:staticProp(4)}},
+      {id:newObjectId(),type:"posterize",enabled:true,props:{levels:staticProp(8)}},
+    ]:[sorter];
+    // Different source blends, animated positions, visible typography and transparency.
+    for(const frame of [0,10]){
+      const w=comp.width,h=comp.height;
+      const bg=name==="alpha"?"transparent":"#1f1a29";
+      const variants:Uint8ClampedArray[]=[];
+      let adoption=0,passes=0,repeatMax:number|null=null;
+      let preview:Uint8ClampedArray|undefined,previewPasses=0;
+      for(const mode of ["input","cpu","gpu"] as const){
+        status.textContent="比較中 — "+name+" / "+frame+" / "+mode;
+        aj.effects=mode==="input"?[]:effects;
+        const gpu=mode==="gpu";
+        g.__mafterGpuCompositor=gpu;g.__mafterWebGpuCompositor=gpu;g.__mafterNativeCapture=false;
+        g.__mafterWebGpuDirectInput=false;g.__mafterWebGpuOutput="readback";
+        g.__mafterWebGpuPixelSorter=gpu;g.__mafterWebGpuMixedSorter=gpu&&name==="mixed";g.__mafterGpuFilters=true;
+        const ctx=await createCompFrameCaptureContext(project,comp.id,new MemoryFs(),{textQuality:"precise"});
+        try{
+          const render=async()=>{
+            ctx.renderer.renderFrame(resolve(comp,frame,{expressions:ctx.evaluator}),frame);
+            await ctx.renderer.flushRasterEffects();await tick();
+            return read(await compositeExportFrame(ctx.renderer,w,h,w,h,bg));
+          };
+          wg.resetWebGpuCompositorStats();
+          const pixels=await render();variants.push(pixels);
+          if(gpu){
+            const stats=wg.getWebGpuCompositorStats();adoption=stats.pixelSortPasses;passes=stats.adjustmentPasses;
+            repeatMax=diff(pixels,await render(),w)?.maxAbs??null;
+            if(frame===0){
+              // Mount a fresh live renderer, rather than reusing export-mode overlays.
+              const live=await createCompFrameCaptureContext(project,comp.id,new MemoryFs(),{textQuality:"precise"});
+              try{
+                live.renderer.setPreviewRenderOptions({exportCompositeMode:false,exportVideoStep:false});
+                wg.resetWebGpuCompositorStats();
+                live.renderer.renderFrame(resolve(comp,frame,{expressions:live.evaluator}),frame);
+                await live.renderer.flushRasterEffects();await tick();
+                const overlay=live.renderer.getExportLayers().find(l=>l.isAdjustment)?.div.querySelector("canvas");
+                if(overlay)preview=read(overlay);
+                previewPasses=wg.getWebGpuCompositorStats().pixelSortPasses;
+              }finally{live.dispose();}
+            }
+          }
+        }finally{ctx.dispose();}
+      }
+      const [input,cpu,gpu]=variants as [Uint8ClampedArray,Uint8ClampedArray,Uint8ClampedArray];
+      const title=document.createElement("h3");title.textContent=name+" / frame "+frame;host.append(title);
+      const row=document.createElement("div");row.style.cssText="display:flex;gap:12px;align-items:flex-start";host.append(row);
+      visualCard(row,"効果なし",input,w,h);visualCard(row,"CPU 正準",cpu,w,h);visualCard(row,"WebGPU",gpu,w,h);
+      if(preview?.length===gpu.length)visualCard(row,"WebGPU live overlay",preview,w,h);
+      const parity=visualDiff(cpu,gpu),cpuEffect=visualDiff(input,cpu),gpuEffect=visualDiff(input,gpu);
+      const summary=document.createElement("p");summary.textContent=
+        "GPU passes "+adoption+" | mean "+parity.mean.toFixed(2)+" | >32: "+(parity.largeFraction*100).toFixed(2)+"% | repeat max "+repeatMax;
+      host.append(summary);
+      // Report evidence without declaring visual acceptance on numeric thresholds alone.
+      cases.push({name,frame,adoption,passes,repeatMax,parity,cpuEffect,gpuEffect,
+        livePreview:frame===0?{passes:previewPasses,parity:preview?.length===gpu.length?visualDiff(gpu,preview):null}:null,
+        status:adoption===1&&repeatMax===0&&cpuEffect.mean>0&&gpuEffect.mean>0
+          &&(frame!==0||previewPasses===1&&preview?.length===gpu.length)?"REVIEW":"FAIL"});
+    }
+  }
+  } finally {g.__mafterWebGpuMixedSorter=oldMixed;}
+  return {status:cases.some(c=>c.status==="FAIL")?"FAIL":"REVIEW",width:320,height:180,adapter:info,cases};
 }
 
 async function runFinalGpuProbe(){
@@ -726,10 +838,63 @@ async function runCodecProbe(size:Size) {
   }
 }
 
+function diagnosticWave():Uint8Array<ArrayBuffer>{
+  const rate=48000,n=rate;
+  const bytes=new Uint8Array(44+n*2),v=new DataView(bytes.buffer);
+  const tag=(offset:number,value:string)=>bytes.set(new TextEncoder().encode(value),offset);
+  tag(0,"RIFF");v.setUint32(4,bytes.length-8,true);tag(8,"WAVE");tag(12,"fmt ");
+  v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,rate,true);v.setUint32(28,rate*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);
+  tag(36,"data");v.setUint32(40,n*2,true);
+  // Known non-musical signal burst after subrange start; silent before/after.
+  for(let i=0;i<n;i++)if(i>=rate*.17&&i<rate*.24)v.setInt16(44+i*2,Math.round(9000*Math.sin(i*.075)),true);
+  return bytes;
+}
+
+async function runAudioMuxProbe(){
+  if(typeof AudioEncoder==="undefined"||typeof OfflineAudioContext==="undefined"||typeof VideoEncoder==="undefined")
+    return {status:"UNSUPPORTED",cases:[]};
+  if(!(await AudioEncoder.isConfigSupported({codec:"opus",numberOfChannels:2,sampleRate:48000,bitrate:192000})).supported)
+    return {status:"UNSUPPORTED",cases:[]};
+  const fps=30000/1001,start=3,count=8,cases=[];
+  const {project,comp}=makeFixture("smoke","blend");comp.fps=fps;
+  const asset=newObjectId(),outside=newObjectId(),path="assets/audio-test.wav",other="assets/outside.wav";
+  project.assets.push({id:asset,path,kind:"audio"},{id:outside,path:other,kind:"audio"});
+  for(const [id,inPoint,outPoint,gain] of [[asset,0,30,.5],[asset,0,30,.5],[outside,15,25,1]] as const){
+    comp.objects.push({id:newObjectId(),name:"diagnostic audio",zOrder:comp.objects.length,parent:null,enabled:true,inPoint,outPoint,
+      transform:defaultTransform(),opacity:staticProp(1),components:[{type:"audio",props:{asset:id,gain,trimStart:0,autoFade:false}}]});
+  }
+  const old=g.__mafterAudioMixOverlap;
+  try{
+    for(const overlap of [false,true]){
+      const fs=new MemoryFs();await fs.write(path,diagnosticWave());await fs.write(other,diagnosticWave());
+      const read=fs.read.bind(fs),reads:Record<string,number>={};
+      fs.read=async p=>{reads[p]=(reads[p]??0)+1;return read(p);};
+      setup("cpu",false);g.__mafterAudioMixOverlap=overlap;g.__mafterWorkerVideoExport=false;g.__mafterMultiRenderContext=false;
+      const t0=performance.now(),result=await exportComposition(project,comp.id,fs,{range:[start,start+count],fps,scale:.5,format:"webm",alpha:false,textRenderMode:"precise"},()=>{});
+      const wallMs=performance.now()-t0;
+      if(result.format!=="webm")throw new Error("A/V export fallback "+result.fallbackReason);
+      const bytes=await result.blob.arrayBuffer();
+      const stream=await demuxPackedVideo(new Uint8Array(bytes),result.blob.type);
+      const decoded=await new OfflineAudioContext(2,1,48000).decodeAudioData(bytes.slice(0));
+      const s=decoded.getChannelData(0);
+      const rms=(lo:number,hi:number)=>{let energy=0,n=0;for(let i=Math.round(lo*48000);i<Math.min(s.length,Math.round(hi*48000));i++){energy+=s[i]!**2;n++;}return Math.sqrt(energy/Math.max(1,n));};
+      const silentBefore=rms(.005,.035),signal=rms(.09,.12),silentAfter=rms(.18,.23);
+      const timestamps=stream.chunks.map(c=>c.timestamp);
+      const ptsError=Math.max(...timestamps.map((t,i)=>Math.abs(t-videoFrameTiming(i,fps).timestamp)));
+      const durationErrorMs=Math.abs(decoded.duration-count/fps)*1000;
+      const ok=reads[path]===1&&!reads[other]&&stream.frameCount===count&&ptsError<=1000&&durationErrorMs<=45&&signal>.03&&silentBefore<.015&&silentAfter<.015;
+      cases.push({overlap,status:ok?"PASS":"FAIL",reads,videoFrames:stream.frameCount,ptsError,durationErrorMs,silentBefore,signal,silentAfter,decodedSamples:decoded.length,wallMs});
+    }
+  } catch(error){cases.push({status:"FAIL",reason:String(error)});}
+  finally{g.__mafterAudioMixOverlap=old;}
+  return {status:cases.every(c=>c.status==="PASS")?"PASS":"FAIL",fps,start,count,cases};
+}
+
 let json = "";
 async function run() {
   button.disabled=true; select.disabled=true; download.disabled=true;
-  results.textContent="";
+  results.textContent="";document.querySelector("#sorter-visual")?.remove();
   const size = select.value as Size;
   const requestedFixture = query.get("fixture");
   const requestedMode = query.get("mode");
@@ -742,6 +907,15 @@ async function run() {
     userAgent:navigator.userAgent,adapter:null,selection,rows:[],
   };
   try {
+    if(query.get("sortervisual")==="1"){
+      const result=await runSorterVisualProbe();report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — visual review";return;
+    }
+    if(query.get("audioav")==="1"){
+      const result=await runAudioMuxProbe();report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — A/V mux";return;
+    }
+    if(query.get("audio")==="1"){
+      const result=await runAudioExportProbe();report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — audio codec";return;
+    }
     if(query.get("finalgpu")==="1"){
       const result=await runFinalGpuProbe();report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — matte / preview";return;
     }

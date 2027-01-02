@@ -194,6 +194,28 @@ try {
   if(finalGpu.status==="PASS"){assert.equal(finalGpu.seam.cases.length,4);assert.equal(finalGpu.production.length,4);}
   assert.deepEqual(errors,[]);
   console.log("D1e/C1c:",JSON.stringify(finalGpu));
+  for (const probe of ["audio","audioav","sortervisual"]) {
+    await page.goto(`http://127.0.0.1:${server.address().port}/gpu-bench.html?autorun=1&${probe}=1`);
+    await page.waitForFunction(() => /計測終了|中断/.test(document.querySelector("#status")?.textContent ?? ""), {}, {timeout:180000});
+    assert.ok((await page.locator("#status").textContent()).includes("計測終了"));
+    const event=page.waitForEvent("download");
+    await page.locator("#download").click();
+    const row=JSON.parse(await readFile(await (await event).path(),"utf8")).rows[0];
+    if(probe==="audio"||probe==="audioav"){
+      assert.ok(["PASS","UNSUPPORTED"].includes(row.status),JSON.stringify(row));
+      if(row.status==="PASS")assert.equal(row.cases.length,2);
+    }else{
+      // Experimental path: retain diagnostic failures and deploy the visual comparison
+      // so the user's physical device can review them. Never turn REVIEW into parity PASS.
+      assert.ok(["REVIEW","FAIL","UNSUPPORTED"].includes(row.status),JSON.stringify(row));
+      if(row.status!=="UNSUPPORTED"){
+        assert.equal(row.cases.length,6);
+        assert.ok(await page.locator("#sorter-visual canvas").count()>=18);
+      }
+    }
+    assert.deepEqual(errors,[]);
+    console.log(probe+":",JSON.stringify(row));
+  }
   console.log("PASS — page execution, CPU references, JSON download; GPU parity is diagnostic");
 } finally {
   await browser?.close();
