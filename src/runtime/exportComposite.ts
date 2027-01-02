@@ -27,7 +27,7 @@ import { WebGl2Compositor, canUseGpuFilters, canUseGpuText, canUseWebGl2Composit
 import { isGpuCompositorEnabled } from "./compositor/gpuCompositorFlag";
 import { isGpuEffectSupported } from "./compositor/gpuEffectRegistry";
 import { GPU_FILTER_EFFECTS } from "./compositor/gpuFilters";
-import { textInverse, textPlacement, textRasterScale, type GpuTextQuad, type TextRect } from "./compositor/gpuText";
+import { gpuTextRasterKey, textInverse, textPlacement, textRasterScale, type GpuTextQuad, type TextRect } from "./compositor/gpuText";
 import { imageQuad, isGpuQuadsEnabled, solidQuad, type GpuQuad } from "./compositor/gpuQuad";
 import { globalPluginRegistry } from "./pluginRegistry";
 import type { ResolvedEffect } from "./resolved";
@@ -199,19 +199,28 @@ function makeCanvas(w: number, h: number): HTMLCanvasElement {
   return c;
 }
 
-/** cloned レイヤを perspective ラッパ + foreignObject SVG 経由で 1 枚 canvas にラスタ化する。 */
+/**
+ * cloned レイヤを perspective ラッパ + foreignObject SVG 経由で 1 枚 canvas にラスタ化する。
+ * `offset` は「canvas (0,0) に置くレイヤーローカル座標」(= capture 矩形の左上)。負のローカル
+ * 原点（center/right 寄せ text の left<0 等）を取り込むため clone 全体を translate する。
+ */
 async function rasterizeClonedLayer(
   cloned: HTMLElement,
   perspective: string,
   perspectiveOrigin: string,
   nw: number,
   nh: number,
+  offset?: { x: number; y: number },
 ): Promise<HTMLCanvasElement> {
   const inner = new XMLSerializer().serializeToString(cloned);
+  const shifted = offset && (offset.x !== 0 || offset.y !== 0)
+    ? `<div xmlns="${XHTML}" style="position:absolute;top:0;left:0;width:${nw}px;height:${nh}px;`
+      + `overflow:visible;transform:translate(${-offset.x}px,${-offset.y}px)">${inner}</div>`
+    : inner;
   const content = perspective
     ? `<div xmlns="${XHTML}" style="position:absolute;top:0;left:0;width:${nw}px;height:${nh}px;`
-      + `perspective:${perspective};perspective-origin:${perspectiveOrigin}">${inner}</div>`
-    : inner;
+      + `perspective:${perspective};perspective-origin:${perspectiveOrigin}">${shifted}</div>`
+    : shifted;
   const svgStr = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${nw}" height="${nh}">`,
     `<foreignObject x="0" y="0" width="${nw}" height="${nh}">`,
@@ -241,6 +250,7 @@ export async function captureLayerWithPerspective(
   perspectiveOrigin: string,
   nw: number,
   nh: number,
+  offset?: { x: number; y: number },
 ): Promise<HTMLCanvasElement> {
   let cloned = flattenShadow(layerDiv) as HTMLElement;
   if (layerDiv instanceof HTMLVideoElement || layerDiv instanceof HTMLCanvasElement) {
@@ -253,7 +263,7 @@ export async function captureLayerWithPerspective(
   await inlineExportMedia(cloned, layerDiv);
   // §5.4f: トラックマットは fillHost 内の destination-in/out（マット子を含む）。
   // クローンにマット子が入っていれば isolation 内 blend が foreignObject で焼ける。
-  return rasterizeClonedLayer(cloned, perspective, perspectiveOrigin, nw, nh);
+  return rasterizeClonedLayer(cloned, perspective, perspectiveOrigin, nw, nh, offset);
 }
 
 /** root 直下から見て「他の composite コンテナに含まれない」最外殻の composite コンテナだけを返す。 */
@@ -307,10 +317,11 @@ export async function captureLayerNode(
   perspectiveOrigin: string,
   nw: number,
   nh: number,
+  offset?: { x: number; y: number },
 ): Promise<HTMLCanvasElement> {
   const liveComposites = outermostComposites(layerDiv);
   if (liveComposites.length === 0) {
-    return captureLayerWithPerspective(layerDiv, perspective, perspectiveOrigin, nw, nh);
+    return captureLayerWithPerspective(layerDiv, perspective, perspectiveOrigin, nw, nh, offset);
   }
 
   const cloned = flattenShadow(layerDiv) as HTMLElement;
@@ -336,7 +347,7 @@ export async function captureLayerNode(
     cloneContainer.replaceChildren(img);
   }
 
-  return rasterizeClonedLayer(cloned, perspective, perspectiveOrigin, nw, nh);
+  return rasterizeClonedLayer(cloned, perspective, perspectiveOrigin, nw, nh, offset);
 }
 
 function captureDirectVideoLayer(
@@ -478,13 +489,15 @@ function prepareText(
   const depth = perspective ? Number.parseFloat(perspective) : null;
   // 字の実寸は箱からはみ出しうる（飾り文字・縁取り）。足りなければ rasterizeText が検出する。
   const rect = textRect(element, 0.5 * (Number.parseFloat(element.style.height) || 0) + 8);
+  // ローカル矩形が読めない（width/height 未設定）なら通常 capture に任せる。
+  if (!(rect.w > 0 && rect.h > 0)) return null;
   const placement = textPlacement(matrix, depth, rect, nw, nh);
   if (!placement) return null;
   if (!placement.bounds) return "hidden";
   const scale = textRasterScale(placement.scale, rect);
   if (scale === null) return null;
 
-  const key = `${scale}|${source.contentKey}`;
+  const key = gpuTextRasterKey(scale, rect, source.contentKey, native ? "native" : "foreignObject");
   const recent = textRasterCache.get(element) ?? [];
   let entry = recent.find((r) => r.key === key);
   if (!entry) {

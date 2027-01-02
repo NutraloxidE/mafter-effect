@@ -3704,3 +3704,17 @@ GPT 5.6 指摘（ユーザー経由）を採用。`ImageAssetCache` の症状（
 - 実機（Iris Xe）の結果: `ERR_BLOB_OUT_OF_MEMORY` は 0 回。ただし写しの途中で再生が始まると重い回があった。
 - 追加対応: 写しを Worker（`src/fs/mediaCache.worker.ts`）に移し、動画は 1 本ずつ出す。読み込み中はプレビューに表示する。クラウドで写しの無い状態から開いてすぐ再生すると、変更前は 14 秒たっても動画が 1 本も出ず、変更後は録画が 4.7 秒、4K が 12.6 秒で出た（各 1 回）。
 - 未確認: Worker 化したあとの実機。実機で遅かった回は PC の混み具合（CPU 73〜100%）も疑われ、写しだけが原因とは言えない。
+
+### 2027-01-02（Claude Code）— Issue #99 Null 親付きテキスト + Optics Compensation parity 修正
+- **再現・原因確定（実ブラウザ: Windows / Chromium headless / ANGLE Intel Iris Xe）**:
+  1. **同梱フォントの写し取り fallback**: preview の Best(precise) で built-in フォント（Tinos / Noto Sans JP 等）は document の `@font-face` で描かれるが、レンズ（調整・直接適用）で capture 経路に入ると `@font-face` が効かず別フォントへ落ちていた。FOV=0.01（ほぼ恒等）で parented Tinos の ink が +2.6/-2.3px ずれ、質量 +35%。`FontOutlineCache.loadBuiltinFonts()` を preview / exporter / compFrameCapture に配線し、precise は同梱フォントも SVG パス（輪郭）で描く。CSS と同じ face を選ぶ `cssMatchWeight` を `getFont` / `nearestBuiltinWeight` に適用（600→700・450→500）。
+  2. **Draft の文字レイアウトがフォント読込前の実測で固定**: `document.fonts.ready` / `loadingdone` 後の再レンダーが無く、lens ON（capture で precise に切替）や 2 回目以降の描画との間で字送りがズレていた。PreviewPanel で fonts 到着時に再レンダー（`comp.id` 依存）。
+  3. **直接適用の負ローカル原点欠落**: center/right 寄せ text は `left = bounds.minX < 0`。`runLayerRasterPipeline` が `(0,0,w,h)` で写していたため、レンズ ON で左側が欠落（center 寄せで x0 0→113px、欠落 50%）。`unionLayerRasterRect`（新規）で子のローカル矩形を union→floor/ceil、`captureLayerNode` に offset を追加して clone を `translate(-x,-y)`、canvas を `left=x/top=y` に配置。solid/image/video（(0,0) 始まり）は従来と同一矩形。調整レイヤーは comp-space `(0,0,W,H)` 固定のまま。
+  4. **GPU 文字 raster cache key**: `scale|contentKey` のみで Draft/Precise 切替・フォント到着・ローカル矩形変化を区別しなかった。`gpuTextRasterKey(scale, rect, contentKey, method)` とし、`directTextKeyFor` に品質＋アウトライン有無を追加。矩形が読めない文字は従来キャプチャへ fallback。
+- **変更**: spec §27.3（座標と親子）/ §27.12（レイヤー直掛けのローカル矩形）/ §27.4.1（GPU 文字 cache key・built-in アウトライン・fonts 到着後再描画）。§5/INV/project.json 形式は不変。`npm run build:player` 実行・freshness PASS。
+- **検証**:
+  - 新規 `verify-parented-lens-parity.mjs` 全 31 項目 PASS（resolve world、調整 FOV=0 恒等、FOV=0.01 残差 preview/export 0–1px、FOV=50/110 reverse/中心ずれ: 独立 MV 式 warp と bbox 差 0–1px・export 画素 bad 0.000%、GPU 文字採用カウンタ 0→2、同じ world の親あり/なし diff 0px、回転＋非一様 scale＋anchor 1px、1px 負コントロール検出、2 段親 0px、直接適用 center/right で FOV=0.01 diff 0px、親 KF f0→f1 +40px・f10 一致・レンズ併用 0px、Draft 1px）。
+  - 単体: `test/layerRasterRect.test.ts`（新規 5 件）、`test/gpuText.test.ts` に key テスト、`test/builtinFonts.test.ts` を CSS 規則の値へ更新。focused 79 件 PASS。`npm test` 1578 pass / 1 fail は既知 flaky `projectBins.test.ts` treeOrder（単独再実行 PASS）/ 既知 IndexedDB unhandled 4 件。
+  - 既存 `verify-lens-parity.mjs`: 書き出し PASS のまま、**プレビューは変更前と同じ 0.62–0.91% FAIL**（source=precise 書き出し vs preview の AA/フォント描画差・本変更前から）。`bench-gpu-text-parity.mjs` も変更前 baseline と同一値で FAIL（この端末の headless 環境要因・stash 比較で無変化を確認）。
+  - `npm run typecheck` PASS。
+- **未確定・残り**: ユーザー実プロジェクト `R1cefarm-child` の保存 keyframes の f0→f1 段差（z9 -389px 等）は保存データ由来で、本修正の対象外（生成履歴不明）。正準 fixture で f0/f1/f10 の描画位置は resolve と一致を確認。GPU 文字の draft Noto(600) と precise 輪郭の重心差（ストローク/ヒンティング差）は残るが位置（bbox）は一致。実プロジェクトでの実画面再確認は未実施（ZIP 入手不可）。

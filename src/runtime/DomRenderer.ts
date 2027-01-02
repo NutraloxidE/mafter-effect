@@ -54,6 +54,7 @@ import { canvasToRasterBuffer, rasterBufferToCanvas } from "./pixelSort";
 import { processRasterChainAsync } from "./rasterProcessAsync";
 import { applyFilterChainToBuffer, type RasterBuffer } from "./effectRaster";
 import { resolveEffectChain, type ResolvedEffectChain } from "./effectChain";
+import { unionLayerRasterRect, type LayerRasterRect } from "./layerRasterRect";
 import { clampToMediaEnd, EXPORT_VIDEO_TARGET_ATTR, isSourceContinuousAcrossCut, primeVideoElement, syncVideoElementTime, waitForVideoFrame } from "./videoElementSync";
 import {
   isVideoReadyAtTarget,
@@ -219,6 +220,8 @@ interface ObjectEntry {
   contentHidden: boolean;
   rasterRunKey: string;
   rasterCompletedKey: string | null;
+  /** §27.12 レイヤー直掛け raster のローカル矩形（負のローカル原点を含む）。調整は (0,0,compW,compH)。 */
+  rasterRect: LayerRasterRect | null;
   /** 焼き込みの実行中か。実行中に来た依頼は最新の 1 件だけ rasterQueued に残す（§27.12）。 */
   rasterRunning: boolean;
   rasterWork: Promise<void> | null;
@@ -657,6 +660,7 @@ export class DomRenderer implements Renderer {
           contentHidden: false,
           rasterRunKey: "",
           rasterCompletedKey: null,
+          rasterRect: null,
           rasterRunning: false,
           rasterWork: null,
           rasterQueued: null,
@@ -688,7 +692,7 @@ export class DomRenderer implements Renderer {
       entry.directVideoCapture = directVideoCaptureDescriptor(obj);
       entry.directSolidCapture = directSolidCaptureDescriptor(obj);
       entry.directImageCapture = directImageCaptureDescriptor(obj);
-      entry.directTextKey = directTextContentKey(obj);
+      entry.directTextKey = this.directTextKeyFor(obj);
 
       // §5.4f: 塗りを先に host 化し、マット源は fillHost の子（destination-in/out）。
       if (obj.trackMatte) {
@@ -1712,12 +1716,18 @@ export class DomRenderer implements Renderer {
       layerW = Math.max(layerW, child.offsetWidth);
       layerH = Math.max(layerH, child.offsetHeight);
     }
+    // §27.12: 子のローカル矩形を union（center/right 寄せ text の負の left を取り込む）。
+    // (0,0) 始まりの子（solid/image/video 等）は従来と同じ寸法になる。
+    const localRect = obj.isAdjustment ? null : this.layerLocalRect(entry);
+    entry.rasterRect = obj.isAdjustment
+      ? { x: 0, y: 0, w: Math.max(1, Math.round(compW)), h: Math.max(1, Math.round(compH)) }
+      : localRect;
     const layerOpacity = obj.opacity;
     const ctx = obj.isAdjustment
       ? { width: compW, height: compH, frame, layerOpacity, renderScale: this.renderScale }
       : {
-          width: layerW || entry.div.offsetWidth || compW,
-          height: layerH || entry.div.offsetHeight || compH,
+          width: localRect?.w || layerW || entry.div.offsetWidth || compW,
+          height: localRect?.h || layerH || entry.div.offsetHeight || compH,
           frame,
           layerOpacity,
           renderScale: this.renderScale,
@@ -1791,6 +1801,7 @@ export class DomRenderer implements Renderer {
     if (rasterChain.length === 0 && !displaceCapture) {
       entry.rasterRunKey = "";
       entry.rasterQueued = null;
+      entry.rasterRect = null;
       this.clearRasterOverlay(entry);
       if (obj.isAdjustment) this.restoreAdjustmentSuppression(obj.id);
       this.applyFilterTokens(entry, obj, allTokens, [...preSvgFilters, ...postSvgFilters]);
@@ -1808,8 +1819,9 @@ export class DomRenderer implements Renderer {
     // 変位・レンズは post も含めて画素へ焼く。それ以外の raster の後段は従来どおり CSS filter で重ねる。
     const bakePost = displaceCapture;
     const presentation = { filter: bakePost ? "" : postTokens.join(" "), svgFilters: bakePost ? [] : postSvgFilters };
+    const rect = entry.rasterRect ?? { x: 0, y: 0, w: entry.fxLayerW, h: entry.fxLayerH };
     const contentKey = [
-      fxSig, `${entry.fxLayerW}x${entry.fxLayerH}`, this.nestedResourceEpoch, this.frameTextQuality,
+      fxSig, `${entry.fxLayerW}x${entry.fxLayerH}`, `${rect.x},${rect.y}`, this.nestedResourceEpoch, this.frameTextQuality,
       layerOpacity, JSON.stringify(obj.components),
     ].join("|");
     const rasterRunKey = `${contentKey}|f${frame}`;
@@ -1821,8 +1833,36 @@ export class DomRenderer implements Renderer {
     }
     if (rasterChain.length > 0 && !entry.rasterCanvas) this.applyFilterTokens(entry, obj, preTokens, preSvgFilters);
     this.runLatestRaster(entry, () => this.runLayerRasterPipeline(
-      entry, obj, ctx, chain, bakePost, presentation, contentKey, rasterRunKey,
+      entry, obj, ctx, rect, chain, bakePost, presentation, contentKey, rasterRunKey,
     ));
+  }
+
+  /**
+   * §27.4.1 — GPU 文字キャッシュ用の見た目 signature。props だけだと Draft/Precise 切替や
+   * フォント到着で字形が変わっても同じ key になり古い raster を再利用してしまうため、
+   * そのフレームの品質と使用フォント（アウトライン有無）も含める。
+   */
+  private directTextKeyFor(obj: ResolvedObject): string | null {
+    const base = directTextContentKey(obj);
+    if (base === null) return null;
+    const props = (obj.components[0]?.props ?? {}) as Record<string, unknown>;
+    const font = textComponentFont(props, this.fontCache);
+    const family = typeof props["font"] === "string" ? props["font"] : "";
+    const weight = typeof props["weight"] === "number" ? props["weight"] : 400;
+    return `${base}|q:${this.frameTextQuality}|f:${font ? `${family}@${weight}` : "fallback"}`;
+  }
+
+  /** 子要素のレイヤー内ローカル矩形を読む（style の px 値を優先・無ければ layout 実測）。 */
+  private layerLocalRect(entry: ObjectEntry): LayerRasterRect | null {
+    const px = (v: string): number | null => (v.endsWith("px") ? Number.parseFloat(v) : null);
+    const boxes = entry.children.map((child) => {
+      const w = px(child.style.width) ?? child.offsetWidth;
+      const h = px(child.style.height) ?? child.offsetHeight;
+      const x = px(child.style.left) ?? 0;
+      const y = px(child.style.top) ?? 0;
+      return { x, y, w, h };
+    });
+    return unionLayerRasterRect(boxes);
   }
 
   /** 変位・レンズを画素へ焼く経路に載せるか。トラックマットの塗りは host 構造があるためレンズだけ live のまま。 */
@@ -1982,14 +2022,15 @@ export class DomRenderer implements Renderer {
     entry: ObjectEntry,
     obj: ResolvedObject,
     ctx: { width: number; height: number; frame: number },
+    rect: LayerRasterRect,
     chain: ResolvedEffectChain,
     bakePost: boolean,
     presentation: { filter: string; svgFilters: { id: string; primitives: string }[] },
     contentKey: string,
     rasterRunKey: string,
   ): Promise<void> {
-    const w = Math.max(1, Math.round(ctx.width));
-    const h = Math.max(1, Math.round(ctx.height));
+    const w = Math.max(1, Math.round(rect.w));
+    const h = Math.max(1, Math.round(rect.h));
     try {
       // §28.10: layer-local frame をキーにすることで、レイヤーのスライド（move）で
       // comp フレームがずれても内容不変なら再ラスタせず再利用する。
@@ -2000,7 +2041,7 @@ export class DomRenderer implements Renderer {
         await this.settleSeekingVideos(entry.div);
         // 待つ間に DOM が次のフレームへ進んでいたら、積まれている依頼に任せる。
         if (entry.rasterRunKey !== rasterRunKey) return;
-        let work: RasterBuffer = canvasToRasterBuffer(await this.captureLayerContent(entry, w, h));
+        let work: RasterBuffer = canvasToRasterBuffer(await this.captureLayerContent(entry, rect));
         const region = { fxLayerW: w, fxLayerH: h, fxMaxDisplaceScale: chain.fxMaxDisplaceScale, fxUseBackdropDisplace: false };
         const applyFilters = async (
           input: RasterBuffer, tokens: string[], svgFilters: { id: string; primitives: string }[], list: ResolvedEffect[],
@@ -2015,7 +2056,7 @@ export class DomRenderer implements Renderer {
         buffer = work;
       }
       if (entry.rasterRunKey === "") return;
-      this.presentRasterCanvas(entry, rasterBufferToCanvas(buffer));
+      this.presentRasterCanvas(entry, rasterBufferToCanvas(buffer), rect);
       entry.rasterCompletedKey = rasterRunKey;
       this.finalizeRasterPresentation(entry, obj, presentation.filter, presentation.svgFilters);
     } catch {
@@ -2037,12 +2078,14 @@ export class DomRenderer implements Renderer {
   }
 
   /** レイヤーの中身（effect を除く）を等倍で写し取る。動画・canvas は表示中の要素から読む。 */
-  private async captureLayerContent(entry: ObjectEntry, w: number, h: number): Promise<HTMLCanvasElement> {
+  private async captureLayerContent(entry: ObjectEntry, rect: LayerRasterRect): Promise<HTMLCanvasElement> {
+    const w = Math.max(1, Math.round(rect.w));
+    const h = Math.max(1, Math.round(rect.h));
     const captures = this.contentElements(entry).map((child) => {
       // 写し取りの複製は呼び出しと同時に作られるので、画面には出ない。
       const { visibility } = child.style;
       child.style.visibility = "";
-      const capture = captureLayerNode(child, "", "50% 50%", w, h);
+      const capture = captureLayerNode(child, "", "50% 50%", w, h, { x: rect.x, y: rect.y });
       child.style.visibility = visibility;
       return capture;
     });
@@ -2144,8 +2187,10 @@ export class DomRenderer implements Renderer {
     }
   }
 
-  private presentRasterCanvas(entry: ObjectEntry, canvas: HTMLCanvasElement): void {
-    canvas.style.cssText = "position:absolute;top:0;left:0;pointer-events:none";
+  private presentRasterCanvas(entry: ObjectEntry, canvas: HTMLCanvasElement, rect?: LayerRasterRect | null): void {
+    const x = rect?.x ?? 0;
+    const y = rect?.y ?? 0;
+    canvas.style.cssText = `position:absolute;top:${y}px;left:${x}px;pointer-events:none`;
     if (entry.rasterCanvas) entry.rasterCanvas.replaceWith(canvas);
     else entry.div.appendChild(canvas);
     entry.rasterCanvas = canvas;

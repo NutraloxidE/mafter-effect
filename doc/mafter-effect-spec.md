@@ -2584,7 +2584,8 @@ interface EffectDef {
 - **描画経路（改定 2026-12-30）**: プレビュー・書き出し・HTML player のどれでも、背面（調整レイヤー）または自分の中身を写し取り、MV と同じく**線形補間**で読む GPU pass で描く（§27.12）。SVG の `feDisplacementMap` は素材を最近傍で読むため、拡大される縁が階段状に粗くなる。編集画面の透明の市松模様も歪まない。CPU で GL を実行する環境でも、レンズがある chain は GPU pass を使う。
 - **SVG filter のまま描く場所**: ネスト comp の中を親 comp から live で見るとき、ネスト comp の中の通常レイヤー、トラックマットの塗り、WebGL2 が無い環境。`feImage` の PNG map → `feDisplacementMap`。8bit の map は大きな変位で段が見えるため、変位が大きいほど写像を最大 4 段に分けて順に掛ける（段の合成は元の写像と一致する）。
 - **`executionPath`: `"live"`** / **`previewBakeRequired`: `false`** / **`LIVE_DISPLACEMENT_EFFECT_TYPES`**（§27.12・ネスト内で live に描けることを示す）。Live 調整レイヤーにも追加できる。
-- **検査**: `verify-lens-parity.mjs`（MV の shader の式を書き写した正解と画素で比べる）。
+- **座標と親子（2027-01-02・Issue #99）**: レイヤーの world 変換（親の position/rotation/scale を畳んだ行列）は常にホスト div が **1 回だけ**掛ける。レンズの写像は調整レイヤーなら comp 座標、通常レイヤーへの直接適用ならレイヤーのローカル矩形（子要素の負のローカル原点を含む・§27.12）で計算する。親の有無でレンズの変位量・中心が変わってはならない。`fieldOfView` が 0（または ±0.01 などの微小値）のときは恒等に近く、文字が 1 comp px を超えて動くのは異常。
+- **検査**: `verify-lens-parity.mjs`（MV の shader の式を書き写した正解と画素で比べる）、`verify-parented-lens-parity.mjs`（Null 親付き文字・調整/直接適用・center/right 寄せ・FOV 0/0.01/50/110・preview↔export）。
 - **非目標**: AE ピクセル完全一致、Resize、Optimal Pixels、色収差。
 - `fieldOfView === 0` は `null`（恒等）。
 
@@ -3032,6 +3033,7 @@ HTML（live）再生でディストーション 3 種（`wave` / `ripple` / `tur
   - **切り分け**: `globalThis.__mafterGpuFilters = false` で常に従来経路、`true` で環境によらず GPU（非直列化）。実行した effect 数は `globalThis.__mafterGpuFilterPasses`。
 - **文字を GPU で描く（WebGL2・2026-12-25）**: browser video export（webm / mp4・非透過）の GPU 合成で、文字レイヤを毎フレーム写し取らず、1 回だけ大きめに描いた画像を保持して、位置・回転・拡縮・3D・カメラの遠近・不透明度を GPU で掛ける（[`gpuText.ts`](../src/runtime/compositor/gpuText.ts)）。
   - **画像の倍率**: そのフレームで使う倍率の 2〜4 倍（2 のべき乗）。直前のフレームに依存させない（どのフレームから書き出しても同じ画にする・INV-1 / INV-2）。段の判定ではCSS の行列の丸め誤差（有効 6 桁）を吸収するため 1e-4 の許容を入れる。文字の見た目か倍率の段が変わったフレームだけ描き直し、直近 2 枚を保持する。画像の原点は整数 px に置く。縮小は mipmap と 1 画素 4x4 点の平均。
+  - **キャッシュ key（2027-01-02 改定・Issue #99）**: 画像化の再利用 key は「見た目 signature（component props + そのフレームの `draft`/`precise` + アウトライン有無）+ ローカル矩形 `x,y,w,h` + 倍率段 + 撮り方（native / foreignObject）」で、world 行列・opacity は含めない（動くだけなら使い回す）。ローカル矩形が読めない・射影が退化する文字は従来の per-layer capture に委ねる。`@font-face` は写し取り（foreignObject / GPU 文字）の中で効かないため、同梱 built-in フォントもアウトライン（`FontOutlineCache.loadBuiltinFonts`）を読み込んで precise の輪郭描画に使う。CSS のフォント選択規則（`cssMatchWeight`）に合わせて重みを選び、preview / export / bundle で同じフェイス・同じ字送りになるようにする。プレビューは `document.fonts` の読み込み完了後にもう一度描画し、Draft の文字レイアウトを読み込み後の実測へ揃える（読み込み前の代替フォント幅のまま固定されない）。
   - **対象**: `text` component 1 つだけの normal blend レイヤ（`threeD` + カメラを含む）。
   - **対象外（そのレイヤだけ従来の写し取り）**: 3D 押し出し、効いている effect、調整、トラックマットの塗りと源、非 normal blend、視点の近くまで来る面、画像が大きすぎて等倍にも届かない文字。ネスト comp 内・PNG 連番・透過書き出し・preview・bundle player・WebGPU backend・CPU で GL を実行する環境も従来どおり。
   - **root を 1 回で写し取れるフレーム**は、全レイヤを写し取り無しで描けるときだけ個別合成に切り替える。
@@ -3335,6 +3337,7 @@ interface PreviewCacheSettings {
   - 1 レイヤーにつき同時に 1 本。実行中に来た依頼は最新の 1 件だけ残し、できた画は必ず出す。再生が焼き込みより速くても、古い依頼を捨て続けて画が止まることはない。それまでは前の画を出したままにする。
   - 写し取るフレームでは、文字を輪郭（`precise`）で描く。写し取った画には document の `@font-face` が効かないため。ネスト comp は blob URL の画像ではなく中身を描く。
   - 焼いた調整の下のレイヤーは、`visibility` ではなく root 配下だけに効く属性で隠す。複製には効かないので、写し取りのために画面の表示を切り替えずに済む。
+  - **レイヤー直掛けのローカル矩形（2027-01-02 改定・Issue #99）**: 通常レイヤーへ直接 full displacement / `opticsCompensation` を掛ける経路（`runLayerRasterPipeline`）は、レイヤーの子要素のローカル矩形（`style.left/top/width/height`）を union し、`floor(min)` / `ceil(max)` した整数矩形をラスタ領域とする（純関数 `unionLayerRasterRect`）。center/right 寄せの text は `left = bounds.minX < 0` なので、旧実装の `(0,0,w,h)` では負のローカル原点側が欠落し、effect ON で文字が欠けた・ずれた。写し取り時は子の clone を `translate(-x,-y)` して同じ矩形へ収め、effect ctx の寸法もこの矩形の w/h を使う。結果の canvas は `left=x / top=y` に置く。world 変換はホスト div だけが掛ける（canvas には混ぜない）。`(0,0)` 始まりの solid / image / video は従来と同じ矩形・同じ結果になる。調整レイヤーの comp-space canvas は `(0,0,compW,compH)` 固定でこのローカル矩形を使わない。
 
 ### §27.14 軽量 GPU effect（2026-12-25）
 

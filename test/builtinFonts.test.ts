@@ -31,11 +31,13 @@ describe("§26.3.2 builtin fonts", () => {
     expect(fontUsesFamily("Arial, 'Noto Sans'", "Noto Sans")).toBe(false);
   });
 
-  it("snaps an arbitrary weight to the nearest bundled weight", () => {
+  it("snaps an arbitrary weight to the bundled weight CSS would pick", () => {
     const def = findBuiltinFontByFamily("Noto Sans")!;
     expect(nearestBuiltinWeight(def, 100).weight).toBe(400);
-    expect(nearestBuiltinWeight(def, 450).weight).toBe(400);
-    expect(nearestBuiltinWeight(def, 600).weight).toBe(500);
+    // 400..500 は「目標以上 500 以下を昇順」→ 450 は 500（CSS Fonts の規則）。
+    expect(nearestBuiltinWeight(def, 450).weight).toBe(500);
+    // 500 超は「目標以上を昇順」→ 600 は 700。
+    expect(nearestBuiltinWeight(def, 600).weight).toBe(700);
     expect(nearestBuiltinWeight(def, 900).weight).toBe(700);
   });
 });

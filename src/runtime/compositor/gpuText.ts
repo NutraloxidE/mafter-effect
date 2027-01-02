@@ -89,6 +89,20 @@ export function textPlacement(
   return { forward, bounds: x1 > x0 && y1 > y0 ? [x0, y0, x1, y1] : null, scale };
 }
 
+/**
+ * GPU 文字の raster キャッシュ key（§27.4.1）。見た目（contentKey に props / 品質 / フォント
+ * アウトライン有無を含む）＋ローカル矩形＋倍率段＋撮り方だけを含める。world 行列や opacity は
+ * 含めない＝動くだけの文字は raster を再利用する。
+ */
+export function gpuTextRasterKey(
+  scale: number,
+  rect: TextRect,
+  contentKey: string,
+  method: "native" | "foreignObject",
+): string {
+  return `${scale}|${method}|${rect.x},${rect.y},${rect.w},${rect.h}|${contentKey}`;
+}
+
 /** 画像化の倍率。使う倍率の 2〜4 倍（2 のべき乗）。大きすぎれば下げ、等倍にも足りなければ null。 */
 export function textRasterScale(scale: number, rect: TextRect): number | null {
   // CSS から読む行列は有効 6 桁なので、1 や 2 をわずかに超えても段を上げない（毎フレーム描き直しになる）。

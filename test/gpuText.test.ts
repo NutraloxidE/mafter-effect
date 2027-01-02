@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { textInverse, textPlacement, textRasterScale } from "../src/runtime/compositor/gpuText";
+import { gpuTextRasterKey, textInverse, textPlacement, textRasterScale } from "../src/runtime/compositor/gpuText";
 import { directTextContentKey } from "../src/runtime/directTextCapture";
 import { multiply, translation } from "../src/runtime/mat4";
 import type { ResolvedObject } from "../src/runtime/resolved";
@@ -75,5 +75,17 @@ describe("directTextContentKey", () => {
     expect(directTextContentKey(text({ effects: blur(0) }))).not.toBeNull();
     expect(directTextContentKey(text({}, { geomEnabled: true }))).toBeNull();
     expect(directTextContentKey(text({ isTrackMatteSource: true }))).toBeNull();
+  });
+});
+
+describe("gpuTextRasterKey", () => {
+  it("ローカル矩形・倍率段・撮り方・見た目が変わると別 key", () => {
+    const base = gpuTextRasterKey(2, RECT, "props|q:precise|f:fallback", "foreignObject");
+    expect(gpuTextRasterKey(2, { ...RECT }, "props|q:precise|f:fallback", "foreignObject")).toBe(base);
+    expect(gpuTextRasterKey(4, RECT, "props|q:precise|f:fallback", "foreignObject")).not.toBe(base);
+    expect(gpuTextRasterKey(2, { ...RECT, x: -21 }, "props|q:precise|f:fallback", "foreignObject")).not.toBe(base);
+    expect(gpuTextRasterKey(2, { ...RECT, w: 201 }, "props|q:precise|f:fallback", "foreignObject")).not.toBe(base);
+    expect(gpuTextRasterKey(2, RECT, "props|q:draft|f:fallback", "foreignObject")).not.toBe(base);
+    expect(gpuTextRasterKey(2, RECT, "props|q:precise|f:fallback", "native")).not.toBe(base);
   });
 });

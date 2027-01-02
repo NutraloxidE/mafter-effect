@@ -1,10 +1,31 @@
 import { parse as parseFont, type Font } from "opentype.js";
 import type { Project } from "../core/schema";
 import type { FileSystem } from "../fs/FileSystem";
-import { primaryFontFamily } from "./builtinFonts";
+import { BUILTIN_FONTS, BUILTIN_FONT_DIR, cssMatchWeight, primaryFontFamily } from "./builtinFonts";
+import { publicAssetUrl } from "./publicAssetUrl";
 
 /** meta.weight を持たない旧 project の font asset に与える既定 weight。 */
 const DEFAULT_FONT_WEIGHT = 400;
+
+/** 同梱フォントのバイト列は editor / export で共有する（renderer ごとに再 fetch しない）。 */
+const builtinFontBuffers = new Map<string, Promise<ArrayBuffer | null>>();
+
+function fetchBuiltinFontBuffer(file: string): Promise<ArrayBuffer | null> {
+  let pending = builtinFontBuffers.get(file);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        const resp = await fetch(publicAssetUrl(`${BUILTIN_FONT_DIR}/${file}`));
+        if (!resp.ok) return null;
+        return await resp.arrayBuffer();
+      } catch {
+        return null;
+      }
+    })();
+    builtinFontBuffers.set(file, pending);
+  }
+  return pending;
+}
 
 function keyOf(family: string, weight: number): string {
   return `${primaryFontFamily(family)}|${weight}`;
@@ -27,10 +48,7 @@ export class FontOutlineCache {
     if (exact) return exact;
     const available = this.weightsByFamily.get(fam);
     if (!available || available.length === 0) return null;
-    let best = available[0]!;
-    for (const w of available) {
-      if (Math.abs(w - weight) < Math.abs(best - weight)) best = w;
-    }
+    const best = cssMatchWeight(available, weight);
     return this.byKey.get(keyOf(fam, best)) ?? null;
   }
 
@@ -46,6 +64,24 @@ export class FontOutlineCache {
     const list = this.weightsByFamily.get(fam);
     if (!list) this.weightsByFamily.set(fam, [weight]);
     else if (!list.includes(weight)) list.push(weight);
+  }
+
+  /**
+   * 同梱（built-in）フォントのアウトラインも登録する。@font-face は写し取り（foreignObject /
+   * GPU 文字 / foreignObject 書き出し）の中では効かないため、precise はアウトライン描画で
+   * 同じ字形・字送りになる必要がある。取得できなくても致命的ではない（従来の SVG <text> に戻る）。
+   */
+  async loadBuiltinFonts(): Promise<void> {
+    await Promise.all(BUILTIN_FONTS.flatMap((def) => def.weights.map(async (w) => {
+      if (this.byKey.has(keyOf(def.family, w.weight))) return;
+      const buffer = await fetchBuiltinFontBuffer(w.file);
+      if (!buffer) return;
+      try {
+        this.parseBuffer(def.family, buffer, w.weight);
+      } catch {
+        /* skip unreadable font */
+      }
+    })));
   }
 
   /** project.assets の font を FS から読み込む。family は meta.family またはファイル名 stem。 */

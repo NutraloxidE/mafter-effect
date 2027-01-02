@@ -99,6 +99,7 @@ export async function createCompFrameCaptureContext(
   const fontCache = new FontOutlineCache();
   const imageCache = new ImageAssetCache();
   await Promise.all([
+    fontCache.loadBuiltinFonts(),
     fontCache.loadFromProject(project, fs),
     imageCache.loadFromProject(project, fs, { proxyMaxDim: options.proxyMaxDim }),
   ]);

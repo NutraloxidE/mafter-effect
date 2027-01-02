@@ -528,6 +528,7 @@ export function PreviewPanel() {
     // 編集のたびに通るので、すぐ終わる読み込みでは表示しない。
     const notice = window.setTimeout(() => setMediaLoading(true), MEDIA_LOADING_NOTICE_MS);
     void Promise.all([
+      fontCacheRef.current.loadBuiltinFonts(),
       fontCacheRef.current.loadFromProject(project, _previewFs),
       imageCacheRef.current.loadFromProject(project, _previewFs, { proxyMaxDim, priorityAssetIds, onVideoReady: showLoaded }),
     ]).finally(() => {
@@ -580,6 +581,21 @@ export function PreviewPanel() {
     rendererRef.current?.setTextQuality(effectiveTextQuality);
     setRenderTick((t) => t + 1);
   }, [effectiveTextQuality]);
+
+  // §26.3.2 フォント（built-in / asset の @font-face）は非同期に読み込まれる。Draft の文字レイアウトは
+  // 読み込み前の代替フォントの実測で固定されるため、到着後に再レンダーして字送りを揃える。
+  // （揃えないと最初のフレームだけ幅が違い、レンズ等で capture 経路に切り替わった瞬間にもズレる）
+  useEffect(() => {
+    if (typeof document === "undefined" || !document.fonts) return;
+    let alive = true;
+    const rerender = () => { if (alive) setRenderTick((t) => t + 1); };
+    void document.fonts.ready.then(rerender);
+    document.fonts.addEventListener?.("loadingdone", rerender);
+    return () => {
+      alive = false;
+      document.fonts.removeEventListener?.("loadingdone", rerender);
+    };
+  }, [comp?.id]);
 
   // pixelStretch 動的解像度: プレビューの実効表示スケール(zoom×dpr)を DomRenderer へ渡し、
   // 拡大表示(>1)で live displacement のマップをデバイス解像度に細分化してスパイクを消す。

@@ -74,13 +74,35 @@ export function findBuiltinFontByFamily(family: string): BuiltinFontDef | undefi
   return BUILTIN_FONTS.find((f) => f.family === family);
 }
 
-/** weight に最も近い同梱ウェイトを返す（400/500/700 のいずれか）。 */
-export function nearestBuiltinWeight(def: BuiltinFontDef, weight: number): BuiltinFontWeight {
-  let best = def.weights[0]!;
-  for (const w of def.weights) {
-    if (Math.abs(w.weight - weight) < Math.abs(best.weight - weight)) best = w;
+/**
+ * CSS Fonts のフォント選択規則（synthetic bold を除く）。@font-face で CSS が選ぶフェイスと
+ * アウトライン描画（FontOutlineCache）が選ぶフェイスを一致させる。
+ * - 400..500: 目標以上 500 以下を昇順 → それ未満を降順 → 500 超を昇順
+ * - 500 超: 目標以上を昇順 → 未満を降順
+ * - 400 未満: 目標以下を降順 → 超を昇順
+ */
+export function cssMatchWeight(available: readonly number[], desired: number): number {
+  if (available.length === 0) return desired;
+  if (available.includes(desired)) return desired;
+  if (desired > 500) {
+    const up = available.filter((w) => w >= desired).sort((a, b) => a - b);
+    return up[0] ?? Math.max(...available);
   }
-  return best;
+  if (desired >= 400) {
+    const up = available.filter((w) => w >= desired && w <= 500).sort((a, b) => a - b);
+    if (up[0] !== undefined) return up[0];
+    const down = available.filter((w) => w < desired).sort((a, b) => b - a);
+    if (down[0] !== undefined) return down[0];
+    return Math.min(...available);
+  }
+  const down = available.filter((w) => w <= desired).sort((a, b) => b - a);
+  return down[0] ?? Math.min(...available);
+}
+
+/** weight に最も近い同梱ウェイトを返す（400/500/700 のいずれか・CSS Fonts の選択規則に従う）。 */
+export function nearestBuiltinWeight(def: BuiltinFontDef, weight: number): BuiltinFontWeight {
+  const pick = cssMatchWeight(def.weights.map((w) => w.weight), weight);
+  return def.weights.find((w) => w.weight === pick) ?? def.weights[0]!;
 }
 
 /** `font` 文字列が built-in family を指すか（スタック先頭が built-in family なら true）。 */
