@@ -27,6 +27,11 @@ describe("backend capability",()=>{
     expect(gpuAdjustmentCapability(c(501),"webgpu")).toMatchObject({ok:false,phase:"post",reason:"unsupported:blur"});
     expect(gpuAdjustmentCapability(c(501),"webgl2")).toEqual({ok:true});
   });
+  it("does not quantize straight intermediates in a mixed sorter chain",()=>{
+    const sorter=raster("pixelSorter",4);
+    expect(gpuAdjustmentCapability(chain({rasterChain:[sorter,sorter]}),"webgpu")).toMatchObject({ok:false,reason:"sorter-chain-straight-intermediate"});
+    expect(gpuAdjustmentCapability(chain({rasterChain:[sorter],preFilterEffects:[{type:"tint",enabled:true,props:{}}]}),"webgpu").ok).toBe(false);
+  });
   it("reports unsupported phases and invalid parameters",()=>{
     for(const backend of ["webgl2","webgpu"] as const) {
       expect(gpuAdjustmentCapability(chain({rasterChain:[raster("pixelSorter",4)]}),backend).ok).toBe(backend==="webgpu");

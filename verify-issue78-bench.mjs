@@ -169,12 +169,22 @@ try {
   const sorter=JSON.parse(await readFile(await (await sorterEvent).path(),"utf8")).rows[0];
   assert.ok(["PASS","UNSUPPORTED"].includes(sorter.status),JSON.stringify(sorter));
   if(sorter.status==="PASS"){
-    assert.equal(sorter.seam.cases.length,sorter.seam.limit===4096?30:28);
+    assert.equal(sorter.seam.cases.length,sorter.seam.limit===4096?38:36);
     assert.equal(sorter.production.length,2);
     assert.ok(sorter.production.every(c=>c.status==="PASS"));
   }
   assert.deepEqual(errors,[]);
   console.log("D2a:",JSON.stringify(sorter));
+  await page.goto(`http://127.0.0.1:${server.address().port}/gpu-bench.html?autorun=1&finalgpu=1`);
+  await page.waitForFunction(() => /計測終了|中断/.test(document.querySelector("#status")?.textContent ?? ""), {}, {timeout:180000});
+  assert.ok((await page.locator("#status").textContent()).includes("計測終了"));
+  const finalEvent=page.waitForEvent("download");
+  await page.locator("#download").click();
+  const finalGpu=JSON.parse(await readFile(await (await finalEvent).path(),"utf8")).rows[0];
+  assert.ok(["PASS","UNSUPPORTED"].includes(finalGpu.status),JSON.stringify(finalGpu));
+  if(finalGpu.status==="PASS"){assert.equal(finalGpu.seam.cases.length,4);assert.equal(finalGpu.production.length,4);}
+  assert.deepEqual(errors,[]);
+  console.log("D1e/C1c:",JSON.stringify(finalGpu));
   console.log("PASS — page execution, CPU references, JSON download; GPU parity is diagnostic");
 } finally {
   await browser?.close();

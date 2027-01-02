@@ -39,13 +39,14 @@ const hueHalfExceptions = [
   [2,31,5],[2,31,7],[2,31,9],[2,31,11],[2,31,13],
 ];
 
-export function pixelSortShader(capacity: number): string {
+export function pixelSortShader(capacity: number, alpha=false): string {
   if(capacity!==2048&&capacity!==4096) throw new Error("PixelSorter storage capacity unsupported");
   return /* wgsl */`
 struct Params { length:u32, padded:u32, vertical:u32, sortKey:u32, maskKey:u32, reverse:u32, low:f32, high:f32, mixAmount:f32, pad0:u32, pad1:u32, pad2:u32 };
 @group(0) @binding(0) var src:texture_2d<f32>;
 @group(0) @binding(1) var dst:texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(2) var<uniform> p:Params;
+${alpha?"@group(0) @binding(3) var straightLut:texture_2d<f32>;":""}
 var<workgroup> segments:array<u32,${capacity}>;
 var<workgroup> tokens:array<u32,${capacity}>;
 struct Metric { n:u32, d:u32, correction:u32 };
@@ -78,7 +79,12 @@ fn pos(line:u32,i:u32)->vec2i {
   return vec2i(select(vec2u(i,line),vec2u(line,i),p.vertical!=0u));
 }
 fn rgb(line:u32,i:u32)->vec3u{
-  return vec3u(round(textureLoad(src,pos(line,i),0).rgb*255.0));
+  ${alpha?`let bytes=vec4u(round(textureLoad(src,pos(line,i),0)*255.0));
+  let a=i32(bytes.a);
+  return vec3u(round(vec3f(
+    textureLoad(straightLut,vec2i(i32(bytes.r),a),0).r,
+    textureLoad(straightLut,vec2i(i32(bytes.g),a),0).r,
+    textureLoad(straightLut,vec2i(i32(bytes.b),a),0).r)*255.0));`:"return vec3u(round(textureLoad(src,pos(line,i),0).rgb*255.0));"}
 }
 @compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
@@ -149,7 +155,9 @@ fn main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane
     let col=vec3f(rgb(line,sourceIndex));
     let orig=vec3f(rgb(line,i));
     let mixed=floor(orig*(1.0-p.mixAmount)+col*p.mixAmount+0.5);
-    textureStore(dst,pos(line,i),vec4f(mixed/255.0,1.0));
+    ${alpha?`let a=u32(round(textureLoad(src,pos(line,i),0).a*255.0));
+    let pm=(vec3u(mixed)*a+vec3u(127u))/vec3u(255u);
+    textureStore(dst,pos(line,i),vec4f(vec3f(pm),f32(a))/255.0);`:"textureStore(dst,pos(line,i),vec4f(mixed/255.0,1.0));"}
   }
 }
 `;

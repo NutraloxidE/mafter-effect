@@ -13,6 +13,10 @@ export function gpuAdjustmentCapability(chain: ExportChain, backend: GpuChainBac
     const unsupported=list.find(e=>e.enabled && !(backend === "webgpu" ? webGpuAdjustmentEffectSupported(e.type,e.props) : GPU_FILTER_EFFECTS.has(e.type)));
     return unsupported ? {ok:false,phase,reason:"unsupported:"+unsupported.type} : {ok:true};
   };
+  if(backend==="webgpu"&&chain.rasterChain.some(e=>e.effect.type==="pixelSorter")&&
+     (chain.rasterChain.length!==1||!!chain.preFilterStr||!!chain.postFilterStr||
+       chain.preFilterEffects.some(e=>e.enabled)||chain.postFilterEffects.some(e=>e.enabled)))
+    return {ok:false,phase:"raster",reason:"sorter-chain-straight-intermediate"};
   const pre=filter("pre",chain.preFilterEffects,chain.preFilterStr);
   if (!pre.ok) return pre;
   for (const entry of chain.rasterChain) {

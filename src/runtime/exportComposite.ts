@@ -786,12 +786,13 @@ export async function compositeExportFrame(
   );
   // #78 Phase 2: WebGPU 合成 + native capture 時は、canvas を介さず描画済み drawable 要素を
   // drawElementImageToTexture で直接 texture へ送る（wantsElementSource が真の層だけ）。
-  const directElementInput = useWebGpu && nativeEnabled && isWebGpuDirectInputEnabled() && hasDrawElementImageToTexture();
-  const quadOps = gpuEligible
+  const sorterFrame=useWebGpu&&layers.some(l=>l.isAdjustment&&l.exportChain?.rasterChain.some(e=>e.effect.type==="pixelSorter"));
+  const directElementInput = useWebGpu && !sorterFrame && nativeEnabled && isWebGpuDirectInputEnabled() && hasDrawElementImageToTexture();
+  const quadOps = gpuEligible && !sorterFrame
     ? layers.map((layer) => quadOp(layer, nw, nh, useDirectSolid, useDirectImage))
     : null;
   const texts = layers.map((layer,index) => (
-    gpuEligible && !residentOps?.[index] && wantsText && layer.directTextCapture && layer.blendMode === "normal"
+    gpuEligible && !sorterFrame && !residentOps?.[index] && wantsText && layer.directTextCapture && layer.blendMode === "normal"
       ? prepareText(layer.directTextCapture, perspective, nw, nh, nativeEnabled)
       : null));
   // native 時は全レイヤの capture を同じ task で開始する。clone の接続が 1 回の rendering update に

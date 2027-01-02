@@ -52,6 +52,7 @@ import type { Ring } from "polygon-clipping";
 import type { BooleanOp } from "../core/schema";
 import { canvasToRasterBuffer, rasterBufferToCanvas } from "./pixelSort";
 import { RasterRequest } from "./rasterRequest";
+import { ensureWebGpuCompositor, canUseWebGpuCompositor, isWebGpuCompositorEnabled, WebGpuCompositor } from "./compositor/WebGpuCompositor";
 import { renderResidentLayer, WebGl2Compositor, type ResidentLayerLease } from "./compositor/WebGL2Compositor";
 import { processRasterChainAsync } from "./rasterProcessAsync";
 import { applyFilterChainToBuffer, type RasterBuffer } from "./effectRaster";
@@ -339,6 +340,7 @@ export class DomRenderer implements Renderer {
     return this.frameHasTrackMatte;
   }
   /** §5.4f matteId → mode。 */
+  private trackMatteGeneration=0;
   private trackMatteModeBySourceId = new Map<string, TrackMatteMode>();
   /** §5.4f fillId → matteId（可視マットのみ）。 */
   private trackMattePairByFillId = new Map<string, string>();
@@ -718,6 +720,12 @@ export class DomRenderer implements Renderer {
       }
 
       this.applyObject(entry, obj, frame, compW, compH, loopWrapFrame);
+    }
+    // Fill is below its matte in z order. Capture only after every source entry is updated,
+    // including the very first frame and newly arriving matte layers.
+    for(const obj of scene.objects){
+      const entry=this.entries.get(obj.id);
+      if(entry&&obj.trackMatte)this.scheduleTrackMatteCompose(obj,entry,frame,compW,compH);
     }
 
     // §11.4 入場処理で再利用されずプールに残った <video> を静音（離脱クリップの音漏れ防止）。
@@ -1108,7 +1116,9 @@ export class DomRenderer implements Renderer {
 
     const perspective = this.root?.style.perspective ?? "";
     const perspectiveOrigin = this.root?.style.perspectiveOrigin || "50% 50%";
-    const runKey = `${obj.id}|${matteId ?? ""}|${mode}|${frame}`;
+    const runKey = `${obj.id}|${matteId ?? ""}|${mode}|${frame}|g${++this.trackMatteGeneration}`;
+    const root=this.root;
+    const current=()=>this.root===root&&this.entries.get(obj.id)===entry&&this.trackMatteSigByFillId.get(obj.id)===runKey;
     this.trackMatteSigByFillId.set(obj.id, runKey);
 
     const work = (async () => {
@@ -1122,9 +1132,10 @@ export class DomRenderer implements Renderer {
           result,
           perspective,
           perspectiveOrigin,
+          current,
         );
         // 古いフレームの完了が新しい結果を上書きしない
-        if (this.trackMatteSigByFillId.get(obj.id) !== runKey) return;
+        if (!current()) return;
         hideTrackMatteSources(fillInner, matteEl);
       } catch (err) {
         console.warn("[trackMatte] compose failed", obj.id, err);
@@ -1618,10 +1629,6 @@ export class DomRenderer implements Renderer {
     // レイヤーの実寸に合わせるため offsetWidth/Height を測る・§27.1）。
     this.applyEffects(entry, obj, frame);
 
-    // §5.4f: 塗り+マットの canvas 合成をスケジュール（flushTrackMattes / flushRasterEffects で待つ）。
-    if (obj.trackMatte) {
-      this.scheduleTrackMatteCompose(obj, entry, frame, compW, compH);
-    }
   }
 
   /**
@@ -1853,7 +1860,8 @@ export class DomRenderer implements Renderer {
       layerOpacity, JSON.stringify(obj.components),
     ].join("|");
     const retainResident = resident && this.exportCompositeMode && (globalThis as { __mafterResidentExport?: unknown }).__mafterResidentExport === true;
-    const rasterRunKey = `${contentKey}|mode${this.nestedModeEpoch}|resident${resident}|direct${retainResident}|f${frame}`;
+    const webGpuRaster = this.webGpuSorterLayerEligible(chain,bakePost);
+    const rasterRunKey = `${contentKey}|wgRaster${webGpuRaster}|mode${this.nestedModeEpoch}|resident${resident}|direct${retainResident}|f${frame}`;
     if (entry.rasterRunKey === rasterRunKey && entry.rasterPendingCurrent?.()) return;
     const current = this.beginRasterRequest(entry, obj.id, rasterRunKey);
     if (entry.rasterCompletedKey === rasterRunKey && entry.rasterCanvas) {
@@ -2069,7 +2077,8 @@ export class DomRenderer implements Renderer {
       if (!current()) return;
       const eligible = resident && chain.rasterChain.length > 0
         && chain.rasterChain.every(({ effect }) => effect.type === "mosaic");
-      const cached = eligible ? undefined : await this.frameRenderCache?.get(cacheKey);
+      const webGpuRaster=this.webGpuSorterLayerEligible(chain,bakePost);
+      const cached = eligible || webGpuRaster ? undefined : await this.frameRenderCache?.get(cacheKey);
       if (!current()) return;
       let buffer: RasterBuffer | undefined = cached?.data;
       if (!buffer) {
@@ -2078,6 +2087,26 @@ export class DomRenderer implements Renderer {
         if (!current()) return;
         const source = await this.captureLayerContent(entry, w, h);
         if (!current()) return;
+        if(webGpuRaster){
+          const snapshot=await composeExclusively(async()=>{
+            if(!current()||!await ensureWebGpuCompositor()||!current()||!canUseWebGpuCompositor())return null;
+            let gpu:WebGpuCompositor|null=null;
+            try{
+              gpu=new WebGpuCompositor(w,h,"transparent");
+              gpu.drawLayer(source,"normal");
+              await gpu.applyAdjustment({preFilterStr:"",preSvgFilters:[],preFilterEffects:[],
+                postFilterStr:"",postSvgFilters:[],postFilterEffects:[],rasterChain:chain.rasterChain,
+                region:{fxLayerW:w,fxLayerH:h,fxMaxDisplaceScale:0,fxUseBackdropDisplace:false},frame:ctx.frame},w,h);
+              await gpu.settle();return gpu.finish();
+            }catch{gpu?.abort();return null;}
+          });
+          if(!current())return;
+          if(snapshot){
+            this.presentRasterCanvas(entry,snapshot);entry.rasterCompletedKey=rasterRunKey;
+            this.finalizeRasterPresentation(entry,obj,presentation.filter,presentation.svgFilters);
+            return;
+          }
+        }
         if (eligible) {
           const effects = [...chain.preFilterEffects, ...chain.rasterChain.map(({ effect }) => effect),
             ...(bakePost ? chain.postFilterEffects : [])];
@@ -2126,6 +2155,13 @@ export class DomRenderer implements Renderer {
     } catch {
       if (current()) this.clearRasterOverlay(entry);
     }
+  }
+
+  private webGpuSorterLayerEligible(chain:ResolvedEffectChain,bakePost:boolean):boolean{
+    const g=globalThis as {__mafterWebGpuLayerRaster?:boolean;__mafterWebGpuPixelSorter?:boolean};
+    return g.__mafterWebGpuLayerRaster===true&&g.__mafterWebGpuPixelSorter===true&&isWebGpuCompositorEnabled()
+      &&chain.preTokens.length===0&&(!bakePost||chain.postTokens.length===0)
+      &&chain.rasterChain.length===1&&chain.rasterChain[0]!.effect.type==="pixelSorter";
   }
 
   private tryResidentSnapshot(source: HTMLCanvasElement, effects: ResolvedEffect[], frame: number, opacity: number): {canvas: HTMLCanvasElement; lease: ResidentLayerLease} | null {

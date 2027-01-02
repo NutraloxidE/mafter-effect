@@ -1,3 +1,4 @@
+import { tryWebGpuTrackMatte } from "./compositor/WebGpuCompositor";
 import type { TrackMatteMode } from "../core/schema";
 import { flattenShadow, inlineExportMedia, svgToDataUrl } from "./rasterCapture";
 import { applyEmptyTrackMatte, applyTrackMatte, type RgbaBuffer } from "./trackMatteApply";
@@ -18,13 +19,13 @@ function canvasToRgba(canvas: HTMLCanvasElement): RgbaBuffer {
  * レイヤー DOM（transform 付き）を comp 空間 (nw×nh) にラスタ化する。
  * visibility:hidden でもクローン側は visible にしてキャプチャする。
  */
-export async function captureLayerCompSpace(
+async function captureLayerCompCanvas(
   layerEl: HTMLElement,
   nw: number,
   nh: number,
   perspective = "",
   perspectiveOrigin = "50% 50%",
-): Promise<RgbaBuffer> {
+): Promise<HTMLCanvasElement> {
   const cloned = flattenShadow(layerEl) as HTMLElement;
   cloned.setAttribute("xmlns", XHTML);
   cloned.style.setProperty("visibility", "visible");
@@ -54,7 +55,11 @@ export async function captureLayerCompSpace(
   canvas.width = nw;
   canvas.height = nh;
   canvas.getContext("2d")!.drawImage(img, 0, 0);
-  return canvasToRgba(canvas);
+  return canvas;
+}
+
+export async function captureLayerCompSpace(layerEl:HTMLElement,nw:number,nh:number,perspective="",perspectiveOrigin="50% 50%"):Promise<RgbaBuffer>{
+  return canvasToRgba(await captureLayerCompCanvas(layerEl,nw,nh,perspective,perspectiveOrigin));
 }
 
 /**
@@ -70,15 +75,27 @@ export async function composeTrackMatteToCanvas(
   destCanvas: HTMLCanvasElement,
   perspective = "",
   perspectiveOrigin = "50% 50%",
+  current:()=>boolean=()=>true,
 ): Promise<void> {
-  const fillBuf = await captureLayerCompSpace(fillEl, nw, nh, perspective, perspectiveOrigin);
+  const fill = await captureLayerCompCanvas(fillEl, nw, nh, perspective, perspectiveOrigin);
+  if(!current())return;
   let out: RgbaBuffer;
   if (!matteEl) {
-    out = applyEmptyTrackMatte(fillBuf, mode);
+    out = applyEmptyTrackMatte(canvasToRgba(fill), mode);
   } else {
-    const matteBuf = await captureLayerCompSpace(matteEl, nw, nh, perspective, perspectiveOrigin);
-    out = applyTrackMatte(fillBuf, matteBuf, mode);
+    const matte = await captureLayerCompCanvas(matteEl, nw, nh, perspective, perspectiveOrigin);
+    if(!current())return;
+    const gpu = await tryWebGpuTrackMatte(fill,matte,mode);
+    if(gpu){
+      if(!current())return;
+      if(destCanvas.width!==nw||destCanvas.height!==nh){destCanvas.width=nw;destCanvas.height=nh;}
+      const ctx=destCanvas.getContext("2d")!;
+      ctx.clearRect(0,0,nw,nh);ctx.drawImage(gpu,0,0);
+      return;
+    }
+    out = applyTrackMatte(canvasToRgba(fill), canvasToRgba(matte), mode);
   }
+  if(!current())return;
   if (destCanvas.width !== nw || destCanvas.height !== nh) {
     destCanvas.width = nw;
     destCanvas.height = nh;

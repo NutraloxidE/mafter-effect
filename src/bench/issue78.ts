@@ -1,4 +1,4 @@
-import { runWebGpuPixelSortProbe } from "./webGpuPixelSortProbe";
+import { runWebGpuPixelSortProbe, runWebGpuMatteProbe, runPixelSorterThroughput } from "./webGpuPixelSortProbe";
 import { runWebGpuAdjustmentProbe, filterFixtures, filterPassCount } from "./webGpuAdjustmentProbe";
 import { exportComposition, avcCodecString } from "../runtime/exporter";
 import { demuxPackedVideo } from "../runtime/packedDemux";
@@ -33,6 +33,8 @@ const g = globalThis as typeof globalThis & {
   __mafterGpuCompositor?: boolean;
   __mafterWebGpuCompositor?: boolean;
   __mafterWebGpuPixelSorter?: boolean;
+  __mafterWebGpuMatte?: boolean;
+  __mafterWebGpuLayerRaster?: boolean;
   __mafterNativeCapture?: boolean;
   __mafterWebGpuDirectInput?: boolean;
   __mafterWebGpuOutput?: "canvas" | "readback";
@@ -217,10 +219,58 @@ async function runSorterProbe(){
         if(mode==="cpu")ref=pixels;
         else{
           const parity=diff(ref,pixels,ctx.nw);
-          const backendOk=transparent?stats.frames===0&&stats.pixelSortPasses===0&&!!stats.failures["pixel-sort-unsupported"]:stats.frames===1&&stats.pixelSortPasses===1;
+          const backendOk=stats.frames===1&&stats.pixelSortPasses===1;
           production.push({transparent,parity,stats,status:parity?.pass&&backendOk?"PASS":"FAIL"});
         }
       }finally{ctx.dispose();}
+    }
+  }
+  return {status:seam.status==="PASS"&&production.every(c=>c.status==="PASS")?"PASS":"FAIL",seam,production};
+}
+
+async function runFinalGpuProbe(){
+  const seam=await runWebGpuMatteProbe();
+  if(seam.status==="UNSUPPORTED")return seam;
+  const production=[];
+  for(const name of ["matte-alpha","matte-luma","normal-sorter","live-adjustment"]){
+    const {project,comp}=makeFixture("smoke",name==="live-adjustment"?"mosaic":"blend");
+    // Deliberately use integer colors; no changing upstream blend order for the sorter fixture.
+    for(const obj of comp.objects.slice(0,3))obj.blendMode="normal";
+    if(name.startsWith("matte")){
+      comp.objects[0]!.trackMatteMode=name==="matte-alpha"?"alpha":"lumaInverted";
+    }else{
+      const layer=comp.objects.at(-1)!;
+      layer.effects=[{id:newObjectId(),type:"pixelSorter",enabled:true,props:{direction:staticProp("horizontal"),
+        sortKey:staticProp("luma"),maskMetric:staticProp("luma"),thresholdLow:staticProp(.1),thresholdHigh:staticProp(1),mix:staticProp(1)}}];
+      if(name==="live-adjustment")comp.objects=comp.objects.filter((_,i)=>i!==3);
+    }
+    let ref:Uint8ClampedArray|undefined;
+    for(const gpu of [false,true]){
+      g.__mafterGpuCompositor=gpu;g.__mafterWebGpuCompositor=gpu;g.__mafterWebGpuPixelSorter=gpu;
+      g.__mafterWebGpuLayerRaster=gpu;g.__mafterWebGpuMatte=gpu;g.__mafterGpuFilters=true;g.__mafterNativeCapture=false;
+      const ctx=await createCompFrameCaptureContext(project,comp.id,new MemoryFs(),{textQuality:"precise"});
+      try{
+        wg.resetWebGpuCompositorStats();
+        if(name==="live-adjustment")ctx.renderer.setPreviewRenderOptions({exportCompositeMode:false,exportVideoStep:false});
+        const frame=0;
+        ctx.renderer.renderFrame(resolve(comp,frame,{expressions:ctx.evaluator}),frame);
+        await ctx.renderer.flushRasterEffects();await tick();
+        let c:HTMLCanvasElement;
+        if(name==="live-adjustment"){
+          const layer=ctx.renderer.getExportLayers().find(l=>l.isAdjustment);
+          const overlay=layer?.div.querySelector("canvas");
+          if(!overlay)throw new Error("live adjustment overlay missing");
+          c=overlay;
+        }else c=await compositeExportFrame(ctx.renderer,ctx.nw,ctx.nh,ctx.nw,ctx.nh,"rgba(31,26,41,1)");
+        const pixels=read(c),stats=wg.getWebGpuCompositorStats();
+        if(!gpu)ref=pixels;
+        else{
+          const parity=diff(ref,pixels,ctx.nw);
+          const adopted=name.startsWith("matte")?stats.mattePasses>0:stats.pixelSortPasses>0;
+          production.push({name,parity,stats,status:adopted&&parity?.pass?"PASS":"FAIL"});
+        }
+      }catch(error){production.push({name,gpu,error:String(error),status:"FAIL"});}
+      finally{ctx.dispose();}
     }
   }
   return {status:seam.status==="PASS"&&production.every(c=>c.status==="PASS")?"PASS":"FAIL",seam,production};
@@ -533,6 +583,13 @@ async function run() {
     userAgent:navigator.userAgent,adapter:null,selection,rows:[],
   };
   try {
+    if(query.get("finalgpu")==="1"){
+      const result=await runFinalGpuProbe();report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — matte / preview";return;
+    }
+    if(query.get("sorterperf")==="1"){
+      const [w,h,fps]=SIZES[size];if(query.get("readback")==="1")g.__mafterWebGpuOutput="readback";
+      const result=await runPixelSorterThroughput(w,h,fps);report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — sorter throughput";return;
+    }
     if(query.get("sorter") === "1"){
       const result=await runSorterProbe();report.rows.push(result);results.textContent=JSON.stringify(result,null,2);status.textContent="計測終了 — PixelSorter";return;
     }
