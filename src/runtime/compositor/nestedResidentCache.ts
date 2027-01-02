@@ -107,6 +107,7 @@ export class NestedResidentWarmCache {
     if (!Number.isSafeInteger(bytes) || bytes <= 0) return null;
     const key = nestedResidentWarmKey(parts);
     const existing = this.entries.get(key);
+    if (existing && existing.pins > 0) return null;
     if (existing) this.drop(existing);
     // 同じ comp の別 frame/epoch/寸法は現行 DOM と一致しないので残さない。
     for (const entry of [...this.entries.values()]) {
@@ -132,25 +133,25 @@ export class NestedResidentWarmCache {
   /** 指定 key を破棄する（lease が失効したときなど）。 */
   invalidateKey(parts: NestedResidentWarmParts): void {
     const entry = this.entries.get(nestedResidentWarmKey(parts));
-    if (entry) this.drop(entry);
+    if (entry) this.retire(entry);
   }
 
   /** renderer の dispose で、その owner の entry をすべて破棄する。 */
   invalidateOwner(owner: number): void {
     for (const entry of [...this.entries.values()]) {
-      if (entry.parts.owner === owner) this.drop(entry);
+      if (entry.parts.owner === owner) this.retire(entry);
     }
   }
 
   /** lease が失効した entry（context loss 等）を掃除する。 */
   pruneInactive(isActive: (lease: ResidentLayerLease) => boolean): void {
     for (const entry of [...this.entries.values()]) {
-      if (!isActive(entry.lease)) this.drop(entry);
+      if (!isActive(entry.lease)) this.retire(entry);
     }
   }
 
   clear(): void {
-    for (const entry of [...this.entries.values()]) this.drop(entry);
+    for (const entry of [...this.entries.values()]) this.retire(entry);
   }
 
   stats(): NestedResidentWarmStats {
@@ -191,6 +192,11 @@ export class NestedResidentWarmCache {
       if (!best || (entry.stale && !best.stale) || (entry.stale === best.stale && entry.seq < best.seq)) best = entry;
     }
     return best;
+  }
+
+  private retire(entry: Entry): void {
+    entry.stale = true;
+    if (entry.pins === 0) this.drop(entry);
   }
 
   private drop(entry: Entry): void {
