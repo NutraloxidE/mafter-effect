@@ -1125,7 +1125,7 @@ export class WebGpuCompositor implements RasterCompositor {
       let pipeline:GPUComputePipeline|null=null;
       try {
         if(alpha&&!state.pixelSortAlphaLut){
-          const lut=calibratePixelSortAlphaLut();
+          const lut=calibratePixelSortAlphaLut(reason=>recordWebGpuFailure(`pixel-sort-alpha-lut-${reason}`));
           if(!lut){
             recordWebGpuFailure("pixel-sort-alpha-calibration");
             throw new Error("Canvas2D alpha calibration incompatible");
