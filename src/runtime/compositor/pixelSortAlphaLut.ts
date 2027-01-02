@@ -26,3 +26,24 @@ export function calibratePixelSortAlphaLut(report?: (reason: string) => void): U
   ctx.putImageData(im,0,0);
   return buildPixelSortAlphaLut(ctx.getImageData(0,0,256,256).data, report);
 }
+
+/** Pair actual GPU premultiplied bytes with Canvas2D straight bytes.
+ * Reject ambiguous mappings rather than silently changing sort keys. */
+export function buildMeasuredPixelSortAlphaLut(
+  premult: Uint8Array, straight: Uint8ClampedArray,
+  report?: (reason: string) => void,
+): Uint8Array<ArrayBuffer> | null {
+  const fail=(reason: string): null => { report?.(reason); return null; };
+  if(premult.length!==262144||straight.length!==262144)return fail("measured-length");
+  const table=new Uint8Array(65536),seen=new Uint8Array(65536);
+  for(let i=0;i<premult.length;i+=4){
+    const a=premult[i+3]!,p=premult[i]!,q=straight[i]!;
+    if(p>a||premult[i+1]!==p||premult[i+2]!==p||
+       straight[i+1]!==q||straight[i+2]!==q||straight[i+3]!==a)return fail("measured-channels");
+    const index=a*256+p;
+    if(seen[index]&&table[index]!==q)return fail("measured-collision");
+    table[index]=q;seen[index]=1;
+  }
+  for(let a=0;a<256;a++)for(let p=0;p<=a;p++)if(!seen[a*256+p])return fail("measured-coverage");
+  return table;
+}
