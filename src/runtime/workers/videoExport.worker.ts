@@ -2,6 +2,7 @@
 
 import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4Target } from "mp4-muxer";
 import { Muxer as WebmMuxer, ArrayBufferTarget as WebmTarget } from "webm-muxer";
+import { mp4MuxFrameRate } from "../videoFrameTiming";
 import { waitForEncoderQueueAtMost } from "../encoderBackpressure";
 import { configureVideoEncoder } from "../videoEncoderSupport";
 import type { WorkerVideoRequest, WorkerVideoResponse } from "../workerVideoExportProtocol";
@@ -31,6 +32,8 @@ function closeResources(): void {
 }
 
 function fail(error: unknown): void {
+  if (aborted) return;
+  aborted = true;
   post({ type: "error", message: error instanceof Error ? error.message : String(error) });
   closeResources();
 }
@@ -42,6 +45,10 @@ self.onmessage = (event: MessageEvent<WorkerVideoRequest>) => {
     closeResources();
     return;
   }
+  if (message.type === "frame") {
+    if (aborted) { message.frame.close(); return; }
+    queuedFrames.add(message.frame);
+  }
   chain = chain.then(async () => {
     if (aborted) return;
     if (message.type === "init") {
@@ -50,7 +57,7 @@ self.onmessage = (event: MessageEvent<WorkerVideoRequest>) => {
         target = mp4Target;
         muxer = new Mp4Muxer({
           target: mp4Target,
-          video: { codec: "avc", width: message.width, height: message.height, frameRate: message.fps },
+          video: { codec: "avc", width: message.width, height: message.height, ...mp4MuxFrameRate(message.fps) },
           fastStart: "in-memory",
           firstTimestampBehavior: "offset",
         });
@@ -72,7 +79,6 @@ self.onmessage = (event: MessageEvent<WorkerVideoRequest>) => {
       post({ type: "ready" });
     } else if (message.type === "frame") {
       if (!encoder || encoder.state === "closed") throw new Error("Video encoder is unavailable");
-      queuedFrames.add(message.frame);
       try {
         encoder.encode(message.frame, { keyFrame: message.keyFrame });
       } finally {

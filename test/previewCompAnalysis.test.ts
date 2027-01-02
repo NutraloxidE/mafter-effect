@@ -6,6 +6,7 @@ import {
   compHasDisplacementEffect,
   compHasFullDisplacementEffect,
   compNeedsAutoPreviewCache,
+  autoPreviewCacheReasons,
   compRequiresPreviewBake,
   objectHasFastDisplacementOnly,
 } from "../src/editor/previewCompAnalysis";
@@ -100,6 +101,8 @@ describe("previewCompAnalysis", () => {
     };
     expect(compHasFullDisplacementEffect(makeComp([opticsObj]))).toBe(false);
     expect(compNeedsAutoPreviewCache(makeComp([opticsObj]))).toBe(true);
+    expect(autoPreviewCacheReasons(makeComp([opticsObj]))).toContain("lens");
+    expect(autoPreviewCacheReasons(makeComp([waveObj]))).toContain("full-displacement");
     expect(compNeedsAutoPreviewCache(makeComp())).toBe(false);
   });
 

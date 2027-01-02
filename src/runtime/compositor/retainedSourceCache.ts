@@ -10,6 +10,20 @@
 /** 保持 texture の上限（1080p RGBA8 で約 31 枚）。超えた分は従来どおり毎フレーム転送する。 */
 export const RETAINED_SOURCE_BUDGET_BYTES = 256 * 1024 * 1024;
 
+/** Logical retained texture bytes across compositor APIs; scratch targets are excluded. */
+export class TextureBudget {
+  private used = 0;
+  constructor(readonly limit: number) {}
+  get bytes(): number { return this.used; }
+  reserve(bytes: number): (() => void) | null {
+    if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > this.limit - this.used) return null;
+    this.used += bytes;
+    let released = false;
+    return () => { if (!released) { released = true; this.used -= bytes; } };
+  }
+}
+export const retainedTextureBudget = new TextureBudget(RETAINED_SOURCE_BUDGET_BYTES);
+
 /** 実行時 kill switch（非直列化・A/B 計測用）。false 明示時だけ止める。 */
 export function isRetainedSourcesEnabled(): boolean {
   return (globalThis as { __mafterRetainedSources?: unknown }).__mafterRetainedSources !== false;
@@ -27,6 +41,7 @@ interface Entry<T> {
   format: string;
   bytes: number;
   lastFrame: number;
+  releaseBudget: () => void;
 }
 
 export class RetainedSourceCache<T> {
@@ -38,6 +53,7 @@ export class RetainedSourceCache<T> {
   constructor(
     private readonly destroy: (resource: T) => void,
     private readonly budgetBytes = RETAINED_SOURCE_BUDGET_BYTES,
+    private readonly aggregate = retainedTextureBudget,
   ) {}
 
   /**
@@ -76,9 +92,12 @@ export class RetainedSourceCache<T> {
       return null;
     }
     if (this.bytes + bytes > this.budgetBytes) return null;
-    const resource = create();
+    const releaseBudget = this.aggregate.reserve(bytes);
+    if (!releaseBudget) return null;
+    let resource: T;
+    try { resource = create(); } catch (e) { releaseBudget(); throw e; }
     recordSourceUse("uploads");
-    this.entries.set(key, { resource, format, bytes, lastFrame: this.frame });
+    this.entries.set(key, { resource, format, bytes, lastFrame: this.frame, releaseBudget });
     this.bytes += bytes;
     return resource;
   }
@@ -95,6 +114,6 @@ export class RetainedSourceCache<T> {
   private drop(key: object, e: Entry<T>): void {
     this.entries.delete(key);
     this.bytes -= e.bytes;
-    this.destroy(e.resource);
+    try { this.destroy(e.resource); } finally { e.releaseBudget(); }
   }
 }

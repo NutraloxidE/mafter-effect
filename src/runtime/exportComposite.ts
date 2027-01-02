@@ -22,11 +22,12 @@
 
 import { captureElementToCanvas, flattenShadow, inlineExportMedia, svgToDataUrl } from "./rasterCapture";
 import { type FilterRegion } from "./effectRaster";
+import { retainedTextureBudget } from "./compositor/retainedSourceCache";
 import { Canvas2DCompositor } from "./compositor/Canvas2DCompositor";
-import { WebGl2Compositor, canUseGpuFilters, canUseGpuText, canUseWebGl2Compositor } from "./compositor/WebGL2Compositor";
+import { WebGl2Compositor, canUseGpuFilters, canUseGpuText, canUseWebGl2Compositor, isResidentLeaseActive, type ResidentLayerLease } from "./compositor/WebGL2Compositor";
+import { isNestedResidentWarmEnabled, nestedResidentWarmCache, type NestedResidentWarmParts } from "./compositor/nestedResidentCache";
 import { isGpuCompositorEnabled } from "./compositor/gpuCompositorFlag";
-import { isGpuEffectSupported } from "./compositor/gpuEffectRegistry";
-import { GPU_FILTER_EFFECTS } from "./compositor/gpuFilters";
+import { gpuAdjustmentCapability } from "./compositor/gpuChainCapability";
 import { textInverse, textPlacement, textRasterScale, type GpuTextQuad, type TextRect } from "./compositor/gpuText";
 import { imageQuad, isGpuQuadsEnabled, solidQuad, type GpuQuad } from "./compositor/gpuQuad";
 import { globalPluginRegistry } from "./pluginRegistry";
@@ -79,6 +80,21 @@ export interface ExportChain {
 }
 
 /** §27.4.1 z 順合成用のレイヤ記述。 */
+/** Immutable C2a descriptor. Renderer owns the lease; snapshot remains valid after release. */
+export interface ResidentExportLayer {
+  lease: ResidentLayerLease;
+  snapshot: HTMLCanvasElement;
+  x: number;
+  y: number;
+  matrix: import("./mat4").Mat4;
+  opacity: number;
+  compWidth: number;
+  compHeight: number;
+  /** C3 warm reuse: lease は cache が所有する。フレーム終了時は `unpin` のみ、release しない。 */
+  cached?: boolean;
+  unpin?: () => void;
+}
+
 export interface ExportLayer {
   div: HTMLElement;
   blendMode: BlendMode;
@@ -95,6 +111,8 @@ export interface ExportLayer {
   directImageCapture?: DirectImageCaptureSource | null;
   /** browser mp4/webm専用: 1回だけ画像化してGPUで変形できる文字のsource。 */
   directTextCapture?: DirectTextCaptureSource | null;
+  residentLayer?: ResidentExportLayer | null;
+  nestedResidentCandidate?: boolean;
 }
 
 /** §23.3d ネスト comp コンテナのメタ（renderNestedComp が export 時に付与）。 */
@@ -107,6 +125,18 @@ export interface NestedCompositeMeta {
   height: number;
   /** 子 comp 背景（"transparent" or rgba(...)）。 */
   background: string;
+  /** C3 warm reuse の同一性情報（renderNestedComp が export/capture 時に付与）。 */
+  residentKey?: {
+    owner: number;
+    compId: string;
+    instance: number;
+    frame: number;
+    mode: number;
+    resource: number;
+    evaluator: number;
+    context: number;
+    stable: boolean;
+  };
 }
 
 /** export 合成のため DomRenderer / renderNestedComp が DOM 要素に付与するメタ。 */
@@ -294,6 +324,121 @@ async function compositeContainer(
     compositor.drawLayer(sub, layer.blendMode);
   }
   return compositor.finish();
+}
+
+/** C3: only plain translated hosts whose single child requires recursive composition. */
+function nestedPlacement(layer: ExportLayer): {container: HTMLElement; meta: NestedCompositeMeta; x:number; y:number} | null {
+  const div = layer.div;
+  if (!layer.nestedResidentCandidate || layer.isAdjustment || layer.blendMode !== "normal"
+    || div.children.length !== 1 || div.style.filter || div.style.backdropFilter
+    || Number(div.style.opacity || "1") !== 1 || div.style.visibility === "hidden" || div.style.display === "none") return null;
+  const container = div.firstElementChild as ExportTaggedElement;
+  const meta = container.__nestedComposite;
+  // Legacy clone re-paints the container background underneath its baked image. Partial alpha is not equivalent.
+  if (!meta?.needsComposite || (meta.background !== "transparent" && !/^rgba\([^,]+,[^,]+,[^,]+,1\)$/.test(meta.background))
+    || !Number.isSafeInteger(meta.width) || !Number.isSafeInteger(meta.height)
+    || meta.width <= 0 || meta.height <= 0 || container.style.transform || container.style.filter
+    || container.style.visibility === "hidden" || container.style.display === "none"
+    || !["","0px"].includes(container.style.left) || !["","0px"].includes(container.style.top)) return null;
+  try {
+    const m = new DOMMatrixReadOnly(div.style.transform || undefined);
+    if (m.m11!==1 || m.m12!==0 || m.m13!==0 || m.m14!==0 || m.m21!==0 || m.m22!==1 || m.m23!==0 || m.m24!==0
+      || m.m31!==0 || m.m32!==0 || m.m33!==1 || m.m34!==0 || m.m43!==0 || m.m44!==1
+      || !Number.isSafeInteger(m.m41) || !Number.isSafeInteger(m.m42)) return null;
+    return {container,meta,x:m.m41,y:m.m42};
+  } catch { return null; }
+}
+
+function nestedResidentEnabled(): boolean {
+  const g = globalThis as {__mafterResidentNested?: unknown; __mafterResidentExport?: unknown};
+  return g.__mafterResidentNested === true && g.__mafterResidentExport === true && !isWebGpuCompositorEnabled();
+}
+
+/** C3 warm cache: フレーム終了時の後始末。cache 所有 lease は unpin だけ、frame-local lease は release。 */
+function releaseNestedHandle(handle: ResidentExportLayer): void {
+  try { handle.unpin?.(); } finally { if (!handle.cached) handle.lease.release(); }
+}
+
+/** C3 warm reuse の key。安定と証明できない子 DOM には null。 */
+function nestedWarmParts(meta: NestedCompositeMeta): NestedResidentWarmParts | null {
+  const key = meta.residentKey;
+  if (!isNestedResidentWarmEnabled() || !key?.stable) return null;
+  return {
+    owner: key.owner, compId: key.compId, instance: key.instance, frame: key.frame,
+    mode: key.mode, resource: key.resource, evaluator: key.evaluator, context: key.context,
+    width: meta.width, height: meta.height, background: meta.background, perspective: meta.perspective,
+  };
+}
+
+async function prepareNestedResident(layer: ExportLayer, nw:number, nh:number): Promise<ResidentExportLayer | null> {
+  const placement = nestedPlacement(layer);
+  if (!placement || !canUseWebGl2Compositor()) return null;
+  const {container,meta,x,y} = placement;
+  const warmParts = nestedWarmParts(meta);
+  if (warmParts) {
+    nestedResidentWarmCache.pruneInactive(isResidentLeaseActive);
+    let token = nestedResidentWarmCache.get(warmParts);
+    if (token && !isResidentLeaseActive(token.lease)) {
+      // context loss / release で texture が消えた entry は使わず作り直す。
+      nestedResidentWarmCache.invalidateKey(warmParts);
+      token = null;
+    }
+    if (token) {
+      const stats = (globalThis as {__mafterResidentNestedStats?: {prepared:number; reused?:number}}).__mafterResidentNestedStats;
+      if (stats) stats.reused = (stats.reused ?? 0) + 1;
+      return {...token, x,y,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,x,y,0,1],opacity:1,compWidth:nw,compHeight:nh,cached:true};
+    }
+  }
+  if (meta.width*meta.height*4 > retainedTextureBudget.limit-retainedTextureBudget.bytes) return null;
+  const layers = readContainerLayers(container);
+  // No partial conversion for an unsupported adjustment in this child.
+  if (layers.some(l => l.isAdjustment && (!l.exportChain || !isGpuAdjustmentChain(l.exportChain)
+    || hasFilterEffects(l.exportChain) || l.exportChain.rasterChain.some(e => e.effect.type !== "mosaic"
+      || Math.round(Number(e.effect.props["blockSize"] ?? 16)) > 32)))) return null;
+  const ops: GpuOp[] = [];
+  const leases: ResidentExportLayer[] = [];
+  let acquired = false;
+  try {
+    // Capture in child coordinates before acquiring the compositor; recurse bottom-up.
+    for (const l of layers) {
+      if (l.isAdjustment) {
+        ops.push({kind:"adjust",chain:l.exportChain!});
+        continue;
+      }
+      const resident = await prepareNestedResident(l,meta.width,meta.height);
+      if (resident) {
+        leases.push(resident);
+        ops.push({kind:"draw",resident,blendMode:"normal",replay:()=>replayResidentLayer(resident,meta.width,meta.height)});
+      } else {
+        ops.push({kind:"draw",canvas:await captureLayerNode(l.div,meta.perspective,meta.perspectiveOrigin,meta.width,meta.height),blendMode:l.blendMode});
+      }
+    }
+    if (!canUseWebGl2Compositor()) return null;
+    const gl = new WebGl2Compositor(meta.width,meta.height,meta.background,false);
+    acquired = true;
+    const mixed = ops.some(o => o.kind === "adjust" || o.blendMode !== "normal");
+    for (const o of ops) {
+      if (o.kind === "adjust") await gl.applyAdjustment(o.chain,meta.width,meta.height);
+      else if (o.resident && drawResidentExport(gl,o.resident,mixed)) continue;
+      else if (mixed) gl.drawLayerBlend(opCanvas(o),o.blendMode);
+      else gl.drawLayer(opCanvas(o),"normal");
+    }
+    const result = gl.finishResident();
+    acquired = false;
+    if (!result) return null;
+    const stats = (globalThis as {__mafterResidentNestedStats?: {prepared:number; reused?:number}}).__mafterResidentNestedStats;
+    if (stats) stats.prepared++;
+    const base: ResidentExportLayer = {...result, x,y,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,x,y,0,1],opacity:1,compWidth:nw,compHeight:nh};
+    if (!warmParts) return base;
+    // texture + snapshot の論理 byte で cache 上限を締める。収まらなければ従来どおり即 release。
+    const token = nestedResidentWarmCache.put(warmParts, result, meta.width*meta.height*4*2);
+    return token ? {...base, lease: token.lease, snapshot: token.snapshot, cached: true, unpin: token.unpin} : base;
+  } catch {
+    if (acquired) WebGl2Compositor.releaseLock();
+    return null;
+  } finally {
+    for (const handle of leases) releaseNestedHandle(handle);
+  }
 }
 
 /**
@@ -628,6 +773,16 @@ export async function compositeExportFrame(
     || (useDirectImage && layer.directImageCapture)
   ));
 
+  // C2a: never bridge a GL lease to WebGPU. Only opt-in native-size 2D integer placements.
+  const residentOps = layers.some(l => l.residentLayer != null) && !isWebGpuCompositorEnabled()
+    && (options.enableGpuCompositor === true || isGpuCompositorEnabled())
+    && layers.every(l => !l.isAdjustment || (l.exportChain != null && isGpuAdjustmentChain(l.exportChain)))
+    && canUseWebGl2Compositor()
+    ? layers.map(l => l.residentLayer && l.blendMode === "normal" && l.residentLayer.compWidth === nw
+      && l.residentLayer.compHeight === nh && w === nw && h === nh ? l.residentLayer : null)
+    : null;
+  const wantsResident = residentOps?.some(Boolean) === true;
+
   // 高速経路: 調整 / blend / 再帰合成 / threeD が無いフレームは root を 1 枚 capture。
   // threeD は per-layer perspective capture が必要（root 一括 foreignObject は 3D を潰す）。
   if (
@@ -639,6 +794,7 @@ export async function compositeExportFrame(
     && !useDirectSolid
     && !useDirectImage
     && !allLayersOnGpu
+    && !wantsResident
   ) {
     if (wantsNativeCapture(options)) {
       const r = await captureElementNative(root, { nw, nh, bg, kind: "root" });
@@ -658,14 +814,14 @@ export async function compositeExportFrame(
   // 無コスト fallback できる（再 capture 不要）。matte は capture 段で焼込済（責務外）。
   //   - #78 Phase 2: `__mafterWebGpuCompositor` ON かつ WebGPU 準備済みなら WebGL2 の代わりに WebGPU を先に
   //     試す（同じ eligibility・同じ合成式）。失敗時は同じ capture 列で WebGL2 → Canvas2D。
-  const gpuWanted =
-    (options.enableGpuCompositor === true || isGpuCompositorEnabled())
-    && layers.every((l) => !l.isAdjustment || (l.exportChain != null && isGpuAdjustmentChain(l.exportChain)));
-  // WebGPU backend は CSS/SVG filter の pass を持たない。
-  const needsGpuFilters = layers.some((l) => l.exportChain != null && hasFilterEffects(l.exportChain));
-  const useWebGpu = gpuWanted && !needsGpuFilters && isWebGpuCompositorEnabled() && await ensureWebGpuCompositor();
-  const gpuEligible = gpuWanted && (useWebGpu || canUseWebGl2Compositor());
+  const gpuEnabled = options.enableGpuCompositor === true || isGpuCompositorEnabled();
+  const gpuWanted = gpuEnabled && layers.every(l => !l.isAdjustment || (l.exportChain != null && isGpuAdjustmentChain(l.exportChain)));
+  const wgWanted = gpuEnabled && layers.every(l => !l.isAdjustment || (l.exportChain != null && isGpuAdjustmentChain(l.exportChain, "webgpu")));
+  const useWebGpu = wgWanted && isWebGpuCompositorEnabled() && await ensureWebGpuCompositor();
+  const gpuEligible = useWebGpu || (gpuWanted && canUseWebGl2Compositor());
 
+  const nestedCandidates = gpuEligible && !useWebGpu && w === nw && h === nh && nestedResidentEnabled()
+    ? layers.map(l => nestedPlacement(l) !== null) : null;
   const nativeEnabled = wantsNativeCapture(options);
   const captureLayer = (layer: ExportLayer) => captureLayerNodeWithCache(
     layer,
@@ -681,19 +837,20 @@ export async function compositeExportFrame(
   );
   // #78 Phase 2: WebGPU 合成 + native capture 時は、canvas を介さず描画済み drawable 要素を
   // drawElementImageToTexture で直接 texture へ送る（wantsElementSource が真の層だけ）。
-  const directElementInput = useWebGpu && nativeEnabled && isWebGpuDirectInputEnabled() && hasDrawElementImageToTexture();
-  const quadOps = gpuEligible
+  const sorterFrame=useWebGpu&&layers.some(l=>l.isAdjustment&&l.exportChain?.rasterChain.some(e=>e.effect.type==="pixelSorter"));
+  const directElementInput = useWebGpu && !sorterFrame && nativeEnabled && isWebGpuDirectInputEnabled() && hasDrawElementImageToTexture();
+  const quadOps = gpuEligible && !sorterFrame
     ? layers.map((layer) => quadOp(layer, nw, nh, useDirectSolid, useDirectImage))
     : null;
-  const texts = layers.map((layer) => (
-    gpuEligible && wantsText && layer.directTextCapture && layer.blendMode === "normal"
+  const texts = layers.map((layer,index) => (
+    gpuEligible && !sorterFrame && !residentOps?.[index] && wantsText && layer.directTextCapture && layer.blendMode === "normal"
       ? prepareText(layer.directTextCapture, perspective, nw, nh, nativeEnabled)
       : null));
   // native 時は全レイヤの capture を同じ task で開始する。clone の接続が 1 回の rendering update に
   // 揃うため、paint 待ちがレイヤ数に比例しない。合成順は下の z 昇順ループで従来どおり。
   // 直接入力時は GPU 分岐側が element source と canvas capture を同じ task でまとめて開始する。
   const preCaptured = nativeEnabled && !directElementInput
-    ? layers.map((layer, index) => (layer.isAdjustment || quadOps?.[index] || texts[index] ? null : captureLayer(layer)))
+    ? layers.map((layer, index) => (layer.isAdjustment || nestedCandidates?.[index] || residentOps?.[index] || quadOps?.[index] || texts[index] ? null : captureLayer(layer)))
     : null;
   // 失敗した capture の unhandled rejection を防ぐ（エラーは下の await で従来どおり伝播）。
   preCaptured?.forEach((p) => p?.catch(() => undefined));
@@ -714,13 +871,25 @@ export async function compositeExportFrame(
       : null;
     // 直接入力しない層の canvas capture も同じ task で開始する（1 rendering update に揃える）。
     const canvasCaptures = layers.map((layer, index) => (
-      layer.isAdjustment || quadOps?.[index] || texts[index] || elementSources?.[index] ? null : layerCanvas(layer, index)));
+      layer.isAdjustment || nestedCandidates?.[index] || residentOps?.[index] || quadOps?.[index] || texts[index] || elementSources?.[index] ? null : layerCanvas(layer, index)));
     canvasCaptures.forEach((p) => p?.catch(() => undefined));
     const ops: GpuOp[] = [];
+    const nestedLeases: ResidentExportLayer[] = [];
     try {
       for (const [index, layer] of layers.entries()) {
         if (layer.isAdjustment) {
           if (layer.exportChain) ops.push({ kind: "adjust", chain: layer.exportChain });
+          continue;
+        }
+        const nested = nestedCandidates?.[index] ? await prepareNestedResident(layer,nw,nh) : null;
+        if (nested) {
+          nestedLeases.push(nested);
+          ops.push({kind:"draw",resident:nested,blendMode:"normal",replay:()=>replayResidentLayer(nested,nw,nh)});
+          continue;
+        }
+        const resident = residentOps?.[index];
+        if (resident) {
+          ops.push({kind:"draw",resident,blendMode:"normal",replay:()=>replayResidentLayer(resident,nw,nh)});
           continue;
         }
         const quad = quadOps?.[index];
@@ -748,7 +917,7 @@ export async function compositeExportFrame(
           ops.push({ kind: "draw", canvas: await captureLayer(layer), blendMode: layer.blendMode });
           continue;
         }
-        ops.push({ kind: "draw", canvas: await canvasCaptures[index]!, blendMode: layer.blendMode });
+        ops.push({ kind: "draw", canvas: await (canvasCaptures[index] ?? layerCanvas(layer,index)), blendMode: layer.blendMode });
       }
       master = await compositeGpuOps(
         ops,
@@ -760,6 +929,7 @@ export async function compositeExportFrame(
       );
     } finally {
       // 直接入力 source の所有権はここ（成功・fallback・例外のいずれでも DOM から外す）。
+      for (const handle of nestedLeases) releaseNestedHandle(handle);
       for (const o of ops) if (o.kind === "draw") o.element?.release();
       for (const p of elementSources ?? []) void p?.then((r) => { if (r.ok) r.source.release(); });
     }
@@ -770,7 +940,8 @@ export async function compositeExportFrame(
         if (layer.exportChain) await compositor.applyAdjustment(layer.exportChain, nw, nh);
         continue;
       }
-      const sub = await layerCanvas(layer, index);
+      const resident = residentOps?.[index];
+      const sub = resident ? replayResidentLayer(resident,nw,nh) : await layerCanvas(layer, index);
       compositor.drawLayer(sub, layer.blendMode);
     }
     master = compositor.finish();
@@ -793,6 +964,7 @@ type GpuOp =
     replay?: () => HTMLCanvasElement | null;
     /** 保持 texture で描く文字（gpuText.ts）。使えないときは `recapture` で従来どおり写し取る。 */
     text?: GpuTextQuad;
+    resident?: ResidentExportLayer;
     recapture?: () => Promise<HTMLCanvasElement>;
     blendMode: BlendMode;
   }
@@ -818,6 +990,28 @@ async function ensureTextCanvas(o: Extract<GpuOp, { kind: "draw" }>): Promise<vo
   if (o.text && !o.canvas && o.recapture) o.canvas = await o.recapture();
 }
 
+function replayResidentLayer(layer: ResidentExportLayer, nw: number, nh: number): HTMLCanvasElement {
+  const g = globalThis as { __mafterResidentExportStats?: {draws:number;replays:number} };
+  if (g.__mafterResidentExportStats) g.__mafterResidentExportStats.replays++;
+  const canvas=document.createElement("canvas");
+  canvas.width=nw; canvas.height=nh;
+  const ctx=canvas.getContext("2d")!;
+  const m=layer.matrix;
+  ctx.setTransform(m[0],m[1],m[4],m[5],m[12],m[13]);
+  ctx.globalAlpha=layer.opacity;
+  ctx.drawImage(layer.snapshot,0,0);
+  return canvas;
+}
+
+function drawResidentExport(gl: WebGl2Compositor, layer: ResidentExportLayer, mixed: boolean): boolean {
+  const m=layer.matrix;
+  const simple=m[0]===1 && m[1]===0 && m[4]===0 && m[5]===1 && Number.isSafeInteger(layer.x) && Number.isSafeInteger(layer.y) && layer.opacity===1;
+  const ok=simple ? gl.drawResidentLayerAt(layer.lease,layer.x,layer.y,mixed) : gl.drawResidentLayerQuad(layer.lease,m,layer.opacity,mixed);
+  const g=globalThis as { __mafterResidentExportStats?: {draws:number;replays:number} };
+  if(ok && g.__mafterResidentExportStats) g.__mafterResidentExportStats.draws++;
+  return ok;
+}
+
 /** GPU op の canvas（element source なら同じ snapshot を replay して canvas 化・1 回だけ）。 */
 function opCanvas(o: Extract<GpuOp, { kind: "draw" }>): HTMLCanvasElement {
   if (o.canvas) return o.canvas;
@@ -832,11 +1026,14 @@ function opCanvas(o: Extract<GpuOp, { kind: "draw" }>): HTMLCanvasElement {
  * raster effect は mosaic、CSS/SVG filter は gpuFilters.ts の対応分だけ。何も掛からない chain
  * （blur の keyframe が 0 の区間など）は素通しなので true。
  */
-function isGpuAdjustmentChain(chain: ExportChain): boolean {
-  if (!chain.rasterChain.every((e) => isGpuEffectSupported(e.effect.type))) return false;
+function isGpuAdjustmentChain(chain: ExportChain, backend: "webgl2"|"webgpu" = "webgl2"): boolean {
+  if (!gpuAdjustmentCapability(chain,backend).ok) return false;
+  // Sorting is discontinuous: tiny upstream RGB differences can change run ordering.
+  if (backend==="webgpu" && chain.rasterChain.some(e=>e.effect.type==="pixelSorter")
+      && (globalThis as {__mafterWebGpuPixelSorter?:boolean}).__mafterWebGpuPixelSorter!==true) return false;
   if (!hasFilterEffects(chain)) return true;
   const effects = [...chain.preFilterEffects, ...chain.postFilterEffects];
-  return effects.every((e) => GPU_FILTER_EFFECTS.has(e.type)) && canUseGpuFilters(effects);
+  return canUseGpuFilters(effects);
 }
 
 function hasFilterEffects(chain: ExportChain): boolean {
@@ -865,7 +1062,7 @@ async function compositeGpuOps(
           await gpu.applyAdjustment(o.chain, nw, nh);
         } else if (o.quad && gpu.drawQuad(o.quad)) {
           continue;
-        } else if (o.canvas || o.quad) {
+        } else if (o.canvas || o.quad || o.resident) {
           gpu.drawLayer(opCanvas(o), o.blendMode);
         } else if (o.element) {
           try {
@@ -889,12 +1086,13 @@ async function compositeGpuOps(
   const allNormalDraw = !hasAdjust && ops.every((o) => o.kind === "draw" && o.blendMode === "normal");
   let acquired = false;
   try {
-    if (!canUseWebGl2Compositor()) throw new Error("WebGL2 compositor unavailable");
+    if (!canUseWebGl2Compositor() || ops.some(o=>o.kind==="adjust"&&!gpuAdjustmentCapability(o.chain,"webgl2").ok)) throw new Error("WebGL2 compositor unavailable for chain");
     const gl = new WebGl2Compositor(nw, nh, bg);
     acquired = true;
     if (allNormalDraw) {
       for (const o of ops) {
         if (o.kind !== "draw" || (o.quad && gl.drawQuad(o.quad, false))) continue;
+        if (o.resident && drawResidentExport(gl,o.resident,false)) continue;
         if (o.text && gl.drawText(o.text, false)) continue;
         await ensureTextCanvas(o);
         gl.drawLayer(opCanvas(o), "normal");
@@ -902,6 +1100,7 @@ async function compositeGpuOps(
     } else {
       for (const o of ops) {
         if (o.kind === "adjust") await gl.applyAdjustment(o.chain, nw, nh);
+        else if (o.resident && drawResidentExport(gl,o.resident,true)) continue;
         else if (o.text ? !gl.drawText(o.text, true) : !o.quad || !gl.drawQuad(o.quad, true)) {
           await ensureTextCanvas(o);
           gl.drawLayerBlend(opCanvas(o), o.blendMode);

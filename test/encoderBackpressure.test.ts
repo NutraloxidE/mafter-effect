@@ -50,4 +50,7 @@ describe("waitForEncoderQueueAtMost", () => {
     encoder.dispatchEvent(new Event("dequeue"));
     await expect(waiting).rejects.toThrow("closed while waiting");
   });
+  it("rejects when the codec never fires dequeue", async () => {
+    await expect(waitForEncoderQueueAtMost(new FakeEncoderQueue(8),6,undefined,10)).rejects.toThrow("timed out");
+  });
 });

@@ -186,6 +186,21 @@ void main() {
   for (int y = 0; y < n.y; y++) for (int x = 0; x < n.x; x++) sum += linearAt(from + (vec2(x, y) + 0.5) * span / vec2(n));
   o = sum / float(n.x * n.y);
 }`,
+  // Normal-layer CPU blockAverage uses straight RGBA bytes, not premultiplied RGB.
+  // Exact per-texel reduction for bounded block sizes, including the partial edge block.
+  averageStraight: `${HEAD}
+uniform float uBlock;
+void main() {
+  ivec2 from = ivec2(floor(pos()) * uBlock);
+  ivec2 span = min(ivec2(uBlock), uSize - from);
+  vec4 sum = vec4(0.0);
+  for (int y = 0; y < span.y; y++) for (int x = 0; x < span.x; x++) {
+    vec4 s = at(from + ivec2(x,y));
+    sum += floor(clamp(vec4(straight(s),s.a),0.0,1.0) * 255.0 + 0.5);
+  }
+  vec4 avg = floor(sum / float(span.x * span.y) + 0.5) / 255.0;
+  o = vec4(avg.rgb * avg.a, avg.a);
+}`,
   blocks: `${HEAD}
 uniform float uBlock;
 void main() { o = at(ivec2(floor(pos() / uBlock))); }`,

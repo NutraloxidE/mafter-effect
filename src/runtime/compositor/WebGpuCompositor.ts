@@ -2,7 +2,7 @@
 //
 // スコープ（WebGl2Compositor の現機能の置き換えに限る。追加 effect は Phase 3）:
 //   - normal + 15 CSS mix-blend-mode の z 順累積（W3C Compositing & Blending の式を WGSL で明示計算）
-//   - adjustment は GPU 可能 chain（現状 mosaic のみ）だけ。それ以外は throw → 呼び出し側が fallback
+//   - adjustment は GPU 可能 chain（対応 filter と mosaic）だけ。それ以外は throw → 呼び出し側が fallback
 //   - matte / transform / perspective は capture 段で焼込済み（責務外・resolve/DOM 側の責務は不変）
 //   - nested（compositeContainer）は Canvas2D のまま
 //
@@ -30,7 +30,15 @@
 //     writeBuffer は queue 操作なので、レイヤごとに別の source texture・uniform を使い（上限 POOL_SIZE で
 //     途中 submit して再利用）、順序を保ったまま submit 回数をレイヤ数に比例させない。
 
-import type { BlendMode } from "../../core/schema";
+import { gpuFilterOps } from "./gpuFilters";
+import { ADJUSTMENT_FILTER_WGSL, ADJUSTMENT_UNIFORM_BYTES, webGpuAdjustmentPasses, webGpuComplexAdjustmentPlan } from "./webGpuAdjustmentFilters";
+import { calibratePixelSortAlphaLut, calibrateMeasuredPixelSortAlphaLut } from "./pixelSortAlphaLut";
+import { pixelSortCapacity, pixelSortShader, pixelSortUniform } from "./webGpuPixelSorter";
+import { parsePixelSortParams } from "../pixelSortParams";
+import { isPixelSortIdentity } from "../pixelSort";
+import { gpuAdjustmentCapability, isWebGpuMixedSorterEnabled } from "./gpuChainCapability";
+import type { BlendMode, TrackMatteMode } from "../../core/schema";
+import { isLumaTrackMatte, isInvertedTrackMatte } from "../../core/trackMatte";
 import type { ExportChain } from "../exportComposite";
 import type { NativeElementSource } from "../nativeElementCapture";
 import type { RasterCompositor } from "./RasterCompositor";
@@ -192,6 +200,28 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 }
 `;
 
+const TRACK_MATTE_WGSL = /* wgsl */ `
+${FULLSCREEN_VS}
+struct P { luma:u32, invert:u32, _pad0:u32, _pad1:u32 };
+@group(0) @binding(0) var fill:texture_2d<f32>;
+@group(0) @binding(1) var matte:texture_2d<f32>;
+@group(0) @binding(2) var<uniform> p:P;
+@fragment fn fs(@builtin(position) pos:vec4f)->@location(0) vec4f {
+  let f=vec4u(round(textureLoad(fill,vec2i(pos.xy),0)*255.0));
+  let m=vec4u(round(textureLoad(matte,vec2i(pos.xy),0)*255.0));
+  var a:u32;
+  if(p.luma==0u){
+    let mask=select(m.a,255u-m.a,p.invert!=0u);
+    a=(f.a*mask+127u)/255u;
+  }else{
+    let mask=f32(2126u*m.r+7152u*m.g+722u*m.b)*f32(m.a)/650250000.0;
+    a=u32(floor(f32(f.a)*select(mask,1.0-mask,p.invert!=0u)+0.5));
+  }
+  let pm=(f.rgb*a+vec3u(127u))/vec3u(255u);
+  return vec4f(vec3f(pm),f32(a))/255.0;
+}
+`;
+
 const PRESENT_WGSL = /* wgsl */ `
 ${FULLSCREEN_VS}
 @group(0) @binding(0) var accum: texture_2d<f32>;
@@ -225,6 +255,7 @@ interface FrameTargets {
   w: number;
   h: number;
   accum: [GPUTexture, GPUTexture];
+  adjustmentScratch: Map<string, MosaicTemp>;
   /** source texture pool（POOL_SIZE 枚・straight）。 */
   src: GPUTexture[];
   /** blend bind group: [pool index][読む accumulator index]。 */
@@ -278,6 +309,14 @@ interface GpuState {
   retained: RetainedSourceCache<RetainedSource>;
   images: RetainedSourceCache<RetainedImage>;
   quad: QuadPass;
+  adjustmentPipeline: GPURenderPipeline;
+  pixelSortPipeline: Promise<GPUComputePipeline | null> | null;
+  pixelSortAlphaPipeline: Promise<GPUComputePipeline | null> | null;
+  pixelSortAlphaLut: GPUTexture | null;
+  mattePipeline: Promise<GPURenderPipeline | null> | null;
+  pixelSortCapacity: number;
+  adjustmentParams: GPUBuffer[];
+  adjustmentSampler: GPUSampler;
   mosaicDownPipeline: GPURenderPipeline;
   mosaicUpPipeline: GPURenderPipeline;
   presentPipeline: GPURenderPipeline;
@@ -322,6 +361,9 @@ export interface WebGpuCompositorStats {
   directSurfaceFrames: number;
   elementUploads: number;
   canvasUploads: number;
+  adjustmentPasses: number;
+  pixelSortPasses: number;
+  mattePasses: number;
   submits: number;
   readbackFrames: number;
   /** 完了を待たずに次へ進んだフレーム数。 */
@@ -339,7 +381,7 @@ export interface WebGpuCompositorStats {
 }
 
 const stats: WebGpuCompositorStats = {
-  frames: 0, directSurfaceFrames: 0, elementUploads: 0, canvasUploads: 0, submits: 0, readbackFrames: 0, deferredFrames: 0,
+  frames: 0, directSurfaceFrames: 0, elementUploads: 0, canvasUploads: 0, adjustmentPasses: 0, pixelSortPasses: 0, mattePasses: 0, submits: 0, readbackFrames: 0, deferredFrames: 0,
   output: null, canvasProbeFailures: 0, uploadMs: 0, settleMs: 0, readbackMs: 0, finishMs: 0, failures: {},
 };
 
@@ -363,6 +405,9 @@ export function resetWebGpuCompositorStats(): void {
   stats.elementUploads = 0;
   stats.canvasUploads = 0;
   stats.submits = 0;
+  stats.adjustmentPasses = 0;
+  stats.pixelSortPasses = 0;
+  stats.mattePasses = 0;
   stats.readbackFrames = 0;
   stats.deferredFrames = 0;
   stats.uploadMs = 0;
@@ -422,7 +467,7 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
   if (!gpu || typeof document === "undefined") return null;
   const adapter = await gpu.requestAdapter();
   if (!adapter) return null;
-  const device = await adapter.requestDevice();
+  const device = await adapter.requestDevice({requiredLimits:{maxComputeWorkgroupStorageSize:Math.min(adapter.limits.maxComputeWorkgroupStorageSize,32768)}});
   let canvas: HTMLCanvasElement | null = null;
   let context: GPUCanvasContext | null = null;
   if (output === "canvas") {
@@ -449,17 +494,21 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
     });
   };
   device.pushErrorScope("validation");
-  const [blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline] = await Promise.all([
+  const [blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline, adjustmentPipeline] = await Promise.all([
     pipeline(BLEND_WGSL, "mafter-blend"),
     pipeline(NORMAL_WGSL, "mafter-normal", true),
     pipeline(MOSAIC_DOWN_WGSL, "mafter-mosaic-down"),
     pipeline(MOSAIC_UP_WGSL, "mafter-mosaic-up"),
     pipeline(PRESENT_WGSL, "mafter-present"),
     pipeline(UNPREMULT_WGSL, "mafter-unpremult"),
+    pipeline(FULLSCREEN_VS + ADJUSTMENT_FILTER_WGSL, "mafter-adjustment"),
   ]);
+  const sorterCapacity = pixelSortCapacity(device.limits.maxComputeWorkgroupStorageSize);
   const quad = await createQuadPass(device);
   const params = Array.from({ length: POOL_SIZE }, () =>
     device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+  const adjustmentParams = Array.from({ length: POOL_SIZE }, () =>
+    device.createBuffer({ size: ADJUSTMENT_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
   const initError = await device.popErrorScope();
   if (initError) {
     recordWebGpuFailure("init-validation");
@@ -469,7 +518,7 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
 
   const s: GpuState = {
     device, output, canvas, context,
-    blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline,
+    blendPipeline, normalPipeline, mosaicDownPipeline, mosaicUpPipeline, presentPipeline, unpremultPipeline, adjustmentPipeline, pixelSortPipeline:null, pixelSortAlphaPipeline:null, pixelSortAlphaLut:null, mattePipeline:null, pixelSortCapacity:sorterCapacity, adjustmentParams, adjustmentSampler:device.createSampler({minFilter:"linear",magFilter:"linear",addressModeU:"clamp-to-edge",addressModeV:"clamp-to-edge"}),
     retained: new RetainedSourceCache<RetainedSource>((r) => { r.tex.destroy(); r.params.destroy(); }),
     images: new RetainedSourceCache<RetainedImage>((r) => r.tex.destroy()),
     quad,
@@ -479,6 +528,8 @@ async function createDeviceState(output: WebGpuOutputMode): Promise<GpuState | n
   };
   void device.lost.then((info) => {
     s.broken = true;
+    s.retained.clear();
+    s.images.clear();
     s.lastError = `device-lost:${info.reason}`;
     recordWebGpuFailure("device-lost");
   });
@@ -561,6 +612,7 @@ export async function ensureWebGpuCompositor(): Promise<boolean> {
 
 function destroyTargets(t: FrameTargets): void {
   t.accum.forEach((x) => x.destroy());
+  t.adjustmentScratch.forEach(x=>x.tex.destroy());
   t.src.forEach((x) => x.destroy());
   t.straight?.destroy();
   t.readBuffer?.destroy();
@@ -573,6 +625,7 @@ function disposeState(): void {
     state.images.clear();
     if (state.targets) destroyTargets(state.targets);
     state.mosaicTemp?.tex.destroy();
+    state.pixelSortAlphaLut?.destroy();
     state.context?.unconfigure();
     state.device.destroy();
   } catch { /* best-effort */ }
@@ -608,8 +661,8 @@ function ensureTargets(s: GpuState, w: number, h: number): FrameTargets {
   if (s.targets) destroyTargets(s.targets);
   const { device } = s;
   const accum: [GPUTexture, GPUTexture] = [
-    makeTexture(device, w, h, "mafter-accum-0"),
-    makeTexture(device, w, h, "mafter-accum-1"),
+    makeTexture(device, w, h, "mafter-accum-0", GPUTextureUsage.STORAGE_BINDING),
+    makeTexture(device, w, h, "mafter-accum-1", GPUTextureUsage.STORAGE_BINDING),
   ];
   const src = Array.from({ length: POOL_SIZE }, (_, i) => makeTexture(device, w, h, `mafter-src-${i}`));
   const blendBind = src.map((srcTex, i) => [0, 1].map((r) => device.createBindGroup({
@@ -627,7 +680,7 @@ function ensureTargets(s: GpuState, w: number, h: number): FrameTargets {
   const readback = s.output === "readback";
   const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
   s.targets = {
-    w, h, accum, src, blendBind,
+    w, h, accum, src, blendBind, adjustmentScratch:new Map(),
     normalBind: src.map((srcTex) => device.createBindGroup({
       layout: s.normalPipeline.getBindGroupLayout(0),
       entries: [{ binding: 0, resource: srcTex.createView() }],
@@ -732,6 +785,8 @@ export class WebGpuCompositor implements RasterCompositor {
   private readonly nw: number;
   private readonly nh: number;
   private readIdx = 0;
+  private opaque: boolean;
+  private sorterInputComparable=true;
   private done = false;
   private settled = false;
   private encoder: GPUCommandEncoder;
@@ -758,6 +813,7 @@ export class WebGpuCompositor implements RasterCompositor {
     this.s.images.beginFrame();
     this.t = ensureTargets(this.s, nw, nh);
     const [r, g, b, a] = parseBg(bg);
+    this.opaque = a === 1;
     this.encoder = device.createCommandEncoder();
     const rp = this.encoder.beginRenderPass({
       colorAttachments: [{
@@ -947,19 +1003,170 @@ export class WebGpuCompositor implements RasterCompositor {
 
   async applyAdjustment(chain: ExportChain, _nw: number, _nh: number): Promise<void> {
     this.assertOpen();
-    if (chain.preFilterStr || chain.postFilterStr) {
-      throw new Error("WebGpuCompositor: CSS/SVG filter adjustment unsupported (CPU bridge)");
-    }
+    const capability=gpuAdjustmentCapability(chain,"webgpu");
+    if(!capability.ok) throw new Error("WebGPU adjustment: "+capability.reason);
+    this.applyFilters(chain.preFilterEffects, chain.frame);
     for (const entry of chain.rasterChain) {
+      if (entry.effect.type === "pixelSorter") { await this.applyPixelSorter(entry.effect.props); continue; }
       if (entry.effect.type !== "mosaic") {
         throw new Error(`WebGpuCompositor: raster effect '${entry.effect.type}' has no GPU pass`);
       }
       this.applyMosaic(Math.max(1, Math.round(numProp(entry.effect.props["blockSize"], 16))));
     }
+    this.applyFilters(chain.postFilterEffects, chain.frame);
+  }
+
+  private applyFilters(effects: ExportChain["preFilterEffects"], frame: number): void {
+    const ops = gpuFilterOps(effects, {w: this.nw, h: this.nh, frame});
+    if (!ops) throw new Error("WebGPU adjustment: filter compilation failed");
+    const plans=ops.map(op=>{
+      const complex=webGpuComplexAdjustmentPlan(op,this.nw,this.nh);
+      return complex?{complex,uniforms:null}:{complex:null,uniforms:webGpuAdjustmentPasses(op)};
+    });
+    if(plans.some(p=>!p.complex&&!p.uniforms))throw new Error("WebGPU adjustment: unsupported filter operation");
+    for(const p of plans){
+      if(p.complex){
+        const sizeMap=p.complex.sizes;
+        const scratch=new Map<string,GPUTexture>();
+        for(const [key,dims] of Object.entries(sizeMap))scratch.set(key,this.adjustmentScratch(key,dims[0],dims[1]));
+        const outputIdx=1-this.readIdx;
+        const tex=(key:string)=>key==="input"?this.t.accum[this.readIdx]!:key==="output"?this.t.accum[outputIdx]!:scratch.get(key)!;
+        for(const step of p.complex.passes)this.adjustmentPass(step.uniform,tex(step.src),tex(step.dst),step.aux?tex(step.aux):undefined);
+        this.readIdx=outputIdx;
+      }else for(const u of p.uniforms!){
+        const writeIdx=1-this.readIdx;
+        this.adjustmentPass(u,this.t.accum[this.readIdx]!,this.t.accum[writeIdx]!);
+        this.readIdx=writeIdx;
+      }
+    }
+  }
+
+  private adjustmentScratch(key:string,w:number,h:number):GPUTexture {
+    const pool=this.t.adjustmentScratch, old=pool.get(key);
+    if(old?.w===w&&old.h===h)return old.tex;
+    let bytes=w*h*4;
+    for(const [k,v] of pool)if(k!==key)bytes+=v.w*v.h*4;
+    if(bytes>128*1024*1024||w>this.s.device.limits.maxTextureDimension2D||h>this.s.device.limits.maxTextureDimension2D)
+      throw new Error("WebGPU adjustment: scratch budget exceeded");
+    if(old){this.submit();old.tex.destroy();pool.delete(key);}
+    const tex=makeTexture(this.s.device,w,h,"mafter-adjustment-"+key);
+    pool.set(key,{w,h,tex});return tex;
+  }
+
+  private adjustmentPass(u:Float32Array<ArrayBuffer>,src:GPUTexture,dst:GPUTexture,aux=src):void {
+    if(src===dst||aux===dst)throw new Error("WebGPU adjustment: feedback alias");
+    this.endNormalPass();
+    const i=this.takeSlot(),params=this.s.adjustmentParams[i]!;
+    this.s.device.queue.writeBuffer(params,0,u);
+    const bind=this.s.device.createBindGroup({
+      layout:this.s.adjustmentPipeline.getBindGroupLayout(0),
+      entries:[
+        {binding:0,resource:src.createView()},{binding:1,resource:{buffer:params}},
+        {binding:2,resource:this.s.adjustmentSampler},{binding:3,resource:aux.createView()},
+      ],
+    });
+    pass(this.encoder,dst.createView(),this.s.adjustmentPipeline,bind);
+    stats.adjustmentPasses++;
+    this.opaque=false;
+    this.sorterInputComparable=false;
+  }
+
+  /** A complete layer matte result, not source-over. Inputs are immutable same-size canvases. */
+  async drawTrackMatte(fill:HTMLCanvasElement,matte:HTMLCanvasElement,mode:TrackMatteMode):Promise<void>{
+    this.assertOpen();
+    if(fill.width!==this.nw||fill.height!==this.nh||matte.width!==this.nw||matte.height!==this.nh)
+      throw new Error("WebGPU matte dimension mismatch");
+    const state=this.s,device=state.device;
+    state.mattePipeline??=(async()=>{
+      device.pushErrorScope("validation");
+      let pipeline:GPURenderPipeline|null=null;
+      try{
+        const module=device.createShaderModule({code:TRACK_MATTE_WGSL});
+        pipeline=await device.createRenderPipelineAsync({layout:"auto",vertex:{module,entryPoint:"vs"},
+          fragment:{module,entryPoint:"fs",targets:[{format:TEX_FORMAT}]},primitive:{topology:"triangle-list"}});
+      }catch{recordWebGpuFailure("matte-pipeline");}
+      if(await device.popErrorScope())pipeline=null;
+      return pipeline;
+    })();
+    const pipeline=await state.mattePipeline;
+    if(!pipeline)throw new Error("WebGPU matte pipeline unavailable");
+    this.endNormalPass();
+    // Reserve two consecutive unique upload slots (no rollover between them).
+    if(this.slot+2>POOL_SIZE)this.submit();
+    const a=this.takeSlot(),b=this.takeSlot();
+    const fillTex=this.t.src[a]!,matteTex=this.t.src[b]!,params=state.params[a]!;
+    this.upload(fill,fillTex);this.upload(matte,matteTex);
+    device.queue.writeBuffer(params,0,new Uint32Array([Number(isLumaTrackMatte(mode)),Number(isInvertedTrackMatte(mode)),0,0]));
+    const writeIdx=1-this.readIdx;
+    const bind=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
+      {binding:0,resource:fillTex.createView()},{binding:1,resource:matteTex.createView()},{binding:2,resource:{buffer:params}},
+    ]});
+    pass(this.encoder,this.t.accum[writeIdx]!.createView(),pipeline,bind);
+    this.readIdx=writeIdx;this.opaque=false;stats.mattePasses++;
+  }
+
+  private async applyPixelSorter(props: ExportChain["rasterChain"][number]["effect"]["props"]): Promise<void> {
+    const p=parsePixelSortParams(props);
+    if(isPixelSortIdentity(p))return;
+    const vertical=p.direction==="vertical";
+    const length=vertical?this.nh:this.nw, lines=vertical?this.nw:this.nh;
+    if(length<=1)return;
+    if((!this.sorterInputComparable&&!isWebGpuMixedSorterEnabled())||length>this.s.pixelSortCapacity||lines>this.s.device.limits.maxComputeWorkgroupsPerDimension){
+      recordWebGpuFailure("pixel-sort-unsupported");
+      throw new Error("WebGPU PixelSorter: previous filter or device limit");
+    }
+    const state=this.s;
+    // First sorter use compiles the optional shader, without slowing ordinary compositor startup.
+    const alpha=!this.opaque;
+    const field=alpha?"pixelSortAlphaPipeline":"pixelSortPipeline";
+    state[field]??=(async()=>{
+      const device=state.device;
+      device.pushErrorScope("validation");
+      let pipeline:GPUComputePipeline|null=null;
+      try {
+        if(alpha&&!state.pixelSortAlphaLut){
+          const report=(reason: string)=>recordWebGpuFailure(`pixel-sort-alpha-lut-${reason}`);
+          const lut=calibratePixelSortAlphaLut(report) ?? await calibrateMeasuredPixelSortAlphaLut(device,report);
+          if(!lut){
+            recordWebGpuFailure("pixel-sort-alpha-calibration");
+            throw new Error("Canvas2D alpha calibration incompatible");
+          }
+          const tex=device.createTexture({size:[256,256],format:"r8unorm",usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST,label:"mafter-sort-alpha-lut"});
+          device.queue.writeTexture({texture:tex},lut,{bytesPerRow:256},[256,256]);
+          state.pixelSortAlphaLut=tex;
+        }
+        pipeline=await device.createComputePipelineAsync({layout:"auto",compute:{
+          module:device.createShaderModule({code:pixelSortShader(state.pixelSortCapacity,alpha)}),entryPoint:"main",
+        }});
+      } catch(error){console.warn("WebGPU PixelSorter pipeline:",error);recordWebGpuFailure("pixel-sort-pipeline");}
+      const validationError=await device.popErrorScope();
+      if(validationError){
+        console.warn("WebGPU PixelSorter validation:",validationError.message);
+        recordWebGpuFailure(alpha?"pixel-sort-alpha-validation":"pixel-sort-opaque-validation");
+        pipeline=null;
+      }
+      return pipeline;
+    })();
+    const pipeline=await state[field];
+    if(!pipeline)throw new Error("WebGPU PixelSorter: pipeline unavailable");
+    this.endNormalPass();
+    const slot=this.takeSlot(),buffer=this.s.adjustmentParams[slot]!;
+    const writeIdx=1-this.readIdx,device=this.s.device;
+    device.queue.writeBuffer(buffer,0,pixelSortUniform(p,length));
+    const bind=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
+      {binding:0,resource:this.t.accum[this.readIdx]!.createView()},
+      {binding:1,resource:this.t.accum[writeIdx]!.createView()},
+      {binding:2,resource:{buffer}},
+      ...(alpha?[{binding:3,resource:state.pixelSortAlphaLut!.createView()}]:[]),
+    ]});
+    const compute=this.encoder.beginComputePass();
+    compute.setPipeline(pipeline);compute.setBindGroup(0,bind);compute.dispatchWorkgroups(lines);compute.end();
+    this.readIdx=writeIdx;stats.pixelSortPasses++;
   }
 
   private applyMosaic(blockSize: number): void {
     if (blockSize <= 1) return; // CPU blockAverage と同じく no-op。
+    this.sorterInputComparable=false;
     this.endNormalPass();
     const { device } = this.s;
     const bw = Math.ceil(this.nw / blockSize);
@@ -1155,4 +1362,16 @@ function parseBg(bg: string): [number, number, number, number] {
     return [(p[0] ?? 0) / 255, (p[1] ?? 0) / 255, (p[2] ?? 0) / 255, p[3] ?? 1];
   }
   return [0, 0, 0, 0];
+}
+
+
+/** Snapshot seam: no GPU lock is queued behind an in-flight export; CPU replay is safe. */
+export async function tryWebGpuTrackMatte(fill:HTMLCanvasElement,matte:HTMLCanvasElement,mode:TrackMatteMode):Promise<HTMLCanvasElement|null>{
+  if(!isWebGpuCompositorEnabled()||!(globalThis as {__mafterWebGpuMatte?:boolean}).__mafterWebGpuMatte)return null;
+  if(!await ensureWebGpuCompositor()||!canUseWebGpuCompositor())return null;
+  let gpu:WebGpuCompositor|null=null;
+  try{
+    gpu=new WebGpuCompositor(fill.width,fill.height,"transparent");
+    await gpu.drawTrackMatte(fill,matte,mode);await gpu.settle();return gpu.finish();
+  }catch{gpu?.abort();recordWebGpuFailure("matte-fallback");return null;}
 }

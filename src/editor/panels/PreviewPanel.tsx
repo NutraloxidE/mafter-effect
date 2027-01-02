@@ -256,6 +256,12 @@ export function PreviewPanel() {
   }, []);
 
   const effectiveCacheEnabled = cacheSettings.enabled || autoCacheSession;
+  const activateAutoCacheRef=useRef<()=>void>(()=>{});
+  const finishGpuPreviewTrial=(ram:ReturnType<typeof previewCacheService.getController>,sample:ReturnType<NonNullable<ReturnType<typeof previewCacheService.getController>>["beginGpuPreviewSample"]>,valid:()=>boolean)=>{
+    const finish=()=>{if(ram?.finishGpuPreviewSample(sample,valid())&&isPlayingRef.current)activateAutoCacheRef.current();};
+    if(sample)requestAnimationFrame(finish);else finish();
+  };
+
 
   const performPreviewRender = useCallback(async (targetFrame: number, renderGen?: number) => {
     const isStale = () =>
@@ -289,11 +295,13 @@ export function PreviewPanel() {
 
     if (!preferCache) {
       setUseCachedFrame(false);
+      const sample=editingLive?null:ram?.beginGpuPreviewSample(targetFrame)??null;
       const t0 = performance.now();
       renderer.renderFrame(resolve(rc, targetFrame, resolveCtx), targetFrame);
       await renderer.flushRasterEffects();
       if (isStale()) return;
       ram?.recordLiveRenderMs(performance.now() - t0);
+      finishGpuPreviewTrial(ram,sample,()=>!isStale());
       afterLiveRender();
       return;
     }
@@ -309,6 +317,7 @@ export function PreviewPanel() {
     setUseCachedFrame(false);
     if (cacheOverlayRef.current) cacheOverlayRef.current.removeAttribute("src");
     if (isPlayingRef.current) ram?.notePlaybackFrame(false);
+    const sample=editingLive?null:ram?.beginGpuPreviewSample(targetFrame)??null;
     const t0 = performance.now();
     renderer.renderFrame(
       resolve(rc, targetFrame, { expressions: evaluatorRef.current }),
@@ -317,6 +326,7 @@ export function PreviewPanel() {
     await renderer.flushRasterEffects();
     if (isStale()) return;
     ram?.recordLiveRenderMs(performance.now() - t0);
+    finishGpuPreviewTrial(ram,sample,()=>!isStale());
     afterLiveRender();
   }, []);
 
@@ -325,11 +335,13 @@ export function PreviewPanel() {
     const activeComp = currentTimelineComp(state.project, state.currentCompId);
     if (!activeComp || cacheSettings.enabled || autoCacheSession) return;
     if (!compNeedsAutoPreviewCache(activeComp)) return;
+    if(previewCacheService.getController()?.deferAutomaticGpuBake())return;
     setAutoCacheSession(true);
     previewCacheService.getController()?.setAutoCacheSession(true);
     previewCacheService.updateSettings({ ...cacheSettings, enabled: true });
     previewCacheService.getController()?.startBackgroundBuildIfNeeded();
   }, [autoCacheSession, cacheSettings]);
+  activateAutoCacheRef.current=activateAutoCacheIfNeeded;
 
   const handleTogglePlay = useCallback(() => {
     if (!isPlaying) activateAutoCacheIfNeeded();
@@ -637,6 +649,8 @@ export function PreviewPanel() {
 
     if (!preferCache) {
       setUseCachedFrame(false);
+      let cancelled=false;
+      const sample=editingLive?null:ram?.beginGpuPreviewSample(frame)??null;
       const t0 = performance.now();
       rendererRef.current.renderFrame(
         resolve(renderComp, frame, {
@@ -648,9 +662,10 @@ export function PreviewPanel() {
       markFirstPreviewRenderOnce();
       void rendererRef.current.flushRasterEffects().then(() => {
         ram?.recordLiveRenderMs(performance.now() - t0);
+        finishGpuPreviewTrial(ram,sample,()=>!cancelled);
         afterLiveRender();
       });
-      return;
+      return ()=>{cancelled=true;};
     }
 
     let cancelled = false;

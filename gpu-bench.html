@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mafter Effect #78 GPU benchmark</title>
+<style>
+body{background:#10141b;color:#edeeee;font:15px/1.6 system-ui,sans-serif;margin:0;padding:32px}main{max-width:1000px;margin:auto}h1{font-size:28px}p{color:#adbac9}button,select{padding:10px 16px;border:1px solid #566276;background:#1d2736;color:white;border-radius:6px;font:inherit}button{cursor:pointer}button:disabled{opacity:.5}pre{overflow:auto;background:#191f29;padding:16px;border-radius:8px;white-space:pre-wrap;word-break:break-word}#status{color:#7ee1b2}
+</style></head><body><main>
+<h1>#78 GPU benchmark</h1><p>同じフレームを既存 CPU / WebGL2 / WebGPU 経路で描画。テストデータのみ使用し、保存済みプロジェクトは変更しません。計測中はこのタブを前面にしてください。</p>
+<label>解像度 <select id="size"><option value="smoke">640 × 360 / smoke</option><option value="1080">1920 × 1080 / 60fps</option><option value="4k">3840 × 2160 / 30fps</option></select></label>
+<button id="run">テスト開始</button> <button id="download" disabled>JSON 保存</button>
+<p id="status" role="status">準備中</p><pre id="results"></pre>
+<script type="module" src="/src/bench/issue78.ts"></script></main></body></html>

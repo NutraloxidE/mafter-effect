@@ -897,6 +897,7 @@ expression / HTML comp の `script.js` / plugin entry は、すべて fake FS �
   - DOM→raster: SVG `<foreignObject>` シリアライズ → `<img>` → `drawImage` → canvas。
   - エンコード: **WebCodecs `VideoEncoder` を第一候補**（webm/mp4）、フォールバックで **PNG 連番 + ffmpeg.wasm**。gif も連番から生成可。
   - **WebCodecs 入力・backpressure（確定・2026-07）**: raster canvas は `VideoFrame(canvas, timestamp/duration)` に直接渡し、`createImageBitmap` の中間 surface を作らない。`encodeQueueSize` が上限を超えた場合は固定間隔 polling ではなく `dequeue` event を待つ。いずれも frame 値・timestamp・合成結果を変えない内部最適化であり、abort / encoder close 時は保留待機を必ず解放する。
+  - **#78 E1 frame boundary（2027-01-02）**: export-relative fi の timestamp は round(fi × 1e6 / fps)、duration は次 boundary との差。Window / Worker / ordered multi-context 共通で、range の startFrame は scene 解決のみに使う。VideoFrame は encode の成否にかかわらず close（Worker transfer 後は Worker 所有）。queue 待機・Worker initialization/finish 中の abort/terminal error を解放する。mp4-muxer は整数 frameRate しか受け取らないため fractional fps では当該 hint を省略し、既定の高精度 timescale に PTS を渡す。既存 codec/quality/audio 設定は変更しない。
   - **Worker encode/mux（確定・2026-07）**: browser video export は、Window 側で決定論的な resolve / DOM render / capture / composite と `VideoFrame` 生成までを行い、対応環境では transferable `VideoFrame` を DedicatedWorker へ渡して `VideoEncoder` と mux を実行してよい。Window→Worker の未完了 frame は最大3枚に制限し、Worker ack と encoder `dequeue` の双方で backpressure を掛ける。abort 時は新規 capture を止め、Workerへ中止を通知し、保留 frame・encoder・Workerを解放する。Worker / transferable WebCodecs が利用不能な環境、透過 WebM、およびWorker経路が未対応の条件では同一timestamp・codec設定のWindow経路へフォールバックする。この分離はscene解決値・capture結果を変更しない（INV-2）。短尺fixtureでwall改善が確認できない間はruntime opt-inとし、既定のWindow経路を維持する。
   - **音声準備の並行化と長尺mux（確定・2026-07）**: 音声sourceの有無・出力metadata（48kHz stereo）は同期的に確定し、asset read / decode / `OfflineAudioContext` mix は映像の決定論render/encodeと並行してよい。muxへaudio chunkを追加してfinalizeする前には必ずmix完了を待つ。実測でrasterとの資源競合が解消するまでは並行化をruntime opt-inとし、既定は音声mix完了後に映像renderを始める。MP4 fast-startは予想video/audio chunk数を先に予約するregular MP4を優先し、全media chunkをfinalizeまで複製保持しない。公開APIが`Blob`を返す間、StreamTarget化だけで最終出力全体のメモリ保持をなくしたとは見なさない。frame timestamp・audio automation・scene解決値は不変とする。
   - **GPU compositor の encoder 直結（確定・2026-07）**: `alpha=false` の mp4 / webm は対応環境で GPU compositor を優先し、出力が comp の native 解像度と一致するときは最終 WebGL canvas を Canvas2D へ複製せずそのまま `VideoFrame` へ渡す。透過 WebM、PNG 連番、解像度スケールを伴う出力、CPU fallback、`compFrameCapture`（nested precomp / adjustment raster）および bundle bake は従来どおり Canvas2D surface を正とする。GPU 失敗時は同じ capture/op 列を CPU で再合成し、scene・timestamp・色空間設定を変えずに継続する。
@@ -3350,6 +3351,142 @@ MV リポジトリの「1 枚の絵に、画面 1 回ずつの shader pass を�
   - Offset・Evolution・Center で noise をずらすと、CSS/SVG 版は画の端に無変位の帯が出て裂ける。GPU 版には出ない。
 - **検査**: `bench-gpu-filter-parity.mjs`（CSS/SVG 版との差を effect ごとの上限で判定）。
 - §5 の型・INV・`project.json` の形式は変えない。
+
+### §27.14.1 #78 実機切り分け用ベンチ（2027-01-01）
+
+本体の既定 backend を変える前に、独立した HTTPS ページで同一の
+`resolve → DomRenderer → compositeExportFrame` を計測する。
+ユーザーのプロジェクトや IndexedDB を参照せず、MemoryFs と生成 fixture のみ利用する。
+CPU / CPU-native / WebGL2 / WebGPU canvas / WebGPU readback / native-upload / direct
+を切り替え、warm-up を除いた frame の resolve、render/flush、composite、画素採取の時間、
+WebGPU/native の実績カウンタ、WebGL2 の増分、CPU Canvas API の読み戻し・PNG 化の観測値を JSON に保存する。
+画素採取は計測区間の外とし、CPU および CPU-native と比較する（maxAbs ≤3、mean ≤0.5）。
+要求 backend が未使用なら PASS とせず fallback/unsupported と明示する。
+解像度は 640×360 の smoke、1080p60、4K30 を選べる。調整 layer は別 fixture とし
+WebGPU 非対応の fallback を区別する。本体や本番 deploy に影響しない preview branch のみに配備する。
+これは A0/B2 の切り分け補助であり、動画 encode、全 effect、nested、実 GPU の速度合格は別途検証する。
+A0/C1 の境界計測として、通常の text layer に blur → raster mosaic を適用する fixture を追加する。
+既存2 fixture は維持し、Canvas2D putImageData の回数と入力バイト数も観測する。
+診断 readback を除外した frame 内 API 観測値であり、物理的な GPU 転送量ではない。
+CPU fixture の read/write が正数であることを回帰ゲートにし、C1 の前後比較基準とする。
+B2 切り分けでは URL の fixture/mode（CPU および CPU-native 基準は必ず実行）で対象を絞り、
+readback=1 の場合だけ native-upload/direct の出力選択を readback に固定する。全試験の既定条件は変更しない。
+差が閾値を超えた画素の comp-space bbox と実行設定も JSON に保存する。
+経路を絞った結果は全 mode の連続検証と別扱いにし、出力固定で差が消えても原因確定とはしない。
+
+### §27.14.2 #78 C1 — 同一 WebGL2 owner の resident layer seam（試験用）
+
+- capture 済み layer canvas と解決済み effect 列を synchronous な owner job に渡す。既存 GpuFilterRunner と同じ compositor の GlState を用い、GPU filter 未対応/無効、空/過大寸法、owner 使用中、context loss、上限超過では null を返す。別 GL context は作らない。
+- source は premultiplied RGBA8 / bottom-origin で一度 upload、全 ops は別 result FBO まで連続実行。結果 texture は runner scratch/accumulator から独立し、lease は owner を内部で検証する。生 GL/texture/framebuffer は公開しない。結果を release するまでは別 job や compositor frame が上書きしない。release は冪等、loss 後や旧 owner の lease は無効。
+- 初期 seam の resident allocation は owner ごと 64 MiB 上限（result の論理 byte、source/scratch は別）。C3 の全 cache 統合予算は未実装。GPU lock 内に await を持ち込まない。
+- 試験合成は comp-size premultiplied texture の normal blend（normal fast path / mixed accumulator）に限定、同一 owner を確認して直接 bind し再 upload しない。既存 DOM / export の dispatch・既定 backend は未変更。transform、overlay、generation guard、CPU fallback parity、実機速度は後続 C1/C2 gate。
+- 独立 browser probe で複数 lease の独立性、release、owner lock、別 frame 後の再利用、legacy GPU bridge との画素比較を検証。診断 readback は末尾だけ、最終出力以外の CPU pixel API はゼロを検査する。
+
+
+### §27.14.3 #78 C1b — generation guard と通常 layer の opt-in 接続
+
+- 各 entry の request token は同じ key に戻っても新世代を発行。root/entry identity、resource epoch、mode epoch を照合し、通常 layer の同一 pending key のみ coalesce する。調整は描画ごとに新世代（背面依存）。await 前後、cache put、表示、例外処理で古い依頼を落とす。legacy cache の内容契約は維持。
+- `globalThis.__mafterResidentLayer = true` の試験フラグで、通常 layer の raster section が mosaic のみの場合、pre/raster/baked post の全 list を同 owner GPU runner に委譲する。未対応 chain、owner busy/loss は従来経路。成功時は stable canvas snapshot を作り lease release、CPU buffer cache/visibility scan を通さない。post CSS が残る場合は従来の presentation を保持。source capture 自体は従来経路（PNG/DOM capture を含み得る）。黒/透明の判定差・高速再生・CPU reference parity・実機は後続検収、既定 OFF。
+
+### §27.14.4 #78 C1b — 検収用 stage / generation probe
+
+- 同一 source で blur のみ、mosaic のみ、blur→mosaic を CPU 参照/legacy GPU pre-filter bridge/同 owner resident output と比較する。透明 RGBA と不透明背景合成を別集計し、診断 readback は production counters と混ぜない。差の閾値は変更しない。
+- DomRenderer を実際に mount し、capture / cache / adjustment settle の await をテストだけで遅延させ、A→B→A・旧 job reject・entry/renderer dispose・export mode change を検査する。旧 job は present/clear/cache put しないこと、最新 job は flush 時に確定していることを検査。実際の高速再生の starvation 検収は別途必要。
+- 2027-01-01 提供された Maxwell 640×360 の normal layer A/B は maxAbs1 (3 frames)、read/write 0、adopted2/fallback0、p50 21.9→17.7ms。Work SwiftShader DIFF は別環境の診断として維持し、全体または4K性能への外挿は禁止。
+
+### §27.14.5 #78 C1b — resident Mosaic の CPU parity
+
+- 既存 GPU average shader は premultiplied RGB の近似サンプリング（従来 adjustment GPU 用）。通常 layer の正準 CPU blockAverage は straight RGBA の全 texel 平均・各 channel の整数丸め。前者を通常 layer に流用すると、特に透明な文字/図形で異なる絵になる。
+- resident job の `average` は専用の straight exact pass を選び、premultiplied RGBA8 から 8bit straight を復元→実際の block 全 texel（端部分を clamp）を集計→RGBA 各 channel を 8bit 丸め→premultiply して既存 blocks pass で展開する。初期対応 block ≤32、超過は null で legacy fallback。従来 GPU adjustment/bridge の average と既存 schema は変更しない。GPU blur と CSS blur の別差分は検収を継続、既定 OFF。
+- 同一 captured source の mosaic-only と GPU blur→CPU mosaic を正準参照にする。旧 approximate bridge との差は診断記録し、同じ式でないため今後の gate にはしない。旧 bridge の既存経路は別途 regression 維持。
+
+### §27.14.6 #78 C2a — resident 正常 layer の実座標での直接合成（試験用）
+
+- `__mafterResidentLayer=true` に加えて `__mafterResidentExport=true` を明示した export context のみ、stable overlay snapshot と同 owner result lease を保持する。新 request、overlay replacement/clear、entry removal、dispose で release。descriptor はその時点の不変 snapshot/位置/lease を持ち、別 render で lease が無効化されても snapshot から replay し、変更済み DOM を再 capture しない。
+- 初期 eligibility: full-resolution、normal blend、2D、host opacity 1、整数 XY translation のみ、post CSS filter/matte/adjustment/3D なし、最新完成 key と一致。周囲の非 normal layer は既存 mixed accumulator。WebGPU が有効な場合この op を使わず従来 dispatch (GL texture を WebGPU に渡さない)。
+- WebGL2 同 owner の texture を viewport で layer-local 位置から直接 bind/draw、clip は framebuffer viewport、次の draw 前に viewport 復元。無効/released/異 owner/busy/loss では stable snapshot を同一整数 XY に Canvas2D drawImage で replay。元ソース capture と stable snapshot は残る。完全GPU常駐と主張しない。回転/scale/subpixel/host opacity/resize/nested は後続。
+- Bench は同一 scene/frame の C1 stable snapshot 参照と C2 output を比較し、GPU direct draw 採用数、fallback 数、Canvas2D full pixel API/encode を独立記録。新世代による lease release、失効時 replay、混在 blend と clip を検証。既定 OFF、既存 render backend / schema 変更なし。
+
+### §27.14.7 #78 C2b — resident affine / opacity
+
+- 同 owner premultiplied texture を既存 WebGL2 quad shader に渡す。render target は下原点なので texel fetch の Y のみ反転。opacity を RGBA 全体に掛ける。整数 XY opacity1 は C2a のまま。
+- descriptor は不変 2D matrix / opacity / snapshot を持ち、失効時は同じ変換と globalAlpha で replay。非有限・縮退・3D・他 backend は従来経路。
+- 各 geometry の C1 参照との maxAbs≤3 / meanAbs≤0.5 parity gate を維持し、未検証または不一致の geometry は直接合成から除外する。初期対象は軸平行の等倍・拡大（反転可）・小数 XY・opacity。回転/shear/縮小は従来経路。既定 OFF。
+
+### §27.14.8 #78 C3 — nested result lease / aggregate retained budget
+
+- `__mafterResidentExport=true` + `__mafterResidentNested=true` の full-res WebGL2 export のみ、再帰合成必須の単一 precomp コンポーネントを同 owner texture へ確定し親へ直接渡す。初期対象は normal・整数 XY・opacity1・2D・matte/host effect なし、子背景は透明または不透明のみ（半透明は旧 clone 背景の二重描画と異なるため従来経路）。子 adjustment は CSS/SVG filter なし、mosaic block≤32 のみ。未対応は従来 capture。子→親の順で capture/合成を行い GL lock 中の再帰 capture を禁止。
+- 子 result は独立した premultiplied RGBA8 texture と immutable canvas snapshot。子/孫 lease は frame-local、成功・失敗の finally で release。失効時は snapshot replay、別 API への texture 移送禁止。既定 OFF。子内の素材 capture と snapshot は残る。
+- retained image/canvas/text および resident result を WebGL2/WebGPU 共通の 256 MiB 予算で管理（resident owner 上限64 MiBも維持）。確保前 reserve、失敗/release/lossで返却。保持済みの texture を実行中に追い出さず、予算超過は従来経路。見積もりは永続 texture の論理バイトのみ、scratch/driver overhead/CPU canvas は範囲外。
+- C3 bench は depth 1/2、siblings、unsupported fallback、budget/loss と frame-local cleanup、C1/C2 の既存 gate を確認する。
+
+### §27.14.9 #78 D1/D2/E1 — backend capability / codec end-to-end gate
+
+- adjustment の chain phase ごとに backend eligibility を共通関数で判定。WebGL2 は既存23 filter 型と mosaic raster、WebGPU の D1a filter 対応は §27.14.10、raster は mosaic のみ、unknown/plugin/unsupported は理由つき fallback。device/capability の確認は別。C1 exact mosaic block≤32、C3 狭い eligible geometry の制限を維持。WebGPU へ GL texture を渡さない。WGSL 新規 effect と matte/alpha の直接合成は実GPU parity gate 後の独立作業。
+- D2: preview bake の現行条件（processPixels/previewBakeRequired/full displacement/lens）を維持。GPU 実装の存在だけでは forced bake を解除しない。PixelSorter の stable sort / throughput proof が無ければ CPU Worker を維持。
+- A0 codec probe: 実 production exportComposition の非ゼロ range・fractional fps、Window / Worker / ordered multi-context、direct final surface on/off、resident fixture を計測。source frame 時刻 / duration、actual backend surface count、encoder queue peak / wait、Canvas API、wall、mux 後 frame count と decoded 内容を記録。診断 readback は計測外。mux の container timestamp 量子化と WebCodecs 入力 timestamp は別集計。codec unsupported は PASS としない。物理 HW encode の証明ではない。
+
+### §27.14.10 #78 D1a — WebGPU point/color and mask adjustment passes (opt-in)
+
+- WebGPU adjustment pre/post filters may use the shared `gpuFilterOps` parameter compiler for tint, posterize, scanlines, chromaSplit, linearWipe and angularWipe, subject to per-effect parity. Full-frame premultiplied rgba8unorm accumulator, top-origin fragment coordinates, scale=1; port the existing GL equations (including tint alpha and wipe feather/border), not a new visual effect. Pre → mosaic raster → post ordering remains unchanged; unsupported entire chain falls back. No new direct layer/matte, DOM or schema behavior.
+- One fullscreen ping-pong pass per operation, immutable per-submit uniform slot; reuse bounded slot pool only after submit. Disabled/zero effects remain no-op. No intermediate Canvas pixel APIs; final readback output permitted on software adapter. WebGPU flag stays opt-in; GL and CPU paths unchanged.
+- Gate: compare actual GL/WG adjustment output with opaque/transparent sources, repeated frames/slot rollover, mixed pre/mosaic/post ordering and unsupported fallback; production compositor dispatch must prove actual WebGPU use (not fallback). Preserve existing maxAbs≤3, mean≤0.5 for opaque fixtures; transparent compare both straight and premultiplied diagnostics and do not enable unverified effects.
+
+### §27.14.11 #78 D1b — bounded blur / gradient / spatial warp adjustment passes
+
+- D1a に加え、gradientMap、opticsCompensation、wave、ripple、blur（sigma ≤ 12 の full-res 版）を候補とする。GL と同じ shared op parameters / LUT / gaussian or box kernel / paired linear taps。blur は X→Y の 2 pass（端は透明、内部は clamp linear sampler）。warp は top-origin の同じ座標写像、画面外は透明、画面内は clamp linear。gradient は256段 LUT、straight luminance lookup と premultiplied 出力。
+- 既存 64B uniform header に最大1024B の read-only table を付け、pass ごとの submission slot を共有。小さい op は header のみ書く。table は gradient の packed RGB 又は blur の float tap pair。slot reuse は submit 後。大半径 blur（GL downsample/upscale）、未実装 effect、失敗 chain は従来経路。preview bake・matte・normal layer・既定 flag は不変。
+- D1a と同じ seam/production gate、透明 premultiplied と opaque maxAbs≤3 / mean≤0.5、repeat exact、実際の GPU pass 数、blur limit fallback を検証。未達 effect は capability に追加しない。
+
+### §27.14.12 #78 D1c — deterministic noise / packed LUT adjustment passes
+
+- Shared GL noise compiler (SVG Perlin 256×5 RG32F table, octave/stitch/seed/bias) and packed byte LUT for dither, displacement and strips. GPU shader implements existing GL equations, not a new RNG; frame and params are inputs, no time-dependent state. Candidate noiseGrain, turbulentDisplace, fastTurbulentDisplace, fastWave, fastRipple, ditherDissolve, mosaicLite, glitchSlice, pixelStretch, pixelSortLite.
+- Uniform slot table capacity 10240B + 64B header (within guaranteed 16KiB); write only used bytes (noise full float table, byte LUT packed four codes/word, prior gradient/blur unchanged). LUT overflow or unsupported chain retains GL fallback. No intermediate pixel readback, no normal-layer/matte/preview bake/default changes.
+- D1 seam/production parity gates unchanged; validate seeded noise, transparent/opaque, distinct LUT across submit rollover, actual dispatch, multi-stage displacement, no-op, unsupported. Only parity-verified types admitted; other candidates remain fallback.
+
+### §27.14.13 #78 D1d — multi-target downscale blur / Hyper Glow
+
+- Blur sigma ≤500 and Hyper Glow radius ≤200 (existing UI ranges) use shared GL kernel, downscale factor / padding, box reduction and bilinear transparent upsampling. Glow retains original accumulator, thresholds straight color, blurs premultiplied bright source, then screen-combines using existing GL formula. Larger/malformed unsupported work falls back; no preview/matte/normal-layer/default changes.
+- Complex pass plan uses original/output accumulators plus at most two full-size and two reduced scratch textures, 128MiB logical scratch cap, lazy allocation/reuse on matching dimensions. Submit before destroying/replacing scratch referenced by pending commands; release alongside frame targets on resize/dispose/loss. No src/dst feedback alias or GL/WG texture sharing. Reuse immutable uniform slots across submits, no intermediate pixel readback.
+- Existing D1 gate, test sigma across downscale boundary, large factors, soft/transparent edges, Glow small/large, mixed pre/raster/post, repeated size changes + slot rollover, actual backend and pass counts. Do not increase visual tolerance or enable failed cases.
+
+#### §27.14.14 D2a — stable WebGPU PixelSorter (opt-in)
+- Raster adjustment only; independent WebGPU/GL eligibility. Existing CPU stable 10-bit key, inclusive float32 mask, original order of ties, masked run boundaries, direction/reverse/mix and destination alpha are normative. PixelSortLite remains distinct.
+- One compute workgroup per line (128 lanes); power-of-two padding, parallel exclusive prefix maximum over out-of-mask indices, lexicographic bitonic sort by segment and packed key/index. Outside pixels occupy singleton segments; padded entries sort last. Ping-pong rgba8unorm accumulator, no intermediate pixel readback. O(L log² L) work per line, bounded workgroup storage 16KiB for 2048 or 32KiB for 4096 if adapter grants it; longer line falls back without tiling or clipping. Integer rational metric keys retain CPU double rounding exceptions; float32 mask and mix, max 1 byte mix tolerance.
+- Initial candidate admits only known opaque accumulators (opaque clear, source-over, Mosaic and PixelSorter). Any actual pre/post filter pass invalidates proof; unknown alpha/oversize/unsupported device falls back atomically to original CPU render. Identity is bypassed. Explicit experimental `__mafterWebGpuPixelSorter=true` in addition to compositor opt-ins: upstream 1-byte blend/capture differences can change sort order discontinuously; broad scene parity is still a gate. Lazy pipeline compile on first sorter use. Preview bake policy remains unchanged. No claim of physical GPU speed before measurements.
+- Browser regression compares CPU reference including all six metrics, both axes, boundary and tie cases, wide lines, repeated dispatch and fallback; actual composite path must report compute pass. No default flip.
+
+#### §27.14.15 D2b — alpha-aware PixelSorter and measured rollout gate
+- Existing opaque compute fast path unchanged. On explicit experimental sorter opt-in, unknown/partial alpha uses separate shader: recover canonical straight RGB bytes from premultiplied accumulator using a one-time 256×256 R8 lookup table calibrated against the browser's Canvas2D put/get conversion on synthetic data only (no project pixels). Validate all possible premultiplied byte/alpha pairs and reject conflicts/holes. Only one sorter per adjustment chain with no other pre/raster/post effects: CPU retains straight intermediate pixels across a chain whereas a premultiplied GPU accumulator would quantize them; earlier adjustment filters/mosaic also invalidate sortable input. Mixed chains replay CPU. Destination alpha stays in place; RGB mixed in straight byte space then integer premultiplied and stored. Zero alpha maps to zero RGB. No per-frame CPU pixel bridge. A failed calibration, allocation or compilation still atomically replays CPU.
+- Same upstream input precision caveat as D2a. Sorter frames bypass direct quad/text/element shortcuts in the compositor so both references use equivalent canvas capture (different antialiasing can change sort order). Independent direct CPU reference (including put/get quantisation), transparent/partial alpha and chained raster regression, exact destination alpha and premultiplied-byte parity required. Do not loosen opaque parity. Do not change live DOM preview/normal layer ownership or auto-bake solely due to shader availability.
+- Add full-frame resolution/adapter/output-mode/timing probe with CPU reference, warm and repeat samples, actual pass/adoption counters, and explicit fallback. Real preview gate remains separate (live DOM flush/presentation vs cached playback, not compositor-only timing). Do not default-enable or merge when physical evidence or parity is missing.
+
+#### §27.14.16 D1e/C1c — GPU track matte and normal-layer sorter snapshot (opt-in)
+- Track matte shared capture still uses original DOM/transform/perspective and immutable canvas snapshots. Experimental `__mafterWebGpuMatte=true` + WebGPU compositor flag: two straight texture uploads, RGBA8 alpha/luma (incl inverted) in one GPU pass, preserve fill straight RGB, quantize destination alpha before premultiply. Empty matte semantics unchanged. Stable canvas copy for DOM; no intermediate ImageData. Failed/busy/unsupported GPU replays same captured canvases in original CPU function; no recapture. Schedule capture after all layer entries are updated (including first frame); guard final destination mutation by unique request generation, including overlapping same-frame captures. No claim of GPU-only DOM capture.
+- Experimental `__mafterWebGpuLayerRaster=true` plus sorter + WebGPU opt-ins: normal-layer sorter-only raster chain with no pre filter or baked post filter uses same WebGPU adjustment shader on source canvas. Existing presentation post CSS and transform, generation/request key, stable snapshot and CPU fallback remain. No cross-API texture share; normal nested/unsupported mixed effects still unchanged. Preview cache policy remains conservative until measured actual DOM playback (not just GPU kernels). Keep same-source reference tests and real preview-vs-export checks.
+
+#### §27.14.17 D2c — experimental measured preview auto-bake trial
+- Existing automatic bake reason aggregation and precomp raster policy unchanged by default. Only explicit `__mafterGpuPreviewTrial=true` plus sorter/WebGPU flags allows a session-local trial for full-resolution simple solid/text compositions with exactly one enabled PixelSorter and no other effects/mattes/media/precomps. Normal sorter additionally requires normal-layer opt-in.
+- Before rendering, snapshot actual compositor dispatch/failure counters. After live render/flush and next animation-frame opportunity (foreground only), record distinct frame number and wall time. Require eight distinct successful samples within 15s, each ≤85% frame period, exactly one actual sorter dispatch, no GPU failure, same output mode; overlapping/stale/slow samples invalidate proof. Config revision/quality/proxy/work-area changes reset proof. This is an experimental live-render/paint-opportunity measure, **not CDP physical presentation proof**.
+- Only automatic activation at playback start may be deferred; user-enabled cache remains untouched. An invalidated trial during playback reactivates ordinary auto-cache; defaults remain conservative. Never use compositor-only benchmark or automatic shader support to bypass cache. Real screen parity/throughput still required before default rollout.
+
+#### §27.14.18 C3 — ネスト resident 結果の warm reuse（opt-in）
+- `__mafterResidentExport=true` + `__mafterResidentNested=true` に `__mafterResidentWarm=true` を追加したときだけ、子 comp の確定結果（同 owner texture + immutable snapshot）をフレーム間で温存する。key は DomRenderer インスタンス（owner）・comp id・comp object 同一性・子 frame・mode/resource/evaluator/context epoch・寸法・背景・perspective。どれか 1 つでも変われば再利用しない。comp 編集で object が差し替われば同一性も変わる。
+- 温存対象は子 DOM が frame/epoch の純関数と証明できるときだけ（`resourcesReady` かつ子 subtree に `video,iframe,audio,canvas` が無い）。hit では capture（PNG encode を含む）を行わず同 owner の lease を直接 bind する。既存の eligibility（normal/整数 XY/opacity1 ホスト、子調整は mosaic block≤32 のみ等）は変わらない。
+- 予算: entry は texture + snapshot の論理 byte で上限 32 MiB（既定・`__mafterResidentWarmLimitBytes` は試験用上書き）。put は同じ comp の旧世代 entry を無効化し、上限超過は pin されていない LRU entry から追い出す。フレーム使用中の entry は pin され追い出さない（stale になった pinned entry は unpin 後に破棄）。実行中の lease は追い出さない。収まらない新結果は従来どおり frame-local で即 release。
+- 失効: renderer の dispose で owner の entry を破棄して予算を返す。context loss / release で lease が死んだ entry は使わず作り直す。draw 不能時の replay は従来どおり snapshot。WebGPU backend では使わない。既定 OFF。
+- Gate: warm-repeat（同一 frame 2 回目で prepared=1 / reused=1、CPU Canvas API・encode 0、参照との parity、dispose で予算復帰）、warm-frame（frame 変化は miss、旧世代は破棄）、warm-epoch（epoch 変化は miss）、warm-evict（上限で LRU 追い出し、予算復帰）。物理 GPU の速度・転送量・実機 preview parity は別途検証する。
+
+#### §27.14.19 E1 — export media readiness and bounded audio work
+- Keep deterministic pause/seek and frame-center mapping; do not start real-time playback or overwrite a current capture with decode-ahead. Event/timer waits must remove unused listeners, presentation callbacks must be cancelled on timeout or superseded seek, and zero/expired budgets must not register a new callback. No new stale-frame acceptance rule.
+- Audio mix only reads sources intersecting the requested half-open range. Per export mix, reuse decoded original-source buffers by canonical path (including failed decode), never across exports; same OfflineAudioContext sample rate and independent source/gain/fade schedule per clip. Skip zero-length segments. Cancel between reads/decode/render, without swallowing export cancellation. OfflineAudioContext already-rendering work cannot be interrupted by this API. No new global cache.
+- AudioEncoder shares bounded input backpressure (max 8 queued chunks), closes every AudioData and encoder on all exits, propagates asynchronous encoder errors/abort, and preserves exact sample-offset timestamps and existing best-effort audio policy on non-abort codec failure. No audio overlap default change; no hardware throughput claim. Preview/player audio playback is unaffected.
+- Unit tests cover repeated asset decoding, disjoint range, queue, error/abort cleanup and readiness listeners; browser codec probe uses generated non-music signal and checks decoded sample/timing behavior. E2 requires measured end-to-end improvement; no unconditional multi-producer rollout.
+
+#### §27.14.20 D2/F — visual sorter inspection gate
+- Keep exact-byte diagnostic independent from visual assessment. For representative structured opaque/translucent frames show unsorted input, canonical CPU and WebGPU output side-by-side on a neutral background, report alpha consistency, spatial mean/large-difference fraction, effect change from input, and repeat-frame stability. Numerical diagnostics and human visual inspection are not a replacement for each other. Do not convert prior random-alpha exact failures into PASS or enable by default. Separate experimental `__mafterWebGpuMixedSorter=true` permits supported mixed pre/raster/post adjustment chains using premultiplied intermediates; this may change sort ordering due to quantization. Strict flag-off behavior stays unchanged. Auto-preview trial explicitly excludes mixed mode and 3D layers. Unsupported CSS/effect/device/calibration remains atomic fallback. Mixed mode is for visual comparison, not certified parity.
+- Editor QA entry point: explicit URL `?gpu78=strict` / `?gpu78=visual` enables the experimental WebGPU compositor, sorter, matte, normal-layer sorter and GPU filters for that document only. Visual additionally enables mixed adjustment chains; default (no query), project schema, player, and preview bake policy remain unchanged. Optional `&gpu78output=readback` forces diagnostic readback.
+- Physical Windows reports issue78-v4 (11)/(13) exhibit 8 alpha exact failures, stable output and unchanged alpha, with up to 2 input-byte difference before sorting; (12) matte/production 8/8 PASS. Treat visual integrity and reproducibility as separate acceptance evidence; expose actual dispatch and adapter when available.
 
 ### §27.13 Live / Raster 調整レイヤー — 実装作業分解（確定 2026-06-20）
 

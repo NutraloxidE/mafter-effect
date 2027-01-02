@@ -24,6 +24,9 @@ import { collectFootageAudioSources, scheduleGainAutomation } from "./footageAud
 import { collectFadeClips, computeFadeSuppression, fadeSec, isAutoFadeEnabled, scheduleDeclickRamps } from "./footageAutoFade";
 import { resolveFootageAudioPath } from "./footagePlayback";
 import { resolveExportVideoEncode } from "./exportVideoEncode";
+import { observeExportInput, recordExportEncode } from "./exportEncodeTelemetry";
+import { videoFrameTiming, mp4MuxFrameRate } from "./videoFrameTiming";
+import { audioClipIntersects, ExportAudioSourceCache } from "./exportAudioSources";
 import { waitForEncoderQueueAtMost } from "./encoderBackpressure";
 import { releaseWebGl2RetainedSources } from "./compositor/WebGL2Compositor";
 import {
@@ -303,7 +306,7 @@ export async function exportComposition(
       return { blob, format: "png-seq" };
     } else {
       // Source metadata is synchronous; the opt-in path may overlap decode/mix with deterministic video rendering.
-      let audioTask = createAudioMixTask(project, tlComp, startFrame, endFrame, config.fps, fs);
+      let audioTask = createAudioMixTask(project, tlComp, startFrame, endFrame, config.fps, fs, signal);
       if (!isAudioMixOverlapEnabled() && audioTask.hasAudioSources) {
         const audioMix = await audioTask.promise;
         audioTask = { hasAudioSources: audioMix !== null, promise: Promise.resolve(audioMix) };
@@ -352,13 +355,22 @@ async function renderContextFrameCanvas(
   frame: number,
   nw: number, nh: number, w: number, h: number, bg: string,
   options: ExportCompositeOptions,
+  onRendered?: () => void,
 ): Promise<HTMLCanvasElement> {
+  const t0=performance.now();
   renderer.renderFrame(resolve(comp, frame, { expressions: evaluator }), frame);
+  onRendered?.();
+  const t1=performance.now();
   // レイヤ直付け raster の完了のみ待つ。調整合成は compositeExportFrame が行う。
   await renderer.flushRasterEffects();
+  const t2=performance.now();
   await renderer.flushVideoFrames();
+  const t3=performance.now();
   await nextTick();
-  return compositeExportFrame(renderer, nw, nh, w, h, bg, options);
+  const t4=performance.now();
+  const canvas=await compositeExportFrame(renderer, nw, nh, w, h, bg, options);
+  recordExportEncode({kind:"stage",frame,renderMs:t1-t0,rasterMs:t2-t1,mediaMs:t3-t2,yieldMs:t4-t3,compositeMs:performance.now()-t4});
+  return canvas;
 }
 
 /** multi-context 経路の frame 描画数を bench 用に記録する。 */
@@ -609,20 +621,25 @@ async function runMp4(
 ): Promise<Blob> {
   if (!hasAudio && isWorkerVideoExportEnabled()) {
     const workerEncode = resolveExportVideoEncode(config);
-    return await runWorkerVideo(
-      "mp4", comp, renderer, evaluator, startFrame, totalFrames, nw, nh, w, h, fps, bg, false,
-      {
-        codec: avcCodecString(w, h, fps), width: w, height: h,
-        bitrate: workerEncode.bitrate, framerate: fps,
-        ...(workerEncode.latencyMode ? { latencyMode: workerEncode.latencyMode } : {}),
-      },
-      onProgress, signal,
-    );
+    try {
+      return await runWorkerVideo(
+        "mp4", comp, renderer, evaluator, startFrame, totalFrames, nw, nh, w, h, fps, bg, false,
+        {
+          codec: avcCodecString(w, h, fps), width: w, height: h,
+          bitrate: workerEncode.bitrate, framerate: fps,
+          ...(workerEncode.latencyMode ? { latencyMode: workerEncode.latencyMode } : {}),
+        },
+        onProgress, signal,
+      );
+    } catch (error) {
+      checkAbort(signal);
+      onProgress({phase:"render",frame:0,totalFrames,message:"Worker video export failed; retrying Window encoder: "+String(error)});
+    }
   }
   const target = new Mp4Target();
   const muxer = new Mp4Muxer({
     target,
-    video: { codec: "avc", width: w, height: h, frameRate: fps },
+    video: { codec: "avc", width: w, height: h, ...mp4MuxFrameRate(fps) },
     ...(hasAudio ? {
       audio: { codec: "aac", numberOfChannels: 2, sampleRate: 48000 },
     } : {}),
@@ -658,6 +675,7 @@ async function runMp4(
       try {
         await encodeAudioToMuxer(audioMix, (chunk, meta) => muxer.addAudioChunk(chunk, meta ?? undefined), "mp4a.40.2", config.audioBitrate, signal);
       } catch {
+        checkAbort(signal);
         // 音声 encode 失敗時も映像だけは書き出す（PNG-seq フォールバックは避ける）
       }
     }
@@ -690,15 +708,20 @@ async function runWebm(
 ): Promise<Blob> {
   if (!hasAudio && !config.alpha && isWorkerVideoExportEnabled()) {
     const workerEncode = resolveExportVideoEncode(config);
-    return await runWorkerVideo(
-      "webm", comp, renderer, evaluator, startFrame, totalFrames, nw, nh, w, h, fps, bg, false,
-      {
-        codec: "vp09.00.10.08", width: w, height: h,
-        bitrate: workerEncode.bitrate, framerate: fps, alpha: "discard",
-        ...(workerEncode.latencyMode ? { latencyMode: workerEncode.latencyMode } : {}),
-      },
-      onProgress, signal,
-    );
+    try {
+      return await runWorkerVideo(
+        "webm", comp, renderer, evaluator, startFrame, totalFrames, nw, nh, w, h, fps, bg, false,
+        {
+          codec: "vp09.00.10.08", width: w, height: h,
+          bitrate: workerEncode.bitrate, framerate: fps, alpha: "discard",
+          ...(workerEncode.latencyMode ? { latencyMode: workerEncode.latencyMode } : {}),
+        },
+        onProgress, signal,
+      );
+    } catch (error) {
+      checkAbort(signal);
+      onProgress({phase:"render",frame:0,totalFrames,message:"Worker video export failed; retrying Window encoder: "+String(error)});
+    }
   }
   const target = new WebmTarget();
   const muxer = new WebmMuxer({
@@ -737,6 +760,7 @@ async function runWebm(
       try {
         await encodeAudioToMuxer(audioMix, (chunk, meta) => muxer.addAudioChunk(chunk, meta ?? undefined), "opus", config.audioBitrate, signal);
       } catch {
+        checkAbort(signal);
         // 音声 encode 失敗時も映像だけは書き出す
       }
     }
@@ -767,18 +791,12 @@ async function runWorkerVideo(
   signal?: AbortSignal,
 ): Promise<Blob> {
   const session = await createWorkerVideoExportSession({ format, width: w, height: h, fps, alpha, encoderConfig }, signal);
-  const usDuration = Math.round(1_000_000 / fps);
   try {
     for (let fi = 0; fi < totalFrames; fi++) {
       checkAbort(signal);
       throwIfWebGpuDeferredFailed();
       const frame = startFrame + fi;
-      renderer.renderFrame(resolve(comp, frame, { expressions: evaluator }), frame);
-      onProgress({ phase: "render", frame: fi, totalFrames, message: `Rendering frame ${fi + 1}/${totalFrames}` });
-      await renderer.flushRasterEffects();
-      await renderer.flushVideoFrames();
-      await nextTick();
-      const canvas = await compositeExportFrame(renderer, nw, nh, w, h, bg, {
+      const canvas = await renderContextFrameCanvas(renderer,comp,evaluator,frame,nw,nh,w,h,bg,{
         enableGpuCompositor: !alpha,
         directGpuSurface: !alpha && isGpuDirectSurfaceEnabled(),
         cacheStaticLayerCaptures: isStaticLayerCaptureCacheEnabled(),
@@ -786,11 +804,9 @@ async function runWorkerVideo(
         directSolidCaptures: !alpha && isDirectSolidCaptureEnabled(),
         directImageCaptures: !alpha && isDirectImageCaptureEnabled(),
         directTextCaptures: !alpha,
-      });
-      const videoFrame = new VideoFrame(canvas, {
-        timestamp: fi * usDuration,
-        duration: usDuration,
-      });
+      },()=>onProgress({phase:"render",frame:fi,totalFrames,message:`Rendering frame ${fi+1}/${totalFrames}`}));
+      const videoFrame = new VideoFrame(canvas, videoFrameTiming(fi,fps));
+      observeExportInput(canvas,videoFrame,fi,"worker");
       await session.encode(videoFrame, fi, fi === 0 || fi % 30 === 0, signal);
     }
     const result = await session.finish(signal);
@@ -821,17 +837,18 @@ async function encodeVideoFrames(
   signal?: AbortSignal,
 ) {
   const { encoder, stats } = videoEncoder;
-  const usDuration = Math.round(1_000_000 / fps);
 
   // frame 昇順に encoder へ渡す consumer（timestamp / keyframe は fi のみで決まるので順序が正）。
   const encodeInOrder = async (fi: number, canvas: HTMLCanvasElement): Promise<void> => {
     if (stats.error) throw stats.error;
     if (encoder.state === "closed") throw new Error("VideoEncoder closed unexpectedly");
-    const vf = new VideoFrame(canvas, { timestamp: fi * usDuration, duration: usDuration });
+    const vf = new VideoFrame(canvas, videoFrameTiming(fi,fps));
+    observeExportInput(canvas,vf,fi,"window");
     // キーフレーム: 先頭 + 30 フレームごと
-    encoder.encode(vf, { keyFrame: fi === 0 || fi % 30 === 0 });
-    vf.close();
+    try { encoder.encode(vf, { keyFrame: fi === 0 || fi % 30 === 0 }); } finally { vf.close(); }
+    const depth=encoder.encodeQueueSize, t=performance.now();
     await waitForEncoderQueueAtMost(encoder, 6, signal);
+    recordExportEncode({kind:"queue",sink:"window",depth,waitMs:performance.now()-t});
   };
 
   if (extraRenderers.length > 0) {
@@ -863,15 +880,7 @@ async function encodeVideoFrames(
     }
 
     const frame = startFrame + fi;
-    renderer.renderFrame(resolve(comp, frame, { expressions: evaluator }), frame);
-    onProgress({ phase: "render", frame: fi, totalFrames, message: `Rendering frame ${fi + 1}/${totalFrames}` });
-
-    // レイヤ直付け raster の完了のみ待つ。調整合成は compositeExportFrame が行う。
-    await renderer.flushRasterEffects();
-    await renderer.flushVideoFrames();
-    await nextTick();
-
-    const canvas = await compositeExportFrame(renderer, nw, nh, w, h, bg, {
+    const canvas = await renderContextFrameCanvas(renderer,comp,evaluator,frame,nw,nh,w,h,bg,{
       enableGpuCompositor,
       directGpuSurface,
       cacheStaticLayerCaptures: isStaticLayerCaptureCacheEnabled(),
@@ -879,16 +888,14 @@ async function encodeVideoFrames(
       directSolidCaptures: enableGpuCompositor && isDirectSolidCaptureEnabled(),
       directImageCaptures: enableGpuCompositor && isDirectImageCaptureEnabled(),
       directTextCaptures: enableGpuCompositor,
-    });
-    const vf = new VideoFrame(canvas, {
-      timestamp: fi * usDuration,
-      duration: usDuration,
-    });
+    },()=>onProgress({phase:"render",frame:fi,totalFrames,message:`Rendering frame ${fi+1}/${totalFrames}`}));
+    const vf = new VideoFrame(canvas, videoFrameTiming(fi,fps));
+    observeExportInput(canvas,vf,fi,"window");
     // キーフレーム: 先頭 + 30 フレームごと
-    encoder.encode(vf, { keyFrame: fi === 0 || fi % 30 === 0 });
-    vf.close();
-
+    try { encoder.encode(vf, { keyFrame: fi === 0 || fi % 30 === 0 }); } finally { vf.close(); }
+    const depth=encoder.encodeQueueSize, t=performance.now();
     await waitForEncoderQueueAtMost(encoder, 6, signal);
+    recordExportEncode({kind:"queue",sink:"window",depth,waitMs:performance.now()-t});
   }
 }
 
@@ -917,14 +924,15 @@ function createAudioMixTask(
   endFrame: number,
   fps: number,
   fs: FileSystem,
+  signal?: AbortSignal,
 ): AudioMixTask {
   const resolveComp = (compId: string): TimelineComposition | undefined => {
     const candidate = project.compositions.find((composition) => composition.id === compId);
     return candidate && candidate.kind === "timeline" ? candidate : undefined;
   };
-  const mixSources = collectFootageAudioSources(comp, resolveComp);
+  const mixSources = collectFootageAudioSources(comp, resolveComp).filter(s=>audioClipIntersects(s.inPoint,s.outPoint,startFrame,endFrame));
   if (mixSources.length === 0) return { hasAudioSources: false, promise: Promise.resolve(null) };
-  const promise = buildAudioMix(project, comp, startFrame, endFrame, fps, fs, mixSources);
+  const promise = buildAudioMix(project, comp, startFrame, endFrame, fps, fs, mixSources, signal);
   void promise.catch(() => { /* consumed after video encode */ });
   return { hasAudioSources: true, promise };
 }
@@ -938,6 +946,7 @@ async function buildAudioMix(
   fps: number,
   fs: FileSystem,
   mixSources: ReturnType<typeof collectFootageAudioSources>,
+  signal?: AbortSignal,
 ): Promise<AudioMixResult | null> {
   if (typeof OfflineAudioContext === "undefined") return null;
 
@@ -951,8 +960,20 @@ async function buildAudioMix(
   const sampleRate = 48000;
   const offCtx = new OfflineAudioContext(2, Math.ceil(durationSec * sampleRate), sampleRate);
 
+  const decodedSources = new ExportAudioSourceCache<AudioBuffer>(async path => {
+    checkAbort(signal);
+    try {
+      const data = await fs.read(path);
+      checkAbort(signal);
+      const sliced = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+      const result = await offCtx.decodeAudioData(sliced as ArrayBuffer);
+      checkAbort(signal);
+      return result;
+    } catch { checkAbort(signal); return null; }
+  });
   let anyLoaded = false;
   for (const { obj, assetId, inPoint, outPoint, trimStart, gainProp, componentType } of mixSources) {
+    checkAbort(signal);
     const asset = project.assets.find((a) => a.id === assetId);
     if (!asset) continue;
 
@@ -961,19 +982,9 @@ async function buildAudioMix(
     const audioPath = resolveFootageAudioPath(asset);
     if (!audioPath) continue;
 
-    let data: Uint8Array;
-    try {
-      data = await fs.read(audioPath);
-    } catch { continue; }
-
-    let decoded: AudioBuffer;
-    try {
-      const sliced = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-      decoded = await offCtx.decodeAudioData(sliced as ArrayBuffer);
-    } catch {
-      // 無音動画・非対応コンテナは best-effort でスキップ（§11.4）。
-      continue;
-    }
+    const decoded = await decodedSources.get(audioPath);
+    checkAbort(signal);
+    if (!decoded) continue;
 
     const objStartSec = Math.max(0, (inPoint - startFrame) / fps);
     const trimStartSec = trimStart / fps;
@@ -982,6 +993,8 @@ async function buildAudioMix(
     const alreadyElapsedSec = Math.max(0, (startFrame - inPoint) / fps);
     const effectiveTrimSec = trimStartSec + alreadyElapsedSec;
 
+    const outDuration = Math.min(decoded.duration - effectiveTrimSec, (outPoint - Math.max(inPoint,startFrame)) / fps);
+    if(outDuration<=0) continue;
     const src = offCtx.createBufferSource();
     src.buffer = decoded;
     const gainNode = offCtx.createGain();
@@ -993,10 +1006,6 @@ async function buildAudioMix(
       exportEndFrame: endFrame,
     });
 
-    const outDuration = Math.min(
-      decoded.duration - effectiveTrimSec,
-      (outPoint - Math.max(inPoint, startFrame)) / fps,
-    );
     // §11.5.2 declick: ユーザー gain 自動化とは別の fadeGain を直列に挿し、サンプル精度のフェードを打つ。
     // preview（PreviewAudioClock）と同一の長さ・抑制で INV-2 を保つ。
     const fadeComp = obj.components.find((c) => c.type === componentType);
@@ -1018,7 +1027,9 @@ async function buildAudioMix(
 
   if (!anyLoaded) return null;
 
+  checkAbort(signal);
   const rendered = await offCtx.startRendering();
+  checkAbort(signal);
   return { buffer: rendered, sampleRate: rendered.sampleRate, numberOfChannels: rendered.numberOfChannels };
 }
 
@@ -1032,45 +1043,60 @@ export async function encodeAudioToMuxer(
 ): Promise<void> {
   if (typeof AudioEncoder === "undefined") return;
 
-  const encoder = new AudioEncoder({
-    output: (chunk, meta) => addChunk(chunk, meta ?? undefined),
-    error: (e) => { throw e; },
-  });
-  encoder.configure({
-    codec,
-    numberOfChannels: mix.numberOfChannels,
-    sampleRate: mix.sampleRate,
-    bitrate: resolveAudioBitrate(bitrate),
-  });
-
-  const buf = mix.buffer;
-  const chunkSize = 1024;
-  const totalSamples = buf.length;
-
-  for (let offset = 0; offset < totalSamples; offset += chunkSize) {
-    checkAbort(signal);
-    const end = Math.min(offset + chunkSize, totalSamples);
-    const frames = end - offset;
-    const interleaved = new Float32Array(frames * mix.numberOfChannels);
-    for (let ch = 0; ch < mix.numberOfChannels; ch++) {
-      const chData = buf.getChannelData(ch);
-      for (let i = 0; i < frames; i++) {
-        interleaved[ch + i * mix.numberOfChannels] = chData[offset + i] ?? 0;
-      }
-    }
-    const audioData = new AudioData({
-      format: "f32",
-      sampleRate: mix.sampleRate,
-      numberOfChannels: mix.numberOfChannels,
-      numberOfFrames: frames,
-      timestamp: Math.round((offset / mix.sampleRate) * 1_000_000),
-      data: interleaved,
+  checkAbort(signal);
+  let failure: unknown;
+  // Wake the queue/flush wait immediately on asynchronous codec or mux callback error.
+  const controller = new AbortController();
+  const fail = (error: unknown) => {
+    failure ??= error;
+    controller.abort(failure);
+  };
+  const onAbort = () => controller.abort(signal?.reason ?? new DOMException("Export aborted","AbortError"));
+  signal?.addEventListener("abort",onAbort,{once:true});
+  let encoder: AudioEncoder | undefined;
+  try {
+    encoder = new AudioEncoder({
+      output: (chunk,meta) => { try { addChunk(chunk,meta ?? undefined); } catch(error) { fail(error); } },
+      error: fail,
     });
-    encoder.encode(audioData);
-    audioData.close();
+    encoder.configure({
+      codec, numberOfChannels: mix.numberOfChannels, sampleRate: mix.sampleRate,
+      bitrate: resolveAudioBitrate(bitrate),
+    });
+    const buf = mix.buffer;
+    const channels = Array.from({length:mix.numberOfChannels},(_,i)=>buf.getChannelData(i));
+    for (let offset=0;offset<buf.length;offset+=1024) {
+      checkAbort(signal);
+      if(failure) throw failure;
+      await waitForEncoderQueueAtMost(encoder,7,controller.signal);
+      checkAbort(signal);
+      if(failure) throw failure;
+      const frames = Math.min(1024,buf.length-offset);
+      const interleaved = new Float32Array(frames*mix.numberOfChannels);
+      for(let ch=0;ch<channels.length;ch++) for(let i=0;i<frames;i++)
+        interleaved[ch+i*channels.length]=channels[ch]![offset+i] ?? 0;
+      const audioData = new AudioData({
+        format:"f32",sampleRate:mix.sampleRate,numberOfChannels:mix.numberOfChannels,
+        numberOfFrames:frames,timestamp:Math.round(offset/mix.sampleRate*1_000_000),data:interleaved,
+      });
+      try { encoder.encode(audioData); } finally { audioData.close(); }
+    }
+    // Abort/error also interrupts flush even if the codec never resolves it.
+    await new Promise<void>((resolve,reject)=>{
+      const cleanup=()=>{ clearTimeout(timer);controller.signal.removeEventListener("abort",abort); };
+      const abort=()=>{ cleanup();reject(controller.signal.reason); };
+      const timer=setTimeout(()=>{ cleanup();reject(new Error("AudioEncoder flush timed out")); },15_000);
+      controller.signal.addEventListener("abort",abort,{once:true});
+      if(controller.signal.aborted) { abort();return; }
+      try { void encoder!.flush().then(()=>{cleanup();resolve();},error=>{cleanup();reject(error);}); }
+      catch(error) { cleanup();reject(error); }
+    });
+    if(failure) throw failure;
+    checkAbort(signal);
+  } finally {
+    signal?.removeEventListener("abort",onAbort);
+    if(encoder && encoder.state!=="closed") encoder.close();
   }
-
-  await encoder.flush();
 }
 
 /** ExportConfig.audioBitrate を有効域に収める（未指定 = 192k）。 */

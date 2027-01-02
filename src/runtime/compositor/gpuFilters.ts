@@ -55,7 +55,7 @@ export type GpuFilterOp =
   | { kind: "chroma"; dx: number; dy: number; screen: boolean; subpixel?: boolean }
   | { kind: "gradient"; amount: number; table: { r: string; g: string; b: string } }
   | { kind: "mosaic"; block: number }
-  | { kind: "average"; block: number }
+  | { kind: "average"; block: number; straightExact?: boolean }
   | { kind: "glow"; slope: number; intercept: number; sigma: number; intensity: number; tint: RGBA }
   /** 1 軸だけに依存する変位。`shift` は変位の後に全体をずらす整数 px。`scale` は描画先の縮尺（元の 1px が何 px か）。 */
   | { kind: "displace"; map: DisplaceCodes; codeAxis: "x" | "y"; moveAxis: "x" | "y"; shift: number; scale: number }
@@ -77,9 +77,9 @@ export const GPU_FILTER_EFFECTS: ReadonlySet<string> = new Set([
 ]);
 
 /** これを超える blur は縮小してから掛ける（1 画素あたりの読み出し数を抑える）。 */
-const MAX_FULL_RES_SIGMA = 12;
+export const MAX_FULL_RES_SIGMA = 12;
 /** Chrome の box 近似は sigma 2 以上。それ未満は gauss。 */
-const BOX_MIN_SIGMA = 2;
+export const BOX_MIN_SIGMA = 2;
 
 const num = (v: unknown, fallback: number): number =>
   typeof v === "number" && Number.isFinite(v) ? v : fallback;
@@ -565,7 +565,7 @@ export class GpuFilterRunner {
         });
       case "average": {
         const uniforms: SetUniforms = (loc) => gl.uniform1f(loc("uBlock"), op.block);
-        const small = this.pass("average", src, null, uniforms, null, Math.ceil(src.w / op.block), Math.ceil(src.h / op.block));
+        const small = this.pass(op.straightExact ? "averageStraight" : "average", src, null, uniforms, null, Math.ceil(src.w / op.block), Math.ceil(src.h / op.block));
         return this.pass("blocks", small, out, uniforms, null, src.w, src.h);
       }
       case "pass":

@@ -1,3 +1,5 @@
+import { GpuPreviewTrial, sorterTrialEligible, type GpuPreviewSample } from "./gpuPreviewTrial";
+import { getWebGpuCompositorStats } from "../runtime/compositor/WebGpuCompositor";
 import { buildCompFrameCacheKey, compFrameCachePrefix } from "../cache/compFrameKey";
 import { FrameCacheQueue } from "../cache/frameCacheQueue";
 import type { TieredCacheStore } from "../cache/types";
@@ -44,6 +46,8 @@ export class RamPreviewController {
   private config: RamPreviewConfig | null = null;
   private settings: PreviewCacheSettings;
   private detector = new RealtimeDetector();
+  private gpuTrial=new GpuPreviewTrial();
+  private gpuTrialDeferred=false;
   private captureCtx: CompFrameCaptureContext | null = null;
   private captureCtxKey = "";
   private buildProgress = 0;
@@ -95,6 +99,7 @@ export class RamPreviewController {
   updateConfig(config: RamPreviewConfig | null, workArea?: WorkArea): void {
     if (!config) {
       this.config = null;
+      this.gpuTrial.reset();this.gpuTrialDeferred=false;
       this.abortBuild();
       this.revokeBlobUrls();
       return;
@@ -121,6 +126,9 @@ export class RamPreviewController {
       this.abortBuild();
     }
 
+    if (compChanged || qualityChanged || proxyChanged || revisionChanged || workAreaChanged) {
+      this.gpuTrial.reset();
+    }
     if (compChanged || qualityChanged || proxyChanged) {
       this.detector.reset();
     }
@@ -156,6 +164,33 @@ export class RamPreviewController {
 
   isAutoCacheSession(): boolean {
     return this.autoCacheSession;
+  }
+
+  private gpuTrialEligible():boolean{
+    return !!this.config&&typeof document!=="undefined"&&document.visibilityState==="visible"
+      &&sorterTrialEligible(this.config.comp,this.config.proxy,globalThis as Parameters<typeof sorterTrialEligible>[2]);
+  }
+  beginGpuPreviewSample(frame:number):GpuPreviewSample|null{
+    if(!this.gpuTrialEligible())return null;
+    return this.gpuTrial.begin(frame,performance.now(),getWebGpuCompositorStats());
+  }
+  /** Called at the next foreground paint opportunity after a completed live render. */
+  finishGpuPreviewSample(sample:GpuPreviewSample|null,valid:boolean):boolean{
+    if(!this.config)return false;
+    if(!sample){
+      if(this.gpuTrialDeferred&&!this.gpuTrialEligible()){this.gpuTrialDeferred=false;return true;}
+      return false;
+    }
+    const eligible=this.gpuTrialEligible(),stats=getWebGpuCompositorStats(),now=performance.now();
+    this.gpuTrial.finish(sample,now,stats,this.config.comp.fps,valid&&eligible);
+    if(this.gpuTrialDeferred&&(!eligible||!this.gpuTrial.ready(now,stats.output))){
+      this.gpuTrialDeferred=false;return true;
+    }
+    return false;
+  }
+  deferAutomaticGpuBake():boolean{
+    const ok=this.gpuTrialEligible()&&this.gpuTrial.ready(performance.now(),getWebGpuCompositorStats().output);
+    this.gpuTrialDeferred=ok;return ok;
   }
 
   recordLiveRenderMs(ms: number): void {

@@ -1,3 +1,4 @@
+import { recordExportEncode } from "./exportEncodeTelemetry";
 import type { WorkerVideoInit, WorkerVideoRequest, WorkerVideoResponse } from "./workerVideoExportProtocol";
 
 const MAX_IN_FLIGHT_FRAMES = 3;
@@ -13,6 +14,14 @@ export interface WorkerVideoExportSession {
   abort(): void;
 }
 
+function deferred<T>() {
+  let resolve!: (value:T)=>void, reject!: (error:unknown)=>void;
+  const promise = new Promise<T>((res,rej)=>{resolve=res;reject=rej;});
+  // A worker can reject an ack before the producer reaches its next capacity barrier.
+  void promise.catch(()=>undefined);
+  return {promise,resolve,reject};
+}
+
 export async function createWorkerVideoExportSession(
   init: Omit<WorkerVideoInit, "type">,
   signal?: AbortSignal,
@@ -20,103 +29,83 @@ export async function createWorkerVideoExportSession(
   const worker = new Worker(new URL("./workers/videoExport.worker.ts", import.meta.url), { type: "module" });
   let terminalError: Error | null = null;
   let closed = false;
-  let inFlight = 0;
-  const capacityWaiters: Array<() => void> = [];
-  const frameWaiters = new Map<number, { resolve: () => void; reject: (error: Error) => void }>();
-  let readyResolve!: () => void;
-  let readyReject!: (error: Error) => void;
-  const ready = new Promise<void>((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
-  let finishResolve!: (result: { buffer: ArrayBuffer; mimeType: string }) => void;
-  let finishReject!: (error: Error) => void;
-  const finished = new Promise<{ buffer: ArrayBuffer; mimeType: string }>((resolve, reject) => {
-    finishResolve = resolve;
-    finishReject = reject;
-  });
-  void finished.catch(() => { /* consumed by finish when initialization succeeds */ });
-
-  const wakeCapacity = () => {
-    while (inFlight < MAX_IN_FLIGHT_FRAMES && capacityWaiters.length > 0) capacityWaiters.shift()?.();
+  const pending = new Map<number,ReturnType<typeof deferred<void>>>();
+  const ready = deferred<void>();
+  const finished = deferred<{buffer:ArrayBuffer;mimeType:string}>();
+  const abortError = () => new DOMException("Export aborted","AbortError");
+  const cleanup = () => { signal?.removeEventListener("abort",abort); worker.terminate(); };
+  const fail = (error:Error) => {
+    if (closed) return;
+    terminalError=error;closed=true;
+    ready.reject(error);finished.reject(error);
+    for (const ack of pending.values()) ack.reject(error);
+    pending.clear();
+    cleanup();
   };
-  const fail = (error: Error) => {
-    if (terminalError) return;
-    terminalError = error;
-    readyReject(error);
-    finishReject(error);
-    for (const waiter of frameWaiters.values()) waiter.reject(error);
-    frameWaiters.clear();
-    inFlight = 0;
-    wakeCapacity();
-  };
-  worker.onmessage = (event: MessageEvent<WorkerVideoResponse>) => {
-    const message = event.data;
-    if (message.type === "ready") readyResolve();
-    else if (message.type === "frame-done") {
-      const waiter = frameWaiters.get(message.id);
-      if (waiter) {
-        frameWaiters.delete(message.id);
-        inFlight = Math.max(0, inFlight - 1);
-        waiter.resolve();
-        wakeCapacity();
-      }
-    } else if (message.type === "complete") {
-      closed = true;
-      finishResolve({ buffer: message.buffer, mimeType: message.mimeType });
-      worker.terminate();
-    } else if (message.type === "error") fail(new Error(message.message));
-  };
-  worker.onerror = (event) => fail(new Error(event.message || "Video export worker failed"));
-  worker.postMessage({ type: "init", ...init } satisfies WorkerVideoRequest);
-
   const abort = () => {
     if (closed) return;
-    closed = true;
-    try { worker.postMessage({ type: "abort" } satisfies WorkerVideoRequest); } catch { /* worker may already be gone */ }
-    worker.terminate();
-    fail(new DOMException("Export aborted", "AbortError"));
+    try {worker.postMessage({type:"abort"} satisfies WorkerVideoRequest);} catch {/* gone */}
+    fail(abortError());
   };
-  if (signal?.aborted) abort();
-  await ready;
-
+  const assertOpen = () => {
+    if (terminalError) throw terminalError;
+    if (closed) throw new Error("Video export worker is closed");
+  };
+  const awaitWithAbort = async <T>(p:Promise<T>, local?:AbortSignal):Promise<T> => {
+    if (local?.aborted) abort();
+    const scoped = local !== signal ? local : undefined;
+    scoped?.addEventListener("abort",abort,{once:true});
+    try {return await p;} finally { scoped?.removeEventListener("abort",abort); }
+  };
+  worker.onmessage=(event:MessageEvent<WorkerVideoResponse>)=>{
+    if (closed) return;
+    const m=event.data;
+    if(m.type==="ready") ready.resolve();
+    else if(m.type==="frame-done") {
+      const ack=pending.get(m.id);pending.delete(m.id);ack?.resolve();
+    } else if(m.type==="complete") {
+      closed=true;finished.resolve({buffer:m.buffer,mimeType:m.mimeType});cleanup();
+    } else if(m.type==="error") fail(new Error(m.message));
+  };
+  worker.onerror=e=>fail(new Error(e.message || "Video export worker failed"));
+  signal?.addEventListener("abort",abort,{once:true});
+  try {
+    if(signal?.aborted) abort();
+    assertOpen();
+    worker.postMessage({type:"init",...init} satisfies WorkerVideoRequest);
+    await ready.promise;
+  } catch(e) {
+    fail(e instanceof Error?e:new Error(String(e)));
+    throw e;
+  }
   return {
-    async encode(frame, id, keyFrame, encodeSignal) {
-      if (terminalError) { frame.close(); throw terminalError; }
-      if (closed) { frame.close(); throw new Error("Video export worker is closed"); }
-      while (inFlight >= MAX_IN_FLIGHT_FRAMES) {
-        await new Promise<void>((resolve, reject) => {
-          const onAbort = () => reject(new DOMException("Export aborted", "AbortError"));
-          encodeSignal?.addEventListener("abort", onAbort, { once: true });
-          capacityWaiters.push(() => {
-            encodeSignal?.removeEventListener("abort", onAbort);
-            resolve();
-          });
-        });
-      }
-      if (encodeSignal?.aborted) { frame.close(); abort(); throw new DOMException("Export aborted", "AbortError"); }
-      const acknowledged = new Promise<void>((resolve, reject) => frameWaiters.set(id, { resolve, reject }));
-      inFlight++;
+    async encode(frame,id,keyFrame,local) {
+      let transferred=false;
       try {
-        worker.postMessage({ type: "frame", id, frame, keyFrame } satisfies WorkerVideoRequest, [frame]);
-      } catch (error) {
-        frame.close();
-        frameWaiters.delete(id);
-        inFlight--;
-        wakeCapacity();
-        throw error;
-      }
-      // Keep the producer bounded, but allow capture N+1 while the worker encodes N.
-      if (inFlight >= MAX_IN_FLIGHT_FRAMES) await acknowledged;
+        if(local?.aborted) abort();
+        assertOpen();
+        while(pending.size>=MAX_IN_FLIGHT_FRAMES) {
+          await awaitWithAbort(pending.values().next().value!.promise,local);
+          assertOpen();
+        }
+        if (pending.has(id)) throw new Error("Duplicate worker frame id");
+        const ack=deferred<void>();pending.set(id,ack);
+        try {worker.postMessage({type:"frame",id,frame,keyFrame} satisfies WorkerVideoRequest,[frame]);transferred=true;}
+        catch(e) {pending.delete(id);ack.reject(e);throw e;}
+        // Bound the producer and retain the original ordering of frames.
+        const depth=pending.size,t=performance.now();
+        if(pending.size>=MAX_IN_FLIGHT_FRAMES) await awaitWithAbort(ack.promise,local);
+        recordExportEncode({kind:"queue",sink:"worker",depth,waitMs:performance.now()-t});
+        assertOpen();
+      } finally {if(!transferred) frame.close();}
     },
-    async finish(finishSignal) {
-      if (finishSignal?.aborted) abort();
-      await Promise.all(Array.from(frameWaiters.values(), (waiter) => new Promise<void>((resolve, reject) => {
-        const originalResolve = waiter.resolve;
-        const originalReject = waiter.reject;
-        waiter.resolve = () => { originalResolve(); resolve(); };
-        waiter.reject = (error: Error) => { originalReject(error); reject(error); };
-      })));
-      if (terminalError) throw terminalError;
-      worker.postMessage({ type: "finish" } satisfies WorkerVideoRequest);
-      return await finished;
+    async finish(local) {
+      if(local?.aborted) abort();
+      assertOpen();
+      await awaitWithAbort(Promise.all([...pending.values()].map(a=>a.promise)),local);
+      assertOpen();
+      worker.postMessage({type:"finish"} satisfies WorkerVideoRequest);
+      return await awaitWithAbort(finished.promise,local);
     },
     abort,
   };
