@@ -47,3 +47,31 @@ export function buildMeasuredPixelSortAlphaLut(
   for(let a=0;a<256;a++)for(let p=0;p<=a;p++)if(!seen[a*256+p])return fail("measured-coverage");
   return table;
 }
+
+/** One-time synthetic probe; no project pixels are read back. */
+export async function calibrateMeasuredPixelSortAlphaLut(
+  device: GPUDevice, report?: (reason: string) => void,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const canvas=document.createElement("canvas");canvas.width=canvas.height=256;
+  const ctx=canvas.getContext("2d");
+  if(!ctx){report?.("measured-context");return null;}
+  const im=ctx.createImageData(256,256);
+  for(let a=0;a<256;a++)for(let q=0;q<256;q++)im.data.set([q,q,q,a],(a*256+q)*4);
+  ctx.putImageData(im,0,0);
+  const texture=device.createTexture({size:[256,256],format:"rgba8unorm",
+    usage:GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC|GPUTextureUsage.RENDER_ATTACHMENT});
+  let buffer: GPUBuffer | undefined;
+  try {
+    buffer=device.createBuffer({size:262144,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    device.queue.copyExternalImageToTexture({source:canvas},{texture,premultipliedAlpha:true},[256,256]);
+    const encoder=device.createCommandEncoder();
+    encoder.copyTextureToBuffer({texture},{buffer,bytesPerRow:1024},[256,256]);
+    device.queue.submit([encoder.finish()]);
+    await buffer.mapAsync(GPUMapMode.READ);
+    const measured=new Uint8Array(buffer.getMappedRange()).slice();
+    buffer.unmap();
+    return buildMeasuredPixelSortAlphaLut(measured,ctx.getImageData(0,0,256,256).data,report);
+  } catch(error) {
+    report?.("measured-probe");console.warn("PixelSorter measured alpha probe",error);return null;
+  } finally {buffer?.destroy();texture.destroy();}
+}
