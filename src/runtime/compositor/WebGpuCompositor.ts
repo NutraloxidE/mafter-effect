@@ -1126,7 +1126,10 @@ export class WebGpuCompositor implements RasterCompositor {
       try {
         if(alpha&&!state.pixelSortAlphaLut){
           const lut=calibratePixelSortAlphaLut();
-          if(!lut)throw new Error("Canvas2D alpha calibration incompatible");
+          if(!lut){
+            recordWebGpuFailure("pixel-sort-alpha-calibration");
+            throw new Error("Canvas2D alpha calibration incompatible");
+          }
           const tex=device.createTexture({size:[256,256],format:"r8unorm",usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST,label:"mafter-sort-alpha-lut"});
           device.queue.writeTexture({texture:tex},lut,{bytesPerRow:256},[256,256]);
           state.pixelSortAlphaLut=tex;
@@ -1135,7 +1138,12 @@ export class WebGpuCompositor implements RasterCompositor {
           module:device.createShaderModule({code:pixelSortShader(state.pixelSortCapacity,alpha)}),entryPoint:"main",
         }});
       } catch(error){console.warn("WebGPU PixelSorter pipeline:",error);recordWebGpuFailure("pixel-sort-pipeline");}
-      if(await device.popErrorScope())pipeline=null;
+      const validationError=await device.popErrorScope();
+      if(validationError){
+        console.warn("WebGPU PixelSorter validation:",validationError.message);
+        recordWebGpuFailure(alpha?"pixel-sort-alpha-validation":"pixel-sort-opaque-validation");
+        pipeline=null;
+      }
       return pipeline;
     })();
     const pipeline=await state[field];
